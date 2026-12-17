@@ -29,7 +29,11 @@ def bundle_is_ready(bundle_dir: Path | str, pdf_path: Path | str | None = None) 
     metadata = directory / "trans_source.json"
     if pdf_path is None or not metadata.is_file():
         return True
-    return json.loads(metadata.read_text(encoding="utf-8")) == source_fingerprint(pdf_path)
+    try:
+        recorded = json.loads(metadata.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    return recorded == source_fingerprint(pdf_path)
 
 
 def ensure_bundle(
@@ -45,6 +49,13 @@ def ensure_bundle(
     from paperforge_ocr.providers.base import ProviderCancelled
 
     bundle_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = Path(bundle_dir) / "trans_source.json"
+    resolved = Path(bundle_dir) / "derived" / "resolved_document.json"
+
+    def invalidate() -> None:
+        metadata_path.unlink(missing_ok=True)
+        resolved.unlink(missing_ok=True)
+
     try:
         result = parse_document(
             pdf_path,
@@ -64,17 +75,23 @@ def ensure_bundle(
     except ProviderCancelled as exc:
         from .translate import WorkflowCancelled
 
+        invalidate()
         raise WorkflowCancelled("OCR cancelled") from exc
     except Exception as exc:
+        invalidate()
         raise OcrError(f"PaperForge-ocr failed to parse {pdf_path}: {exc}") from exc
 
-    (Path(bundle_dir) / "trans_source.json").write_text(
-        json.dumps(source_fingerprint(pdf_path), indent=2), encoding="utf-8"
-    )
     consistency = getattr(result, "consistency", None)
     if consistency is not None and getattr(consistency, "passed", True) is False:
         errors = getattr(consistency, "errors", [])
+        invalidate()
         raise OcrError("PaperForge-ocr produced an inconsistent bundle: " + "; ".join(map(str, errors)))
+    if not resolved.is_file():
+        invalidate()
+        raise OcrError(f"PaperForge-ocr did not produce {resolved}")
+    tmp_path = metadata_path.with_suffix(metadata_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(source_fingerprint(pdf_path), indent=2), encoding="utf-8")
+    tmp_path.replace(metadata_path)
     return result
 
 

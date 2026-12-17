@@ -122,6 +122,13 @@ def compose_pdf(
         raise ComposeError(f"Source PDF not found: {src}")
 
     reader = PdfReader(str(src))
+    if reader.is_encrypted:
+        try:
+            decrypted = reader.decrypt("")
+        except Exception:
+            decrypted = 0
+        if not decrypted:
+            raise ComposeError(f"PDF is password-protected and cannot be composed: {src}")
     if len(reader.pages) != layout.page_count:
         raise ComposeError(
             f"PDF page count ({len(reader.pages)}) does not match bundle layout ({layout.page_count})"
@@ -175,13 +182,13 @@ def compose_pdf(
     overlay_buf.seek(0)
     overlay_reader = PdfReader(overlay_buf)
 
-    # 2) Merge overlay onto original pages, append continuation pages.
-    writer = PdfWriter()
+    # 2) Clone source document (metadata/outlines/annotations), merge overlay
+    # onto cloned pages, and append continuation pages.
+    writer = PdfWriter(clone_from=reader)
     for page_no in range(1, layout.page_count + 1):
-        page = reader.pages[page_no - 1]
+        page = writer.pages[page_no - 1]
         if page_no <= len(overlay_reader.pages):
             page.merge_page(overlay_reader.pages[page_no - 1], over=True)
-        writer.add_page(page)
     for page_no in range(layout.page_count + 1, total_pages + 1):
         writer.add_page(overlay_reader.pages[page_no - 1])
 

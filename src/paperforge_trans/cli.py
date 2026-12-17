@@ -98,6 +98,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--config", default=None)
     p_doctor.add_argument("--base-url", default=None)
     p_doctor.add_argument("--model", default=None)
+    p_doctor.add_argument("--output", default=None, help="Check writability of this output directory (default: cwd).")
     p_doctor.set_defaults(func=_cmd_doctor)
 
     p_setup = sub.add_parser("setup", help="Configure translation and OCR providers.")
@@ -647,7 +648,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     checks["translation_endpoint"] = base_url
     checks["translation_model"] = settings.model
     checks["translation_key_ready"] = bool(local_endpoint or settings.api_key)
-    checks["output_writable"] = os.access(Path.cwd(), os.W_OK)
+    output_target = Path(args.output).expanduser() if args.output else Path.cwd()
+    probe = output_target
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    checks["output_path"] = str(output_target)
+    checks["output_writable"] = probe.exists() and os.access(probe, os.W_OK)
     warnings: list[str] = []
     if not checks["config_exists"]:
         warnings.append("No config file yet; run: paperforge-trans setup")
@@ -663,7 +669,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "or set PAPERFORGE_TRANS_API_KEY."
         )
     if not checks["output_writable"]:
-        warnings.append("Current directory is not writable.")
+        warnings.append(f"Output path is not writable: {output_target}")
     ready = bool(checks["ocr_provider_ready"] and checks["translation_key_ready"] and checks["output_writable"])
     ok = (
         bool(checks["paperforge_ocr"])

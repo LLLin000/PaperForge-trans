@@ -28,6 +28,8 @@ def test_ensure_bundle_delegates_to_paperforge_ocr(monkeypatch, tmp_path: Path) 
         pass
     pdf, bundle = tmp_path / "source.pdf", tmp_path / "bundle"
     pdf.write_bytes(b"%PDF- test")
+    (bundle / "derived").mkdir(parents=True)
+    (bundle / "derived" / "resolved_document.json").write_text("{}", encoding="utf-8")
     assert ocr.ensure_bundle(pdf, bundle, provider="mineru-api", provider_config={"x": 1}, progress=progress) is result
     assert calls["source"] == pdf and calls["bundle"] == bundle
     assert calls["provider"] == "mineru-api"
@@ -69,7 +71,13 @@ def test_transform_runs_ocr_and_records_first_stage(monkeypatch, tmp_path: Path)
 
     monkeypatch.setattr("paperforge_trans.pipeline.ensure_bundle", ensure)
     events = []
-    (tmp_path / "source.pdf").write_bytes(b"%PDF- test")
+    from reportlab.pdfgen import canvas
+
+    pdf_path = tmp_path / "source.pdf"
+    c = canvas.Canvas(str(pdf_path), pagesize=(600, 800))
+    c.drawString(40, 740, "test")
+    c.showPage()
+    c.save()
     transformed = transform(
         TransformRequest(
             pdf_path=tmp_path / "source.pdf",
@@ -97,3 +105,29 @@ def test_cli_ocr_arguments() -> None:
     assert args.ocr_config == {"model": "x"}
     with pytest.raises(SystemExit):
         _build_parser().parse_args(["translate", "input.pdf", "--output", "out", "--ocr-config", "[]"])
+
+
+def test_failed_ocr_does_not_mark_bundle_ready(monkeypatch, tmp_path: Path) -> None:
+    pdf = tmp_path / "source.pdf"
+    pdf.write_bytes(b"%PDF- test")
+    bundle = tmp_path / "bundle"
+    (bundle / "derived").mkdir(parents=True)
+    (bundle / "derived" / "resolved_document.json").write_text("{}", encoding="utf-8")
+
+    def bad_parse(source, target, **kwargs):
+        return SimpleNamespace(consistency=SimpleNamespace(passed=False, errors=["bad"]))
+
+    monkeypatch.setattr("paperforge_ocr.parse_document", bad_parse)
+    with pytest.raises(ocr.OcrError, match="bad"):
+        ocr.ensure_bundle(pdf, bundle)
+    assert not ocr.bundle_is_ready(bundle, pdf)
+
+
+def test_malformed_fingerprint_is_cache_miss(tmp_path: Path) -> None:
+    pdf = tmp_path / "source.pdf"
+    pdf.write_bytes(b"%PDF- test")
+    bundle = tmp_path / "bundle"
+    (bundle / "derived").mkdir(parents=True)
+    (bundle / "derived" / "resolved_document.json").write_text("{}", encoding="utf-8")
+    (bundle / "trans_source.json").write_text("{broken", encoding="utf-8")
+    assert not ocr.bundle_is_ready(bundle, pdf)

@@ -197,6 +197,7 @@ def test_doctor_reads_config_and_reports_actionable_warnings(
     assert payload["checks"]["config_exists"] is True
     assert payload["checks"]["translation_model"] == "local-model"
     assert payload["checks"]["ocr_provider_ready"] is True
+    assert payload["checks"]["output_path"] == str(Path.cwd())
 
 
 def test_translate_uses_config_for_provider_and_ocr(

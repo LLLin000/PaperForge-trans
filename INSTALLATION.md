@@ -67,7 +67,7 @@ paperforge-trans translate paper.pdf --output out --events --cancel-stdin
 
 With `--events`, progress events are emitted as JSON Lines (one JSON object per line) on stdout. Send `cancel`, `stop`, or `q` on stdin to request cancellation when using `--cancel-stdin`. Keep stdout available to the event consumer; diagnostics go to stderr.
 
-Exit codes: `0` success; `1` setup/translation test or runtime failure; `2` required OCR credential missing during non-interactive setup; `130` interactive setup cancelled. Other argument errors are reported by argparse.
+Exit codes: `0` success; `1` setup/translation test or runtime failure; `2` required OCR credential missing during non-interactive setup; `130` interactive setup cancelled or translation cancelled via `--cancel-stdin`. Other argument errors are reported by argparse.
 
 ## Troubleshooting
 

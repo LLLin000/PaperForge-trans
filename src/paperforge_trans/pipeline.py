@@ -163,6 +163,24 @@ def transform(
     with pdf_path.open("rb") as source:
         if not source.read(5).startswith(b"%PDF-"):
             raise ValueError(f"Input is not a readable PDF: {pdf_path}")
+    try:
+        from pypdf import PdfReader
+
+        probe_reader = PdfReader(str(pdf_path))
+        if probe_reader.is_encrypted:
+            try:
+                decrypted = probe_reader.decrypt("")
+            except Exception:
+                decrypted = 0
+            if not decrypted:
+                raise ValueError(
+                    f"PDF is password-protected and cannot be read: {pdf_path}"
+                )
+        len(probe_reader.pages)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Invalid or unreadable PDF {pdf_path}: {exc}") from exc
     output_dir.mkdir(parents=True, exist_ok=True)
     probe = output_dir / ".paperforge-trans-write-test"
     try:
@@ -184,7 +202,7 @@ def transform(
 
     if bundle_is_ready(bundle_dir, pdf_path) is False and bundle_is_ready(bundle_dir):
         if request.bundle_explicit:
-            raise ValueError(f"OCR bundle {bundle_dir} belongs to a different PDF")
+            raise ValueError(f"OCR bundle {bundle_dir} belongs to a different PDF or has invalid metadata")
         from .ocr import source_fingerprint
 
         bundle_dir = bundle_dir.with_name(
@@ -226,6 +244,11 @@ def transform(
     check_cancel()
     started = time.perf_counter()
     bundle = load_bundle(bundle_dir, pdf_path=pdf_path)
+    if not bundle.blocks:
+        raise ValueError(
+            f"OCR bundle {bundle_dir} contains no text blocks; "
+            "the PDF may be scanned, encrypted, or damaged"
+        )
     finish_stage(
         "load_bundle",
         started,
