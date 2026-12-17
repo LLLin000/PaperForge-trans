@@ -52,7 +52,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider",
         choices=("openai", "ollama", "mock"),
         default="openai",
-        help="Translation provider (default: openai; ollama for local models; mock for smoke tests).",
+        help="Translation provider (default: OpenAI-compatible; ollama is a local /v1 alias; mock for smoke tests).",
     )
     p_run.add_argument("--glossary", default=None, help="Optional glossary JSON path.")
     p_run.add_argument("--font", default=None, help="CJK-capable font file (auto-detected if omitted).")

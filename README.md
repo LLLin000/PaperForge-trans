@@ -37,12 +37,13 @@ pip install -e .
 python -m paperforge_trans translate paper.pdf --output out `
   --from en --to zh --provider mock --events
 
-# 本地 Ollama 翻译（如 Hy-MT2）
-$env:PAPERFORGE_TRANS_OLLAMA_MODEL = "hy-mt2-translate:latest"
+# 统一使用 OpenAI 兼容接口；本地 Ollama（如 Hy-MT2）无需 API Key
+$env:PAPERFORGE_TRANS_BASE_URL = "http://127.0.0.1:11434/v1"
+$env:PAPERFORGE_TRANS_MODEL = "hy-mt2-translate:latest"
 python -m paperforge_trans translate paper.pdf `
-  --output out --from en --to zh --provider ollama
+  --output out --from en --to zh --provider openai
 
-# 真实翻译（OpenAI 兼容接口）
+# 云端 OpenAI 兼容服务：只改地址、模型，并按需填 Key
 $env:PAPERFORGE_TRANS_API_KEY = "sk-..."
 $env:PAPERFORGE_TRANS_BASE_URL = "https://api.openai.com/v1"
 $env:PAPERFORGE_TRANS_MODEL = "gpt-4o-mini"

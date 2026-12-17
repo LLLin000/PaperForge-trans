@@ -68,8 +68,6 @@ pub struct State {
     edit_base_url: TextEdit,
     edit_api_key: TextEdit,
     edit_ocr_token: TextEdit,
-    edit_ollama_url: TextEdit,
-    edit_ollama_model: TextEdit,
     edit_font: TextEdit,
     edit_glossary: TextEdit,
     edit_preview_pages: TextEdit,
@@ -98,8 +96,6 @@ impl State {
             edit_base_url: TextEdit::new(settings.base_url.clone()),
             edit_api_key: TextEdit::new(settings.api_key.clone()),
             edit_ocr_token: TextEdit::new(settings.ocr_token.clone()),
-            edit_ollama_url: TextEdit::new(settings.ollama_url.clone()),
-            edit_ollama_model: TextEdit::new(settings.ollama_model.clone()),
             edit_font: TextEdit::new(settings.font.clone()),
             edit_glossary: TextEdit::new(settings.glossary.clone()),
             edit_preview_pages: TextEdit::new(settings.preview_pages.clone()),
@@ -171,7 +167,8 @@ impl State {
     pub fn valid(&self) -> bool {
         is_pdf(Path::new(&self.settings.pdf))
             && !self.settings.output.trim().is_empty()
-            && !self.settings.missing_api_key()
+            && !self.settings.base_url.trim().is_empty()
+            && !self.settings.model.trim().is_empty()
             && ocr_ready(&self.settings)
     }
 
@@ -182,8 +179,10 @@ impl State {
             "找不到这个 PDF 文件，请重新选择".into()
         } else if self.settings.output.trim().is_empty() {
             "请选择输出位置".into()
-        } else if self.settings.missing_api_key() {
-            "填写云端 API Key 后即可开始".into()
+        } else if self.settings.base_url.trim().is_empty() {
+            "请输入翻译 API 地址".into()
+        } else if self.settings.model.trim().is_empty() {
+            "请输入翻译模型名称".into()
         } else if !ocr_ready(&self.settings) {
             "配置 OCR API Token 后即可开始".into()
         } else {
@@ -202,14 +201,6 @@ impl State {
         let _ = self.settings.save();
     }
 
-    pub fn set_provider(&mut self, index: usize) {
-        self.settings.provider = if index == 0 {
-            Provider::Ollama
-        } else {
-            Provider::Openai
-        };
-        let _ = self.settings.save();
-    }
     pub fn set_ocr_provider(&mut self, index: usize) {
         self.settings.ocr_token = self.edit_ocr_token.text.clone();
         self.settings.set_ocr_provider(match index {
@@ -342,22 +333,14 @@ impl State {
     fn sync_edits(&mut self) {
         self.settings.model = non_empty(
             self.edit_model.text.trim().to_owned(),
-            "gpt-4o-mini",
+            "hy-mt2-translate:latest",
         );
         self.settings.base_url = non_empty(
             self.edit_base_url.text.trim().to_owned(),
-            "https://api.openai.com/v1",
+            "http://127.0.0.1:11434/v1",
         );
         self.settings.api_key = self.edit_api_key.text.clone();
         self.settings.ocr_token = self.edit_ocr_token.text.clone();
-        self.settings.ollama_url = non_empty(
-            self.edit_ollama_url.text.trim().to_owned(),
-            "http://127.0.0.1:11434",
-        );
-        self.settings.ollama_model = non_empty(
-            self.edit_ollama_model.text.trim().to_owned(),
-            "hy-mt2-translate:latest",
-        );
         self.settings.font = self.edit_font.text.trim().to_owned();
         self.settings.glossary = self.edit_glossary.text.trim().to_owned();
         self.settings.preview_pages = self.edit_preview_pages.text.trim().to_owned();
@@ -691,7 +674,7 @@ impl State {
             || lower.contains("11434")
             || lower.contains("ollama")
         {
-            "无法连接本地 Ollama 服务。请确认 Ollama 正在运行，或在设置中检查服务地址。".into()
+            "无法连接翻译 API。请确认服务正在运行，并检查 API 地址与模型名称。".into()
         } else if lower.contains("api token")
             || lower.contains("paddleocr")
             || lower.contains("mineru_api_key")
@@ -1166,13 +1149,7 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
         } else {
             1
         };
-        let provider_idx = match s.settings.provider {
-            Provider::Ollama => Some(0),
-            Provider::Openai => Some(1),
-            Provider::Mock => None,
-        };
         let target_labels = ["中文", "English"];
-        let provider_labels = ["本地模型", "云端 API"];
         let options = row()
             .w_full()
             .gap(24.0)
@@ -1192,28 +1169,6 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                             .on_pick(|s: &mut State, i, _| s.set_target(i))
                             .build(&ui.k),
                     ),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(8.0)
-                    .child(
-                        text("翻译引擎")
-                            .font(ui.small_medium())
-                            .color(ui.muted),
-                    )
-                    .child(
-                        SegmentedControl::new(&provider_labels, provider_idx)
-                            .fit()
-                            .on_pick(|s: &mut State, i, _| s.set_provider(i))
-                            .build(&ui.k),
-                    )
-                    .child(
-                        text(provider_detail(&s.settings))
-                            .font(ui.tiny())
-                            .color(ui.muted)
-                            .truncate(),
-                    ),
             );
         content = content.child(options);
 
@@ -1231,20 +1186,6 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                         .variant(ButtonVariant::Outline)
                         .on_press(|s: &mut State| s.settings_open = true)
                         .build(&ui.k))
-                    .build(&ui.k),
-            );
-        }
-        if s.settings.missing_api_key() {
-            content = content.child(
-                Callout::warning()
-                    .title("云端 API 需要 API Key")
-                    .description("填写密钥后才能开始翻译；密钥只在本次运行中使用，不会写入磁盘。")
-                    .action(
-                        Button::new("填写密钥")
-                            .variant(ButtonVariant::Outline)
-                            .on_press(|s: &mut State| s.settings_open = true)
-                            .build(&ui.k),
-                    )
                     .build(&ui.k),
             );
         }
@@ -2190,100 +2131,44 @@ fn field_wrap(ui: &Ui, label: &str, control: El, hint: &str) -> El {
 
 fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let mut content = col().w_full().gap(16.0);
-    let provider_idx = match s.settings.provider {
-        Provider::Ollama => 0,
-        Provider::Openai => 1,
-        Provider::Mock => 2,
-    };
-    let provider_labels = ["本地模型", "云端 API", "离线测试"];
-    content = content.child(
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(
-                text("翻译服务")
-                    .font(ui.small_medium())
-                    .color(ui.muted),
-            )
-            .child(
-                SegmentedControl::new(&provider_labels, Some(provider_idx))
-                    .fit()
-                    .on_pick(|s: &mut State, i, _| {
-                        s.settings.provider = match i {
-                            0 => Provider::Ollama,
-                            1 => Provider::Openai,
-                            _ => Provider::Mock,
-                        };
-                        let _ = s.settings.save();
-                    })
-                    .build(&ui.k),
-            ),
-    );
-    match s.settings.provider {
-        Provider::Ollama => {
-            content = content.child(field_wrap(
-                ui,
-                "本地模型",
-                TextInput::new(&s.edit_ollama_model)
-                    .placeholder("hy-mt2-translate:latest")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.edit_ollama_model)
-                    .build(&ui.k),
-                "由 Ollama 在本机运行",
-            ));
-            content = content.child(field_wrap(
-                ui,
-                "Ollama 服务地址",
-                TextInput::new(&s.edit_ollama_url)
-                    .placeholder("http://127.0.0.1:11434")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.edit_ollama_url)
-                    .build(&ui.k),
-                "默认本机地址，一般无需修改",
-            ));
-        }
-        Provider::Openai => {
-            content = content.child(field_wrap(
-                ui,
-                "模型",
-                TextInput::new(&s.edit_model)
-                    .placeholder("gpt-4o-mini")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.edit_model)
-                    .build(&ui.k),
-                "",
-            ));
-            content = content.child(field_wrap(
-                ui,
-                "服务地址",
-                TextInput::new(&s.edit_base_url)
-                    .placeholder("https://api.openai.com/v1")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.edit_base_url)
-                    .build(&ui.k),
-                "",
-            ));
-            content = content.child(field_wrap(
-                ui,
-                "API Key",
-                TextInput::new(&s.edit_api_key)
-                    .secure()
-                    .placeholder("sk-…")
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.edit_api_key)
-                    .build(&ui.k),
-                "只用于本次运行，不会保存到磁盘",
-            ));
-        }
-        Provider::Mock => {
-            content = content.child(
-                Callout::info()
-                    .description("不调用模型，仅检查版式与翻译流程。适合验证 PDF 与版式数据是否可以正常使用。")
-                    .build(&ui.k),
-            );
-        }
-    }
-    content = content.child(divider(ui));
+    content = content
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(text("翻译 API").font(ui.small_medium()).color(ui.muted))
+                .child(field_wrap(
+                    ui,
+                    "API 地址",
+                    TextInput::new(&s.edit_base_url)
+                        .placeholder("http://127.0.0.1:11434/v1")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.edit_base_url)
+                        .build(&ui.k),
+                    "",
+                ))
+                .child(field_wrap(
+                    ui,
+                    "模型",
+                    TextInput::new(&s.edit_model)
+                        .placeholder("hy-mt2-translate:latest")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.edit_model)
+                        .build(&ui.k),
+                    "",
+                ))
+                .child(field_wrap(
+                    ui,
+                    "API Key（可选）",
+                    TextInput::new(&s.edit_api_key)
+                        .secure()
+                        .placeholder("本地 Ollama 无需填写")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.edit_api_key)
+                        .build(&ui.k),
+                    "本地 Ollama 可留空；云端服务填写密钥。密钥仅本次会话使用。",
+                )),
+        );
 
     let ocr_idx = match s.settings.ocr_provider.as_str() {
         "mineru" => 1,
@@ -2533,7 +2418,6 @@ fn scene_welcome(s: &mut State) {
     s.settings.ocr_provider = "paddleocr".into();
     s.settings.ocr_token = "demo-token".into();
     s.edit_ocr_token = TextEdit::new("demo-token");
-    s.edit_ollama_model = TextEdit::new(s.settings.ollama_model.clone());
     s.reset_run_view();
     s.error = None;
     s.notice = None;
@@ -2602,7 +2486,7 @@ fn scene_failure(s: &mut State) {
     scene_ready(s);
     s.status = RunStatus::Failed;
     s.error = Some(
-        "无法连接本地 Ollama 服务。请确认 Ollama 正在运行，或在设置中检查服务地址。".into(),
+        "无法连接翻译 API。请确认服务正在运行，并检查 API 地址与模型名称。".into(),
     );
 }
 

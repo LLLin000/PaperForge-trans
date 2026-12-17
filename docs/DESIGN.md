@@ -176,8 +176,8 @@ PDF → PaperForge-ocr OCR → <output>/ocr_bundle（L1/L2/L4）→ PaperForge-t
 | 图表/公式（`figure_asset`/`table_asset`/`formula`） | 永不送翻译、永不遮盖：公式和图表保持原 PDF 矢量和位置，作为版式障碍物；unknown 但含典型公式算子的短块提升为 `formula` |
 
 - **提示注入防护**：标题/小标题没有 `<sup>/<sub>` 时不提标签，避免模型幻觉出 `<sup>1</sup>`；有标签才追加保留指令；输出再按源文清理泄漏的 `<p>`、上下文回显与幻觉标签。
-- **并行**：批任务通过 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS`，默认 4），结果按原顺序回填，缓存按批内容寻址；某批段落标签解析失败时自动退回逐段翻译，不丢内容。
-- **本地 Ollama/Hy-MT2**：`--provider ollama` 走 `/api/chat`，默认 `hy-mt2-translate:latest`；实测 4 页样例 20 个单元 + 4 页预览约 38 s（本机 Hy-MT2 1.8B 量化），排版/合成约 0.9 s。
+- **并行与容错**：批任务通过 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS`，默认 4）；单个请求对网络错误与 408/409/425/429/5xx 做指数退避（优先 `Retry-After`），401/403/400 等客户端错误直接报错；每完成一个任务立即原子保存缓存，失败或取消后已完成的段落可复用；输出被 `finish_reason=length` 截断时明确报错，不静默丢内容。
+- **统一翻译 API**：不区分“本地”和“云端”两套客户端；统一走 OpenAI 兼容 `/chat/completions`。本地 Ollama 使用 `http://127.0.0.1:11434/v1`、可留空 API Key；云端只填地址、模型和 Key。CLI 的 `--provider ollama` 是兼容别名（映射到同一客户端）；GUI 设置页只展示 API 地址 / 模型 / API Key（可选）。实测本机 Ollama `hy-mt2-translate:latest` 经 `/v1/chat/completions` 无 Key 可用。
 
 ## 5. 上游 PaperForge-ocr 需要补的洞
 
@@ -193,5 +193,6 @@ PDF → PaperForge-ocr OCR → <output>/ocr_bundle（L1/L2/L4）→ PaperForge-t
 - **GUI**：Rust 原生桌面应用（`gui/`），使用 **Rune**（`anomalyco/rune` 原生 GPU UI 框架）与官方 `rune-kit` 组件；通过子进程调用 `python -m paperforge_trans.cli translate ... --events`，读取 JSONL 事件驱动进度。引擎与 UI 用稳定 JSON 契约解耦。
   - 选型：Rune 的 `State + view + poll` 与官方示例（`hello`、`drop-files`、`settings`、`todo`）足以构建原生文件拖放、原生文件选择器、对话框与动画；提供 `--snap/--tree/--script` headless 工具，便于截图回归与交互测试。Rune 仍为 pre-release，因此固定 `dev` revision（见 `gui/Cargo.toml` 与 `docs/GUI_RUNE_EVAL.md`）。
   - 面向用户的交互：拖入/选择 PDF 后推导输出目录，自动调用 PaperForge-ocr 生成 `<output>/ocr_bundle`；若有效解析 bundle 已存在则复用，无需 bundle 发现/选择。运行页在 OCR 实际运行时先展示 OCR 进度，再展示后续阶段及 `translate_progress` 的 done/tasks/units_done/units_total、ETA；结果页以预览为主，阶段耗时和日志放进按需打开的「运行详情」。
+  - 翻译 API 也只有一个统一界面：API 地址（默认 `http://127.0.0.1:11434/v1`）、模型（默认 `hy-mt2-translate:latest`）、API Key（可选，本地留空，云端填写；仅会话传递、不落盘）；本地/云端不拆成两个 provider。
   - OCR provider 设置由 PaperForge-ocr 负责，GUI 在当前会话将 PaddleOCR token（`PADDLEOCR_ACCESS_TOKEN`/`PADDLEOCR_API_TOKEN`）或 MinerU 云端 token（`MINERU_API_KEY`）以环境变量传给子进程；密钥不落盘。headless 场景不写用户配置。provider 细节见 [PaperForge-ocr OCR provider research](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
 - **PaperForge 接入**：见 `docs/INTEGRATION.md`。核心产物 `translation.json` 提供 source/target 对齐与每行落点，PaperForge 可直接做原文/译文 hover、定位、bilingual 视图。

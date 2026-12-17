@@ -111,24 +111,13 @@ fn apply_env(command: &mut Command, s: &AppSettings) {
     }
     match s.provider {
         Provider::Openai => {
+            command
+                .env("PAPERFORGE_TRANS_BASE_URL", &s.base_url)
+                .env("PAPERFORGE_TRANS_MODEL", &s.model);
             if !s.api_key.is_empty() {
                 command
                     .env("PAPERFORGE_TRANS_API_KEY", &s.api_key)
                     .env("OPENAI_API_KEY", &s.api_key);
-            }
-            if !s.base_url.is_empty() {
-                command.env("PAPERFORGE_TRANS_BASE_URL", &s.base_url);
-            }
-            if !s.model.is_empty() {
-                command.env("PAPERFORGE_TRANS_MODEL", &s.model);
-            }
-        }
-        Provider::Ollama => {
-            if !s.ollama_url.is_empty() {
-                command.env("PAPERFORGE_TRANS_OLLAMA_URL", &s.ollama_url);
-            }
-            if !s.ollama_model.is_empty() {
-                command.env("PAPERFORGE_TRANS_OLLAMA_MODEL", &s.ollama_model);
             }
         }
         Provider::Mock => {}
@@ -181,6 +170,19 @@ fn supervise(child: &mut Child, cancel: Receiver<()>, tx: Sender<UiEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translation_api_is_passed_without_requiring_a_key() {
+        let mut s = AppSettings::default();
+        s.provider = Provider::Openai;
+        s.api_key.clear();
+        let mut command = Command::new("python");
+        apply_env(&mut command, &s);
+        let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(env.get(std::ffi::OsStr::new("PAPERFORGE_TRANS_BASE_URL")).unwrap().unwrap(), "http://127.0.0.1:11434/v1");
+        assert_eq!(env.get(std::ffi::OsStr::new("PAPERFORGE_TRANS_MODEL")).unwrap().unwrap(), "hy-mt2-translate:latest");
+        assert!(!env.contains_key(std::ffi::OsStr::new("PAPERFORGE_TRANS_API_KEY")));
+    }
+
     #[test]
     fn arguments_and_jsonl_are_built() {
         let mut s = AppSettings::default();

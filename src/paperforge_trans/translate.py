@@ -12,6 +12,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from .mathrich import protect_math, restore_math_with_count
@@ -272,34 +274,31 @@ def _clean_unit_output(raw: str, *, source_text: str) -> str:
 
 
 class OpenAICompatProvider(TranslationProvider):
-    """Minimal OpenAI-compatible /chat/completions client (stdlib urllib only)."""
+    """OpenAI-compatible chat client; Ollama's /v1 endpoint works directly."""
 
     def __init__(
         self,
         *,
-        api_key: str,
+        api_key: str = "",
         base_url: str = "https://api.openai.com/v1",
         model: str = "gpt-4o-mini",
-        timeout: float = 90.0,
+        timeout: float | None = None,
     ):
-        if not api_key:
-            raise TranslationError("OpenAI-compatible provider requires an API key")
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        if self.base_url.endswith("/chat/completions"):
+            self.base_url = self.base_url[: -len("/chat/completions")]
         self.model = model
-        self.timeout = timeout
+        self.timeout = timeout or float(os.environ.get("PAPERFORGE_TRANS_TIMEOUT", "90"))
         self.name = f"openai:{model}"
 
     @classmethod
     def from_env(cls) -> OpenAICompatProvider:
-        api_key = (
-            os.environ.get("PAPERFORGE_TRANS_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or ""
+        return cls(
+            api_key=os.environ.get("PAPERFORGE_TRANS_API_KEY", os.environ.get("OPENAI_API_KEY", "")),
+            base_url=os.environ.get("PAPERFORGE_TRANS_BASE_URL", os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")),
+            model=os.environ.get("PAPERFORGE_TRANS_MODEL", os.environ.get("OPENAI_MODEL", "gpt-4o-mini")),
         )
-        base_url = os.environ.get("PAPERFORGE_TRANS_BASE_URL", "https://api.openai.com/v1")
-        model = os.environ.get("PAPERFORGE_TRANS_MODEL", "gpt-4o-mini")
-        return cls(api_key=api_key, base_url=base_url, model=model)
 
     def _translate_one(
         self,
@@ -313,43 +312,53 @@ class OpenAICompatProvider(TranslationProvider):
         del context
         src_name = LANG_NAMES.get(source_lang.lower(), source_lang)
         dst_name = LANG_NAMES.get(target_lang.lower(), target_lang)
-        system = _SYSTEM_PROMPT.format(source=src_name, target=dst_name)
         content = _build_user_content(
-            unit,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            glossary=glossary,
+            unit, source_lang=source_lang, target_lang=target_lang, glossary=glossary
         )
+        try:
+            max_tokens = int(os.environ.get("PAPERFORGE_TRANS_MAX_TOKENS", "4096"))
+            temperature = float(os.environ.get("PAPERFORGE_TRANS_TEMPERATURE", "0.2"))
+        except ValueError as exc:
+            raise TranslationError(f"invalid translation generation setting: {exc}") from exc
         payload = {
             "model": self.model,
-            "temperature": 0.2,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
             "messages": [
-                {"role": "system", "content": system},
+                {"role": "system", "content": _SYSTEM_PROMPT.format(source=src_name, target=dst_name)},
                 {"role": "user", "content": content},
             ],
         }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
+            headers=headers,
             method="POST",
         )
+        data = _request_json(req, timeout=self.timeout, provider="provider")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise TranslationError(f"provider HTTP {exc.code}: {body}") from exc
-        except Exception as exc:
-            raise TranslationError(f"provider request failed: {exc}") from exc
-        try:
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            message = choice["message"]
+            response_content = message["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise TranslationError(f"unexpected provider response: {str(data)[:300]}") from exc
-        text = str(content).strip()
+        if choice.get("finish_reason") == "length":
+            raise TranslationError(
+                "provider truncated the translation (finish_reason=length); increase PAPERFORGE_TRANS_MAX_TOKENS"
+            )
+        if isinstance(response_content, str):
+            text = response_content
+        elif isinstance(response_content, list):
+            text = "".join(
+                part.get("text", "") for part in response_content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        else:
+            text = ""
+        text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, count=1, flags=re.IGNORECASE | re.DOTALL).strip()
         if not text:
             raise TranslationError("provider returned empty translation")
         return text
@@ -362,107 +371,84 @@ class OpenAICompatProvider(TranslationProvider):
         target_lang: str,
         glossary: Mapping[str, str],
     ) -> list[str]:
-        results: list[str] = []
-        for unit in units:
-            results.append(
-                self._translate_one(
-                    unit,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    glossary=glossary,
-                    context="",
-                )
-            )
-        return results
+        return [
+            self._translate_one(unit, source_lang=source_lang, target_lang=target_lang,
+                                glossary=glossary, context="")
+            for unit in units
+        ]
 
 
-class OllamaProvider(TranslationProvider):
-    """Local Ollama `/api/chat` client (works with Hy-MT2 translation models)."""
+def _retry_after(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            return max(0.0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def _request_json(
+    req: urllib.request.Request, *, timeout: float, provider: str
+) -> dict[str, object]:
+    import random
+    import time
+
+    retries = max(0, int(os.environ.get("PAPERFORGE_TRANS_MAX_RETRIES", "4")))
+    backoff = max(0.0, float(os.environ.get("PAPERFORGE_TRANS_RETRY_BACKOFF", "1.0")))
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(result, dict):
+                raise TranslationError(f"unexpected {provider} response: {str(result)[:300]}")
+            return result
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+            if exc.code not in (408, 409, 425, 429, 500, 502, 503, 504) or attempt == retries:
+                raise TranslationError(f"{provider} HTTP {exc.code}: {body}") from exc
+            delay = _retry_after(exc.headers.get("Retry-After")) if exc.headers else None
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt == retries:
+                raise TranslationError(f"{provider} request failed: {exc}") from exc
+            delay = None
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise TranslationError(f"unexpected {provider} response: {exc}") from exc
+        time.sleep(delay if delay is not None else backoff * (2**attempt) + random.uniform(0, backoff))
+    raise AssertionError("unreachable")
+
+
+class OllamaProvider(OpenAICompatProvider):
+    """Compatibility name for Ollama's OpenAI-compatible /v1 endpoint."""
 
     def __init__(
         self,
         *,
-        base_url: str = "http://127.0.0.1:11434",
+        api_key: str = "",
+        base_url: str = "http://127.0.0.1:11434/v1",
         model: str = "hy-mt2-translate:latest",
-        timeout: float = 180.0,
+        timeout: float | None = None,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.timeout = timeout
-        self.name = f"ollama:{model}"
+        base_url = base_url.rstrip("/")
+        if not base_url.endswith("/v1") and not base_url.endswith("/chat/completions"):
+            base_url += "/v1"
+        super().__init__(api_key=api_key, base_url=base_url, model=model, timeout=timeout)
 
     @classmethod
     def from_env(cls) -> OllamaProvider:
         return cls(
-            base_url=os.environ.get("PAPERFORGE_TRANS_OLLAMA_URL", "http://127.0.0.1:11434"),
-            model=os.environ.get("PAPERFORGE_TRANS_OLLAMA_MODEL", "hy-mt2-translate:latest"),
+            api_key=os.environ.get("PAPERFORGE_TRANS_API_KEY", os.environ.get("OPENAI_API_KEY", "")),
+            base_url=os.environ.get(
+                "PAPERFORGE_TRANS_BASE_URL",
+                os.environ.get("PAPERFORGE_TRANS_OLLAMA_URL", "http://127.0.0.1:11434/v1"),
+            ),
+            model=os.environ.get(
+                "PAPERFORGE_TRANS_MODEL",
+                os.environ.get("PAPERFORGE_TRANS_OLLAMA_MODEL", "hy-mt2-translate:latest"),
+            ),
         )
-
-    def _translate_one(
-        self,
-        unit: TranslationUnit,
-        *,
-        source_lang: str,
-        target_lang: str,
-        glossary: Mapping[str, str],
-        context: str,
-    ) -> str:
-        del context
-        content = _build_user_content(
-            unit,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            glossary=glossary,
-        )
-        payload = {
-            "model": self.model,
-            "stream": False,
-            "options": {"temperature": 0.1},
-            "messages": [{"role": "user", "content": content}],
-        }
-        req = urllib.request.Request(
-            f"{self.base_url}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:500]
-            raise TranslationError(f"ollama HTTP {exc.code}: {body}") from exc
-        except Exception as exc:
-            raise TranslationError(f"ollama request failed: {exc}") from exc
-        try:
-            content = data["message"]["content"]
-        except (KeyError, TypeError) as exc:
-            raise TranslationError(f"unexpected ollama response: {str(data)[:300]}") from exc
-        text = str(content).strip()
-        if not text:
-            raise TranslationError("ollama returned empty translation")
-        return text
-
-    def translate(
-        self,
-        units: Sequence[TranslationUnit],
-        *,
-        source_lang: str,
-        target_lang: str,
-        glossary: Mapping[str, str],
-    ) -> list[str]:
-        results: list[str] = []
-        for unit in units:
-            results.append(
-                self._translate_one(
-                    unit,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    glossary=glossary,
-                    context="",
-                )
-            )
-        return results
 
 
 class TranslationCache:
@@ -740,50 +726,12 @@ def translate_units(
 
         total_tasks = len(pending)
         total_units = sum(len(t.units) for t in pending)
-        results: list[tuple[list[str], str | None, bool]] = []
-        workers = max(1, int(os.environ.get("PAPERFORGE_TRANS_WORKERS", "4")))
-        if workers > 1 and len(pending) > 1:
-            ordered: list[tuple[list[str], str | None, bool] | None] = [None] * total_tasks
-            done_tasks = 0
-            done_units = 0
-            with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-                futures = {
-                    pool.submit(run_task, task): index
-                    for index, task in enumerate(pending)
-                }
-                for future in as_completed(futures):
-                    index = futures[future]
-                    ordered[index] = future.result()
-                    done_tasks += 1
-                    done_units += len(pending[index].units)
-                    if progress:
-                        progress(
-                            "translate_progress",
-                            {
-                                "done": done_tasks,
-                                "tasks": total_tasks,
-                                "units_done": done_units,
-                                "units_total": total_units,
-                            },
-                        )
-            results = [item for item in ordered if item is not None]
-        else:
-            done_units = 0
-            for index, task in enumerate(pending):
-                results.append(run_task(task))
-                done_units += len(task.units)
-                if progress:
-                    progress(
-                        "translate_progress",
-                        {
-                            "done": index + 1,
-                            "tasks": total_tasks,
-                            "units_done": done_units,
-                            "units_total": total_units,
-                        },
-                    )
+        done_tasks = 0
+        done_units = 0
 
-        for task, (parts, cache_value, fallback) in zip(pending, results, strict=True):
+        def complete(task: _TranslationTask, result: tuple[list[str], str | None, bool]) -> None:
+            nonlocal batch_fallbacks, done_tasks, done_units
+            parts, cache_value, fallback = result
             if len(parts) != len(task.units):
                 raise TranslationError(
                     f"provider returned {len(parts)} translations for {len(task.units)} units"
@@ -794,11 +742,34 @@ def translate_units(
                 member.target_text = target
             if cache is not None and cache_value is not None:
                 cache.put(task.cache_key, cache_value)
+                cache.save()
+            done_tasks += 1
+            done_units += len(task.units)
+            if progress:
+                progress(
+                    "translate_progress",
+                    {
+                        "done": done_tasks,
+                        "tasks": total_tasks,
+                        "units_done": done_units,
+                        "units_total": total_units,
+                    },
+                )
+
+        workers = max(1, int(os.environ.get("PAPERFORGE_TRANS_WORKERS", "4")))
+        if workers > 1 and len(pending) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
+                futures = {pool.submit(run_task, task): task for task in pending}
+                for future in as_completed(futures):
+                    complete(futures[future], future.result())
+        else:
+            for task in pending:
+                complete(task, run_task(task))
         if progress:
             progress("translate_done", {"count": sum(len(t.units) for t in pending)})
 
     retranslated = 0
-    cache_dirty = False
+
     for work in work_units:
         target = work.target_text or ""
         if not _needs_retranslate(work.text, target, target_lang):
@@ -817,10 +788,7 @@ def translate_units(
             cache_key = single_key_by_uid.get(work.unit_id)
             if cache is not None and cache_key is not None and work.unit_id not in batch_uids:
                 cache.put(cache_key, cleaned)
-                cache_dirty = True
-
-    if cache is not None and (cache_dirty or pending):
-        cache.save()
+                cache.save()
 
     math_tokens = 0
     missing_math = 0

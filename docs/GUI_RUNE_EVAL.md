@@ -38,7 +38,7 @@ Rune State  ── poll() drains channel; background thread forwards events + wa
 
 - **状态**：`gui/src/app.rs` 的 `State` 持有设置、运行阶段、进度、预览 `Image`、日志与事件通道。
 - **事件桥**：`gui/src/engine.rs` 启动 Python 子进程；后台线程读取 `Runner.events`，经 `mpsc::Sender` 投递给 UI 并调用 Rune `Waker`；`poll()` 每 250ms 醒一次以刷新计时与 ETA。
-- **设置**：`gui/src/settings.rs` 推导 `<stem>_translated` 输出目录、管理最近项目与持久化；不扫描或要求用户选择 `*_bundle`。OCR provider 的 API/适配由 PaperForge-ocr 管理；GUI 可在当前会话将 PaddleOCR token（`PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）或 MinerU 云端 token（`MINERU_API_KEY`）传给子进程，也可由启动环境提供这些变量，不落盘。headless 场景不写用户配置。细节见 [PaperForge-ocr OCR provider research](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
+- **设置**：`gui/src/settings.rs` 推导 `<stem>_translated` 输出目录、管理最近项目与持久化；不扫描或要求用户选择 `*_bundle`。翻译 API 是单一 OpenAI 兼容界面：API 地址（默认本机 Ollama `/v1`）、模型、API Key（可选，本地留空；仅会话传递、不落盘）；旧版 `ollama` 配置会自动迁移。OCR provider 的 API/适配由 PaperForge-ocr 管理；GUI 可在当前会话将 PaddleOCR token（`PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）或 MinerU 云端 token（`MINERU_API_KEY`）传给子进程，也可由启动环境提供这些变量，不落盘。headless 场景不写用户配置。细节见 [PaperForge-ocr OCR provider research](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
 - **图片**：`ImageCache::load_scaled` 异步解码 PNG 预览，`Image::pixels` / `pixels_fit` 绘制；缩略图使用 `pixels` 填满近等比例框。
 - **主题与图标**：`gui/src/theme.rs` 从 Rune `Kit` 派生暖纸张/深青编辑风格；`gui/src/icons.rs` 使用 Rune `Icon` SVG 定义一套一致的线性图标。
 

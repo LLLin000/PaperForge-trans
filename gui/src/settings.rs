@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
-    Ollama,
+    #[serde(alias = "ollama")]
     Openai,
     #[default]
     Mock,
@@ -14,7 +14,6 @@ impl Provider {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Openai => "openai",
-            Self::Ollama => "ollama",
             Self::Mock => "mock",
         }
     }
@@ -33,8 +32,6 @@ pub struct AppSettings {
     pub provider: Provider,
     pub model: String,
     pub base_url: String,
-    pub ollama_url: String,
-    pub ollama_model: String,
     #[serde(skip)]
     pub api_key: String,
     pub font: String,
@@ -57,11 +54,9 @@ impl Default for AppSettings {
             ocr_token: String::new(),
             source_lang: "en".into(),
             target_lang: "zh".into(),
-            provider: Provider::Ollama,
-            model: "gpt-4o-mini".into(),
-            base_url: "https://api.openai.com/v1".into(),
-            ollama_url: "http://127.0.0.1:11434".into(),
-            ollama_model: "hy-mt2-translate:latest".into(),
+            provider: Provider::Openai,
+            model: "hy-mt2-translate:latest".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
             api_key: String::new(),
             font: String::new(),
             glossary: String::new(),
@@ -86,8 +81,9 @@ impl AppSettings {
     pub fn load() -> Self {
         let mut s: Self = Self::config_path()
             .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|bytes| Self::from_json(&bytes))
             .unwrap_or_default();
+        s.prefill_translation_api();
         s.output_auto = s.output.trim().is_empty();
         if !matches!(s.ocr_provider.as_str(), "paddleocr" | "mineru" | "mineru-api") {
             s.ocr_provider = "paddleocr".into();
@@ -95,6 +91,37 @@ impl AppSettings {
         s.prefill_ocr_token();
         s
     }
+    fn from_json(bytes: &[u8]) -> Option<Self> {
+        let mut value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        if value.get("provider").and_then(serde_json::Value::as_str) == Some("ollama") {
+            if let Some(object) = value.as_object_mut() {
+                if let Some(model) = object.remove("ollama_model") {
+                    object.insert("model".into(), model);
+                }
+                if let Some(url) = object.remove("ollama_url") {
+                    let url = url.as_str().unwrap_or_default().trim_end_matches('/');
+                    let url = url.strip_suffix("/v1").unwrap_or(url);
+                    object.insert("base_url".into(), format!("{url}/v1").into());
+                }
+            }
+        }
+        serde_json::from_value(value).ok()
+    }
+
+    pub fn prefill_translation_api(&mut self) {
+        if let Ok(value) = std::env::var("PAPERFORGE_TRANS_BASE_URL") {
+            self.base_url = value;
+        }
+        if let Ok(value) = std::env::var("PAPERFORGE_TRANS_MODEL") {
+            self.model = value;
+        }
+        if self.api_key.trim().is_empty() {
+            self.api_key = std::env::var("PAPERFORGE_TRANS_API_KEY")
+                .or_else(|_| std::env::var("OPENAI_API_KEY"))
+                .unwrap_or_default();
+        }
+    }
+
     pub fn prefill_ocr_token(&mut self) {
         if self.ocr_token.is_empty() {
             self.ocr_token = match self.ocr_provider.as_str() {
@@ -140,6 +167,11 @@ impl AppSettings {
                     | "--out"
                     | "--output"
                     | "--provider"
+                    | "--api-key"
+                    | "--base-url"
+                    | "--model"
+                    | "--ollama-url"
+                    | "--ollama-model"
                     | "--ocr-provider"
                     | "--from"
                     | "--to"
@@ -172,11 +204,20 @@ impl AppSettings {
                 }
                 "--provider" => {
                     self.provider = match value.as_str() {
-                        "ollama" => Provider::Ollama,
+                        "ollama" => {
+                            self.base_url = "http://127.0.0.1:11434/v1".into();
+                            self.model = "hy-mt2-translate:latest".into();
+                            Provider::Openai
+                        }
                         "mock" => Provider::Mock,
                         _ => Provider::Openai,
                     }
                 }
+                "--api-key" => self.api_key = value,
+                "--base-url" => self.base_url = value,
+                "--model" => self.model = value,
+                "--ollama-url" => self.base_url = format!("{}/v1", value.trim_end_matches('/')),
+                "--ollama-model" => self.model = value,
                 "--from" => self.source_lang = value,
                 "--to" => self.target_lang = value,
                 "--font" => self.font = value,
@@ -209,12 +250,6 @@ impl AppSettings {
             .retain(|p| p.pdf != item.pdf || p.output != item.output);
         self.recent.insert(0, item);
         self.recent.truncate(6);
-    }
-    pub fn is_cloud(&self) -> bool {
-        self.provider == Provider::Openai
-    }
-    pub fn missing_api_key(&self) -> bool {
-        self.is_cloud() && self.api_key.trim().is_empty()
     }
 }
 
@@ -307,12 +342,7 @@ pub fn parent_folder_display(path: &str) -> String {
 
 pub fn provider_detail(settings: &AppSettings) -> String {
     match settings.provider {
-        Provider::Ollama => format!("Ollama · {}", settings.ollama_model.trim()),
-        Provider::Openai => format!(
-            "{} · {}",
-            settings.model.trim(),
-            settings.base_url.trim().trim_start_matches("https://").trim_end_matches('/')
-        ),
+        Provider::Openai => format!("{} · {}", settings.model.trim(), settings.base_url.trim()),
         Provider::Mock => "不调用模型，用于检查版式".into(),
     }
 }
@@ -360,6 +390,34 @@ mod tests {
         assert_eq!(s.ocr_provider, "mineru-api");
         assert_eq!(args, vec!["--bundle".to_string(), "ignored".to_string(), "--snap".to_string(), "a.png".to_string()]);
         assert_eq!(s.output, "out");
+    }
+
+    #[test]
+    fn legacy_ollama_cli_provider_uses_unified_api_settings() {
+        let mut settings = AppSettings::default();
+        let mut args = vec![
+            "--provider".to_string(),
+            "ollama".to_string(),
+            "--ollama-url".to_string(),
+            "http://localhost:11434".to_string(),
+            "--ollama-model".to_string(),
+            "local-model".to_string(),
+        ];
+        settings.apply_host_args(&mut args);
+        assert_eq!(settings.provider, Provider::Openai);
+        assert_eq!(settings.base_url, "http://localhost:11434/v1");
+        assert_eq!(settings.model, "local-model");
+    }
+
+    #[test]
+    fn legacy_ollama_settings_migrate_to_openai_compatible_api() {
+        let settings = AppSettings::from_json(
+            br#"{"provider":"ollama","model":"gpt-4o-mini","base_url":"https://api.openai.com/v1","ollama_url":"http://localhost:11434","ollama_model":"local-model"}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.provider, Provider::Openai);
+        assert_eq!(settings.base_url, "http://localhost:11434/v1");
+        assert_eq!(settings.model, "local-model");
     }
 
     #[test]

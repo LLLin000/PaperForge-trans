@@ -18,22 +18,21 @@ paperforge-trans doctor [--json]
 
 - `--bundle` 可选；默认 bundle 为 `<out_dir>/ocr_bundle`。当 `derived/resolved_document.json` 不存在时，调用 PaperForge-ocr 公共 OCR API 解析 PDF；已有可用 bundle 则复用并跳过 OCR。
 - `--ocr-provider` 默认 `paddleocr`；支持 `paddleocr`、`mineru`（本地 MinerU 3.x legacy payload 与 4.x Python SDK/CLI 适配）及 `mineru-api`（MinerU 云端精准 API v4）。不支持仅返回 Markdown 的 MinerU Agent 轻量 API。`--ocr-config` 接受 JSON 配置，由 PaperForge-ocr 解释。
-- `--provider openai` 读环境变量：
-  - `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`）
-  - `PAPERFORGE_TRANS_BASE_URL`（默认 `https://api.openai.com/v1`）
-  - `PAPERFORGE_TRANS_MODEL`（默认 `gpt-4o-mini`）
-- `--provider ollama` 使用本地 Ollama `/api/chat`（如 Hy-MT2）：
-  - `PAPERFORGE_TRANS_OLLAMA_URL`（默认 `http://127.0.0.1:11434`）
-  - `PAPERFORGE_TRANS_OLLAMA_MODEL`（默认 `hy-mt2-translate:latest`）
-- 并发翻译批任务数：`PAPERFORGE_TRANS_WORKERS`（默认 4）。
+- 翻译统一走一个 **OpenAI 兼容接口**（`POST {base_url}/chat/completions`）；本地模型（Ollama `http://127.0.0.1:11434/v1`）与云端服务只是地址/模型/Key 不同，不区分两套客户端。
+  - `--provider openai`：读 `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`，本地可留空，不发送 Authorization 头）、`PAPERFORGE_TRANS_BASE_URL`（回退 `OPENAI_BASE_URL`，默认 `https://api.openai.com/v1`）、`PAPERFORGE_TRANS_MODEL`（回退 `OPENAI_MODEL`，默认 `gpt-4o-mini`）。
+  - `--provider ollama`：兼容别名，映射到同一客户端；默认 `http://127.0.0.1:11434/v1` + `hy-mt2-translate:latest`，也可用 `PAPERFORGE_TRANS_OLLAMA_URL/MODEL` 覆盖。
+  - 生成与可靠性：`PAPERFORGE_TRANS_TIMEOUT`（默认 90s）、`PAPERFORGE_TRANS_MAX_TOKENS`（默认 4096）、`PAPERFORGE_TRANS_TEMPERATURE`（默认 0.2）、`PAPERFORGE_TRANS_MAX_RETRIES`（默认 4）、`PAPERFORGE_TRANS_RETRY_BACKOFF`（默认 1.0s）；429/5xx/网络错误指数退避并优先遵循 `Retry-After`；`finish_reason=length` 明确报错而不是静默截断。
+- 并发翻译批任务数：`PAPERFORGE_TRANS_WORKERS`（默认 4）。每完成一个任务即原子写入翻译缓存，失败/取消后可续跑。
 - 字体解析顺序：`--font` → `PAPERFORGE_TRANS_FONT` → 系统字体（Windows 正文 `STSONG.TTF` 宋体、标题 `msyhbd.ttc` 黑体、西文 `times.ttf`）。
 
 环境变量：
 | 用途 | 变量 | 说明 |
 |---|---|---|
-| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`） | API 密钥 |
-| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_BASE_URL` / `PAPERFORGE_TRANS_MODEL` | 默认 API URL / `gpt-4o-mini` |
-| Ollama 翻译 | `PAPERFORGE_TRANS_OLLAMA_URL` / `PAPERFORGE_TRANS_OLLAMA_MODEL` | 默认 localhost:11434 / `hy-mt2-translate:latest` |
+| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`） | 可选；本地 Ollama 留空 |
+| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_BASE_URL` / `PAPERFORGE_TRANS_MODEL` | 统一 API 地址与模型；`openai` 默认 `https://api.openai.com/v1` / `gpt-4o-mini` |
+| Ollama 兼容别名 | `PAPERFORGE_TRANS_OLLAMA_URL` / `PAPERFORGE_TRANS_OLLAMA_MODEL` | 仅 `--provider ollama` 的回退，内部仍是 `/v1/chat/completions` |
+| 翻译可靠性 | `PAPERFORGE_TRANS_TIMEOUT` / `PAPERFORGE_TRANS_MAX_RETRIES` / `PAPERFORGE_TRANS_RETRY_BACKOFF` | 超时与重试参数 |
+| 翻译生成 | `PAPERFORGE_TRANS_MAX_TOKENS` / `PAPERFORGE_TRANS_TEMPERATURE` | 输出上限与采样温度 |
 | PaddleOCR OCR | `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_API_TOKEN` | PaperForge-ocr 读取的 token |
 | PaddleOCR OCR | `PADDLEOCR_BASE_URL` / `PADDLEOCR_JOB_URL` | 可选服务 URL |
 | PaddleOCR OCR | `PADDLEOCR_MODEL` | 默认 `PaddleOCR-VL-1.6` |
