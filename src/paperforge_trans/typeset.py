@@ -613,6 +613,8 @@ class PlacedLine:
     style: str = "body"
     justify: bool = False
     char_spacing: float = 0.0
+    bold: bool = False
+    italic: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -627,6 +629,8 @@ class PlacedLine:
                 if self.justify
                 else {}
             ),
+            **({"bold": True} if self.bold else {}),
+            **({"italic": True} if self.italic else {}),
         }
 
 
@@ -786,6 +790,12 @@ def typeset_units(
                 (later.target_text or "").strip() for later in stream_units[unit_idx + 1 :]
             )
             style = _unit_style(unit)
+            # Conservative emphasis: source-bold body/caption/footnote maps to the
+            # heading face (Heiti) without changing line spacing/indent; headings
+            # and titles already use the heading face. CJK output never synthesizes
+            # faux italics; italic is recorded and only rendered for Latin-only lines.
+            bold = bool(unit.bold) and style in ("body", "caption", "footnote")
+            measure_style = "heading" if bold else style
             raw_fs = max(1.0, float(unit.font_size or 10.0))
             if cjk:
                 raw_fs = max(raw_fs, _CJK_MIN_FONT.get(style, 9.0))
@@ -830,7 +840,7 @@ def typeset_units(
                     cand_fs = max(4.0, base_fs * k)
                     cand_lh = cand_fs * line_factor
                     candidate_lines = wrap_text(
-                        text, chain_width, cand_fs, measurer, style=style
+                        text, chain_width, cand_fs, measurer, style=measure_style
                     )
                     total_capacity = sum(
                         max(0, int((cf.rect.height + 0.5) / cand_lh))
@@ -844,7 +854,7 @@ def typeset_units(
                 if chosen_fs is None:
                     chosen_fs = max(4.0, base_fs * min_k)
                     all_lines = wrap_text(
-                        text, chain_width, chosen_fs, measurer, style=style
+                        text, chain_width, chosen_fs, measurer, style=measure_style
                     )
                 chain_lh = chosen_fs * line_factor
                 capacities = [
@@ -871,7 +881,7 @@ def typeset_units(
                     y = cf.rect.y0
                     for line in all_lines[cursor : cursor + count]:
                         width = min(
-                            measurer.width(line, chosen_fs, style=style), cf.rect.width
+                            measurer.width(line, chosen_fs, style=measure_style), cf.rect.width
                         )
                         lines.append(
                             PlacedLine(
@@ -886,6 +896,8 @@ def typeset_units(
                                 ),
                                 font_size=chosen_fs,
                                 style=style,
+                                bold=bold,
+                                italic=bool(unit.italic),
                             )
                         )
                         y += chain_lh
@@ -944,7 +956,7 @@ def typeset_units(
                         cand_fs = max(4.0, base_fs * k)
                         cand_lh = cand_fs * line_factor
                         n_lines = len(
-                            wrap_text(text, frame.rect.width, cand_fs, measurer, style=style)
+                            wrap_text(text, frame.rect.width, cand_fs, measurer, style=measure_style)
                         )
                         if n_lines * cand_lh <= avail + 0.5:
                             fitted = (cand_fs, cand_lh)
@@ -1000,7 +1012,7 @@ def typeset_units(
                     frame.rect.width,
                     fs,
                     measurer,
-                    style=style,
+                    style=measure_style,
                     first_indent=indent,
                 )
                 if not wrapped:
@@ -1012,7 +1024,7 @@ def typeset_units(
                         break
                     line_indent = indent if not first_line_done else 0.0
                     max_line_width = max(1.0, frame.rect.width - line_indent)
-                    width = min(measurer.width(line, fs, style=style), max_line_width)
+                    width = min(measurer.width(line, fs, style=measure_style), max_line_width)
                     # A consumed line ending at a frame boundary still continues
                     # in the next frame when wrapped lines remain.
                     continues = consumed < len(wrapped) - 1
@@ -1048,6 +1060,8 @@ def typeset_units(
                             style=style,
                             justify=justify,
                             char_spacing=char_spacing,
+                            bold=bold,
+                            italic=bool(unit.italic),
                         )
                     )
                     cursor_y += line_h

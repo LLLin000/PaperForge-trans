@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -346,13 +347,30 @@ def _read_json_file(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _normalize_block_id(value: Any) -> str:
+    text = str(value or "")
+    return text.rsplit(":", 1)[-1] if ":" in text else text
+
+
+def _caption_label(kind: str, item: dict[str, Any]) -> str:
+    number = item.get("figure_number") if kind == "figure" else item.get("table_number")
+    if number is None:
+        number = item.get("number")
+    if number is not None and str(number).strip():
+        return f"{'Figure' if kind == 'figure' else 'Table'} {number}"
+    caption = str(item.get("caption_text") or item.get("caption") or "")
+    match = re.match(r"^\s*((?:fig(?:ure)?\.?|table)\s*[A-Za-z0-9一二三四五六七八九十]+)", caption, re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
 def _float_metadata(
     root: Path, resolved: dict[str, Any]
-) -> tuple[dict[str, tuple[str, int, str]], dict[str, str], set[str]]:
+) -> tuple[dict[str, tuple[str, int, str]], dict[str, str], set[str], dict[str, str]]:
     """Collect figure/table ownership metadata from resolved doc + inventories."""
     float_assets: dict[str, tuple[str, int, str]] = {}
     caption_owners: dict[str, str] = {}
     inner_ids: set[str] = set()
+    caption_labels: dict[str, str] = {}
 
     def add_item(kind: str, item: Any) -> None:
         if not isinstance(item, dict):
@@ -360,6 +378,7 @@ def _float_metadata(
         ident = str(item.get("figure_id") or item.get("table_id") or item.get("id") or "")
         page = int(item.get("page") or 0)
         label = str(item.get("caption_text") or item.get("caption") or "")[:80]
+        caption_label = _caption_label(kind, item)
         assets = list(item.get("asset_block_ids") or [])
         captions = list(item.get("caption_block_ids") or [])
         legend = item.get("legend_block_id")
@@ -370,6 +389,8 @@ def _float_metadata(
         for bid in captions:
             if ident:
                 caption_owners.setdefault(str(bid), ident)
+            if caption_label:
+                caption_labels.setdefault(str(bid), caption_label)
         for bid in item.get("inner_text_block_ids") or []:
             inner_ids.add(str(bid))
 
@@ -384,29 +405,68 @@ def _float_metadata(
     tbl_inv = _read_json_file(root / "derived" / "table_inventory.json")
     for item in tbl_inv.get("tables") or []:
         add_item("table", item)
-    return float_assets, caption_owners, inner_ids
+    return float_assets, caption_owners, inner_ids, caption_labels
 
 
-def _structure_levels(root: Path) -> dict[str, int]:
+def _structure_metadata(root: Path) -> tuple[dict[str, int], dict[str, str]]:
     data = _read_json_file(root / "exports" / "structure-tree.json")
     levels: dict[str, int] = {}
+    contexts: dict[str, str] = {}
 
-    def walk(nodes: Any) -> None:
+    def walk(nodes: Any, parent_path: list[str]) -> None:
         if not isinstance(nodes, list):
             return
         for node in nodes:
             if not isinstance(node, dict):
                 continue
-            bid = str(node.get("block_id") or "")
-            if ":" in bid:
-                bid = bid.rsplit(":", 1)[-1]
+            title = str(node.get("title") or "").strip()
+            heading_bid = _normalize_block_id(node.get("block_id"))
             level = node.get("level")
-            if bid and isinstance(level, int) and level > 0:
-                levels.setdefault(bid, level)
-            walk(node.get("children"))
+            current_path = parent_path + ([title] if title else [])
+            if heading_bid:
+                if isinstance(level, int) and level > 0:
+                    levels.setdefault(heading_bid, level)
+                contexts.setdefault(heading_bid, " > ".join(parent_path))
+            children = node.get("children") or []
+            child_ids: set[str] = set()
+            for child in children:
+                if isinstance(child, dict):
+                    for bid in child.get("subtree_block_ids") or []:
+                        child_ids.add(_normalize_block_id(bid))
+            for bid in node.get("subtree_block_ids") or []:
+                norm = _normalize_block_id(bid)
+                if not norm or norm == heading_bid or norm in child_ids:
+                    continue
+                if current_path:
+                    contexts.setdefault(norm, " > ".join(current_path))
+            for bid in node.get("own_block_ids") or []:
+                norm = _normalize_block_id(bid)
+                if norm and norm != heading_bid and current_path:
+                    contexts.setdefault(norm, " > ".join(current_path))
+            walk(children, current_path)
 
-    walk(data.get("nodes"))
-    return levels
+    walk(data.get("nodes"), [])
+    return levels, contexts
+
+
+def _span_emphasis(spans: Sequence[dict[str, Any]]) -> tuple[bool, bool]:
+    total = 0
+    bold = 0
+    italic = 0
+    for span in spans:
+        if not isinstance(span, dict):
+            continue
+        weight = len(str(span.get("text") or "").strip())
+        if weight <= 0:
+            weight = 1
+        total += weight
+        if span.get("is_bold"):
+            bold += weight
+        if span.get("is_italic"):
+            italic += weight
+    if total <= 0:
+        return False, False
+    return bold >= 0.6 * total, italic >= 0.6 * total
 
 
 def _quality_warnings(root: Path) -> list[str]:
@@ -494,8 +554,8 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         ]
 
     doc_id = str(resolved.get("doc_id") or _manifest_doc_id(root) or root.name)
-    float_assets, caption_owners, inner_text_ids = _float_metadata(root, resolved)
-    structure_levels = _structure_levels(root)
+    float_assets, caption_owners, inner_text_ids, caption_labels = _float_metadata(root, resolved)
+    structure_levels, section_contexts = _structure_metadata(root)
     warnings.extend(_quality_warnings(root))
 
     # Ensure page sizes for every referenced page.
@@ -580,6 +640,8 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
             warnings.append(f"block {block_id}: translated role has no text")
 
         font_size = evidence_size or _median_span_size(row) or 10.0
+        emphasis_spans = spans or (row or {}).get("span_metadata") or []
+        bold, italic = _span_emphasis(emphasis_spans)
         heading_level = raw.get("heading_level")
         if heading_level is None and row:
             heading_level = row.get("heading_level")
@@ -663,6 +725,10 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 font_size=float(font_size),
                 zone=zone,
                 has_evidence_spans=has_evidence,
+                bold=bold,
+                italic=italic,
+                caption_label=caption_labels.get(block_id, ""),
+                section_context=section_contexts.get(block_id, ""),
             )
         )
 

@@ -3,7 +3,10 @@ from pathlib import Path
 
 from paperforge_trans.bundle import load_bundle
 from paperforge_trans.layout import build_layout
-from paperforge_trans.models import Block, Frame, LayoutSkeleton, Rect
+from paperforge_trans.models import Block, Frame, LayoutSkeleton, Rect, TranslationUnit
+from paperforge_trans.pipeline import TransformRequest, transform
+from paperforge_trans.translate import MockProvider, _build_user_content
+from paperforge_trans.typeset import resolve_font_path
 from paperforge_trans.units import build_units
 
 
@@ -75,6 +78,7 @@ def _write_metadata_bundle(root: Path) -> None:
         "figures": [
             {
                 "figure_id": "figure_001",
+                "figure_number": 1,
                 "page": 1,
                 "asset_block_ids": ["p1_b0"],
                 "caption_block_ids": ["p1_b1"],
@@ -85,6 +89,7 @@ def _write_metadata_bundle(root: Path) -> None:
         "tables": [
             {
                 "table_id": "table_001",
+                "table_number": 1,
                 "page": 1,
                 "asset_block_ids": ["p1_b3"],
                 "caption_block_ids": ["p1_b4"],
@@ -94,7 +99,20 @@ def _write_metadata_bundle(root: Path) -> None:
     }
     (root / "derived" / "resolved_document.json").write_text(json.dumps(resolved), encoding="utf-8")
     (root / "exports" / "structure-tree.json").write_text(
-        json.dumps({"nodes": [{"block_id": "p1_b5", "level": 2, "children": []}]}),
+        json.dumps(
+            {
+                "nodes": [
+                    {
+                        "block_id": "p1_b5",
+                        "level": 2,
+                        "title": "Methods",
+                        "own_block_ids": ["p1:p1_b6"],
+                        "subtree_block_ids": ["p1:p1_b5", "p1:p1_b6"],
+                        "children": [],
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     (root / "quality" / "readiness.json").write_text(
@@ -114,7 +132,23 @@ def _write_metadata_bundle(root: Path) -> None:
                         "page": 1,
                         "page_width_pt": 600.0,
                         "page_height_pt": 800.0,
-                        "spans_by_block": {},
+                        "spans_by_block": {
+                            "p1_b6": [
+                                {
+                                    "text": "body text",
+                                    "size": 10.0,
+                                    "is_bold": True,
+                                    "is_italic": False,
+                                    "bbox": {
+                                        "space": "pdf_user",
+                                        "x0": 40.0,
+                                        "y0": 560.0,
+                                        "x1": 100.0,
+                                        "y1": 570.0,
+                                    },
+                                }
+                            ]
+                        },
                     }
                 ]
             }
@@ -132,6 +166,10 @@ def test_bundle_uses_figure_table_structure_and_quality_metadata(tmp_path: Path)
     assert by_id["p1_b4"].owner_id == "table_001"
     assert by_id["p1_b2"].role == "figure_inner_text"
     assert by_id["p1_b5"].heading_level == 2
+    assert by_id["p1_b1"].caption_label == "Figure 1"
+    assert by_id["p1_b4"].caption_label == "Table 1"
+    assert by_id["p1_b6"].section_context == "Methods"
+    assert by_id["p1_b6"].bold is True
     kinds = {f.kind for f in bundle.floats}
     assert {"figure", "table"} <= kinds
     assert any("OCR readiness status is yellow" in w for w in bundle.warnings)
@@ -164,3 +202,70 @@ def test_caption_continuation_merges_across_pages_by_owner() -> None:
     units = build_units(layout)
     assert len(units) == 1
     assert units[0].block_ids == ["p1_c", "p2_c"]
+
+
+def test_structure_context_and_caption_label_flow_into_prompt() -> None:
+    unit = TranslationUnit(
+        unit_id="u1",
+        kind="caption",
+        role="figure_caption",
+        text="Fig. 1 | A caption.",
+        block_ids=["p1_b1"],
+        caption_label="Figure 1",
+    )
+    content = _build_user_content(unit, source_lang="en", target_lang="zh", glossary={})
+    assert "Figure 1" in content
+    body = TranslationUnit(
+        unit_id="u2",
+        kind="paragraph",
+        role="body_paragraph",
+        text="Some body text.",
+        block_ids=["p1_b6"],
+        context="Results > Methods",
+    )
+    content = _build_user_content(body, source_lang="en", target_lang="zh", glossary={})
+    assert "Results > Methods" in content
+
+
+def test_table_metadata_preserves_asset_and_translates_caption(tmp_path: Path) -> None:
+    import pytest
+
+    pytest.importorskip("reportlab")
+    pytest.importorskip("pypdf")
+    font = resolve_font_path("zh")
+    if font is None:
+        pytest.skip("No CJK-capable font on this runner")
+
+    root = tmp_path / "bundle"
+    _write_metadata_bundle(root)
+    pdf = tmp_path / "source.pdf"
+    from reportlab.pdfgen import canvas
+
+    c = canvas.Canvas(str(pdf), pagesize=(600, 800))
+    c.setFont("Helvetica", 10)
+    c.drawString(40, 740, "Methods")
+    c.drawString(40, 230, "body text")
+    c.rect(40, 80, 520, 120)
+    c.drawString(40, 60, "Table 1 | caption")
+    c.showPage()
+    c.save()
+
+    result = transform(
+        TransformRequest(
+            pdf_path=pdf,
+            bundle_dir=root,
+            output_dir=tmp_path / "out",
+            provider=MockProvider(),
+            preview=False,
+        )
+    )
+    payload = json.loads(result.translation_json.read_text(encoding="utf-8"))
+    assert any(f["kind"] == "table" for f in payload["floats"])
+    assert not any(u["role"] == "table_asset" for u in payload["units"])
+    table_caption = next(u for u in payload["units"] if u["role"] == "table_caption")
+    assert table_caption["caption_label"] == "Table 1"
+    assert table_caption["target_text"].startswith("【模拟译文】")
+    body_unit = next(u for u in payload["units"] if "p1_b6" in u["block_ids"])
+    assert body_unit["bold"] is True
+    assert any(line.get("bold") for line in body_unit["placed_lines"])
+    assert result.translated_pdf is not None and result.translated_pdf.is_file()

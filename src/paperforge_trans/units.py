@@ -128,6 +128,8 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                 target.text = _merge_text(target.text, block.text)
                 target.block_ids.append(block.block_id)
                 target.font_size = max(target.font_size, float(block.font_size or 10.0))
+                if block.caption_label and not target.caption_label:
+                    target.caption_label = block.caption_label
                 continue
         if units:
             prev = units[-1]
@@ -163,6 +165,8 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
             ):
                 prev.text = _merge_text(prev.text, block.text)
                 prev.block_ids.append(block.block_id)
+                prev.bold = prev.bold and block.bold
+                prev.italic = prev.italic and block.italic
                 continue
         units.append(
             TranslationUnit(
@@ -173,8 +177,11 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                 block_ids=[block.block_id],
                 font_size=float(block.font_size or 10.0),
                 heading_level=block.heading_level,
-                context="",
+                context=block.section_context,
                 owner_id=block.owner_id,
+                bold=block.bold,
+                italic=block.italic,
+                caption_label=block.caption_label,
             )
         )
         if kind == "caption" and block.owner_id:

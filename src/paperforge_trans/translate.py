@@ -156,29 +156,31 @@ def _role_instruction(unit: TranslationUnit, target_lang: str) -> str:
                 re.IGNORECASE,
             )
         )
+        label_hint = f"该图注/表注属于 {unit.caption_label}。" if unit.caption_label else ""
         if zh:
             if has_label:
                 return (
                     "这是一段图注或表注。请翻译为简洁准确的中文图注，保留“Fig. 1 |”"
                     "“Table 1 |”这类开头标签（可译为“图1 |”“表1 |”），保留分图标号 "
-                    "a/b/c、数学符号、引用标记和数字；只输出图注译文。"
+                    "a/b/c、数学符号、引用标记和数字；只输出图注译文。" + label_hint
                 )
             return (
                 "这是一段图注或表注的续写内容，原文没有图号或表号。不要自行添加"
                 "“图1”“表1”等编号或标签，直接翻译续写内容，保留分图标号 a/b/c、"
-                "数学符号、引用标记和数字；只输出译文。"
+                "数学符号、引用标记和数字；只输出译文。" + label_hint
             )
+        label_hint = f" This caption belongs to {unit.caption_label}." if unit.caption_label else ""
         if has_label:
             return (
                 "This is a figure/table caption. Translate it into a concise accurate caption; "
                 "preserve the leading label such as 'Fig. 1 |', panel letters a/b/c, math "
-                "symbols, citations and numbers; output only the caption."
+                "symbols, citations and numbers; output only the caption." + label_hint
             )
         return (
             "This is a continuation of a figure/table caption with no label in the source. "
             "Do not invent 'Fig. 1' or 'Table 1' labels; translate the continuation, "
             "preserving panel letters a/b/c, math symbols, citations and numbers; output "
-            "only the translation."
+            "only the translation." + label_hint
         )
     if role == "abstract_body":
         if zh:
@@ -590,13 +592,15 @@ class TranslationCache:
         unit: TranslationUnit,
     ) -> str:
         payload = {
-            "cache_version": 4,
+            "cache_version": 5,
             "provider": provider_name,
             "source_lang": source_lang,
             "target_lang": target_lang,
             "glossary": sorted(glossary.items()),
             "kind": unit.kind,
             "text": unit.text,
+            "context": unit.context,
+            "caption_label": unit.caption_label,
         }
         blob = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         return hashlib.sha256(blob).hexdigest()
@@ -652,7 +656,7 @@ def _plan_tasks(units: Sequence[TranslationUnit]) -> list[_TranslationTask]:
             i += 1
             continue
         if kind == "heading" or role in _HEADING_ROLES:
-            parent_context = context()
+            parent_context = unit.context or context()
             level = unit.heading_level if isinstance(unit.heading_level, int) and unit.heading_level > 0 else 1
             while section_path and section_path[-1][0] >= level:
                 section_path.pop()
@@ -678,12 +682,14 @@ def _plan_tasks(units: Sequence[TranslationUnit]) -> list[_TranslationTask]:
                 nxt = units[j]
                 if not (nxt.kind == "paragraph" and nxt.role == "body_paragraph"):
                     break
+                if nxt.context and unit.context and nxt.context != unit.context:
+                    break
                 if total + len(nxt.text) > _MAX_BATCH_CHARS:
                     break
                 group.append(nxt)
                 total += len(nxt.text)
                 j += 1
-            ctx = context()
+            ctx = unit.context or context()
             for member in group:
                 member.context = ctx
             if len(group) == 1:
@@ -703,7 +709,7 @@ def _plan_tasks(units: Sequence[TranslationUnit]) -> list[_TranslationTask]:
                 tasks.append(_TranslationTask(group, probe, batch=True))
             i = j
             continue
-        unit.context = context()
+        unit.context = unit.context or context()
         tasks.append(_TranslationTask([unit], unit))
         i += 1
     return tasks
