@@ -119,8 +119,20 @@ def is_translatable(block: Block) -> bool:
     if block.role not in TRANSLATE_ROLES or not block.text.strip():
         return False
     # Upstream occasionally labels badges/DOI lines on page 1 as body_paragraph.
-    # Frontmatter-zone prose is only translated for title/heading/abstract roles.
-    if block.zone.upper() == "FRONTMATTER" and block.role not in HEADING_ROLES and block.role != "abstract_body":
+    # Keep short frontmatter chrome out, but translate real prose/captions/footnotes
+    # (sub-PDF bundles can mark every page as frontmatter).
+    if block.zone.upper() == "FRONTMATTER":
+        if block.role in HEADING_ROLES or block.role in CAPTION_ROLES:
+            return True
+        if block.role in ("abstract_body", "footnote"):
+            return True
+        if block.role == "body_paragraph" and len(block.text.strip()) >= 120:
+            if any(
+                marker in block.text
+                for marker in ("✉", "@", "doi.org", "Received", "Accepted", "Published online")
+            ):
+                return False
+            return True
         return False
     return True
 
@@ -266,6 +278,7 @@ class TranslationUnit:
     heading_level: int | None = None
     target_text: str = ""
     context: str = ""
+    owner_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -278,4 +291,5 @@ class TranslationUnit:
             "source_text": self.text,
             "target_text": self.target_text,
             "context": self.context,
+            "owner_id": self.owner_id,
         }

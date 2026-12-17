@@ -98,6 +98,14 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         print(f"pdf={pdf_info}")
         print(f"layout={result.layout_json}")
         print(f"translation={result.translation_json}")
+        stages = result.performance.get("stages", [])
+        if isinstance(stages, list):
+            summary = " ".join(
+                f"{item['stage']}={item['duration_ms']}ms"
+                for item in stages
+                if isinstance(item, dict)
+            )
+            print(f"perf: total={result.performance.get('total_ms', 0)}ms {summary}")
         for warning in result.warnings:
             print(f"warning: {warning}", file=sys.stderr)
     return 0

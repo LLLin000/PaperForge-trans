@@ -430,8 +430,17 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
             else:
                 ev_plain = re.sub(r"</?(?:sup|sub)>", "", evidence_text, flags=re.IGNORECASE)
                 ratio = len(ev_plain) / max(1, len(provider_text))
-                if 0.75 <= ratio <= 1.35 and not (
-                    "<sup>" in evidence_text.lower() or "<sub>" in evidence_text.lower()
+                # Evidence span joining reconstructs superscripts/stacked fractions
+                # from glyph geometry and can flatten \\frac into stray sub/sup tags;
+                # provider OCR keeps LaTeX math, so prefer it when it has math markup.
+                provider_has_latex = "$" in provider_text or "\\" in provider_text
+                min_ratio = 0.45 if provider_has_latex else 0.75
+                if min_ratio <= ratio <= 1.35 and (
+                    provider_has_latex
+                    or not (
+                        "<sup>" in evidence_text.lower()
+                        or "<sub>" in evidence_text.lower()
+                    )
                 ):
                     # Provider OCR text is cleaner prose; evidence supplies geometry.
                     text = provider_text
@@ -462,7 +471,29 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         # Recovery: PDF evidence proves this unknown-role block is a multi-line
         # prose block (not a URL, author affiliation list, or header/footer).
         span_lines = sum(1 for s in spans if str(s.get("text") or "").strip())
-        if role == "unknown" and _looks_like_formula(text):
+        if (
+            role == "unknown"
+            and len(text.strip()) <= 1200
+            and re.match(
+                r"^\s*(?:\$\s*\^\s*(?:\{[^}]*\}|[*∗†‡\d])\s*\$|[†‡*∗]|\\dagger|\\ddagger)",
+                text,
+            )
+        ):
+            role = "footnote"
+            warnings.append(
+                f"block {block_id}: promoted unknown role to footnote from marker/size"
+            )
+        elif (
+            role in FLOAT_ROLES
+            and role in ("formula", "equation", "display_equation")
+            and re.search(r"\\bullet\b|^\s*[•·]", text)
+            and re.search(r"[A-Za-z]{3,}", text)
+        ):
+            role = "body_paragraph"
+            warnings.append(
+                f"block {block_id}: promoted bullet-list formula to body_paragraph"
+            )
+        elif role == "unknown" and _looks_like_formula(text):
             role = "formula"
             warnings.append(
                 f"block {block_id}: promoted unknown role to formula from L2 evidence"
@@ -506,7 +537,10 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
             block.page == 1
             and block.role == "frontmatter_noise"
             and 5 <= len(block.text.strip()) <= 300
-            and block.font_size >= max(14.0, 1.8 * body_median)
+            and "\n" not in block.text.strip()
+            and "@" not in block.text
+            and "http" not in block.text.lower()
+            and block.font_size >= max(14.0, 1.45 * body_median)
         ):
             block.role = "paper_title"
             warnings.append(
@@ -514,18 +548,34 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 f"(font {block.font_size:.1f}pt vs body {body_median:.1f}pt)"
             )
 
+    # On a page with a recognized title, long body-like blocks above the title
+    # are metadata/legal notices (e.g. attribution disclaimers), not paper prose.
+    title_by_page = {
+        block.page: block for block in blocks if block.role == "paper_title"
+    }
+    for block in blocks:
+        title_block = title_by_page.get(block.page)
+        if (
+            title_block is not None
+            and block is not title_block
+            and block.zone.upper() == "FRONTMATTER"
+            and block.role == "body_paragraph"
+            and block.rect.y0 < title_block.rect.y0
+        ):
+            block.role = "frontmatter_noise"
+            warnings.append(
+                f"block {block.block_id}: demoted frontmatter body above paper title"
+            )
+
     blocks.sort(key=lambda b: (b.reading_order, b.page, b.rect.y0, b.rect.x0))
 
     floats: list[FloatRegion] = []
     for raw in resolved.get("blocks") or []:
-        role = str(raw.get("role") or "")
-        if role not in FLOAT_ROLES:
-            continue
         block_id = str(raw.get("block_id") or "")
         match = next((b for b in blocks if b.block_id == block_id), None)
-        if match is None:
+        if match is None or match.role not in FLOAT_ROLES:
             continue
-        kind = role.replace("_asset", "")
+        kind = match.role.replace("_asset", "")
         floats.append(
             FloatRegion(
                 float_id=block_id,

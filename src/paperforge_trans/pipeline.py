@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,7 @@ class TransformResult:
     unit_count: int
     frame_count: int
     float_count: int
+    performance: dict[str, object] = field(default_factory=dict)
 
 
 def _write_json(path: Path, payload: object) -> None:
@@ -81,6 +83,7 @@ def _build_translation_payload(
     units: Sequence[TranslationUnit],
     typeset: TypesetResult,
     provider_name: str,
+    performance: dict[str, object] | None = None,
 ) -> dict[str, object]:
     lines_by_unit: dict[str, list[dict[str, object]]] = defaultdict(list)
     for line in typeset.lines:
@@ -114,6 +117,7 @@ def _build_translation_payload(
         "floats": [f.to_dict() for f in layout.floats],
         "units": item_payloads,
         "warnings": list(layout.warnings),
+        "performance": performance or {},
     }
 
 
@@ -132,22 +136,73 @@ def transform(
     bundle_dir = Path(request.bundle_dir)
     output_dir = Path(request.output_dir)
 
+    stages: list[dict[str, object]] = []
+    total_start = time.perf_counter()
+
+    def finish_stage(stage: str, started: float, effect: dict[str, object]) -> int:
+        duration_ms = int(round((time.perf_counter() - started) * 1000))
+        stages.append({"stage": stage, "duration_ms": duration_ms, "effect": effect})
+        return duration_ms
+
+    def emit_stage(event: str, duration_ms: int, effect: dict[str, object], **extra: object) -> None:
+        emit(event, {**extra, "duration_ms": duration_ms, "effect": effect})
+
+    started = time.perf_counter()
     bundle = load_bundle(bundle_dir, pdf_path=pdf_path)
-    layout = build_layout(bundle)
-    emit(
-        "layout_done",
+    finish_stage(
+        "load_bundle",
+        started,
         {
-            "doc_id": layout.doc_id,
-            "pages": layout.page_count,
-            "frames": len(layout.frames),
-            "floats": len(layout.floats),
-            "warnings": len(layout.warnings),
+            "pages": len(bundle.page_sizes),
+            "blocks": len(bundle.blocks),
+            "floats": len(bundle.floats),
+            "warnings": len(bundle.warnings),
         },
     )
 
+    started = time.perf_counter()
+    layout = build_layout(bundle)
+    duration = finish_stage(
+        "layout",
+        started,
+        {
+            "doc_id": layout.doc_id,
+            "pages": layout.page_count,
+            "columns_per_page": layout.column_counts,
+            "frames": len(layout.frames),
+            "floats": len(layout.floats),
+            "floats_by_kind": dict(Counter(f.kind for f in layout.floats)),
+            "warnings": len(layout.warnings),
+        },
+    )
+    emit_stage(
+        "layout_done",
+        duration,
+        stages[-1]["effect"],  # type: ignore[arg-type]
+        doc_id=layout.doc_id,
+        pages=layout.page_count,
+        frames=len(layout.frames),
+        floats=len(layout.floats),
+        warnings=len(layout.warnings),
+    )
+
+    started = time.perf_counter()
     units = build_units(layout)
+    finish_stage(
+        "build_units",
+        started,
+        {
+            "units": len(units),
+            "by_role": dict(Counter(u.role for u in units)),
+            "by_kind": dict(Counter(u.kind for u in units)),
+            "source_chars": sum(len(u.text) for u in units),
+        },
+    )
+
+    started = time.perf_counter()
     provider = request.provider or OpenAICompatProvider.from_env()
     cache = TranslationCache(output_dir / ".translation_cache.json")
+    translate_stats: dict[str, object] = {}
     translate_units(
         units,
         provider,
@@ -156,9 +211,30 @@ def transform(
         glossary=request.glossary,
         cache=cache,
         progress=progress,
+        stats=translate_stats,
     )
-    emit("translated", {"units": len(units), "provider": provider.name})
+    source_chars = sum(len(u.text) for u in units)
+    target_chars = sum(len(u.target_text) for u in units)
+    translate_effect = {
+        "provider": provider.name,
+        "units": len(units),
+        "tasks": translate_stats.get("tasks", 0),
+        "cache_hits": translate_stats.get("cache_hits", 0),
+        "provider_calls": translate_stats.get("provider_calls", 0),
+        "batch_fallbacks": translate_stats.get("batch_fallbacks", 0),
+        "source_chars": source_chars,
+        "target_chars": target_chars,
+        "target_source_ratio": round(target_chars / max(1, source_chars), 3),
+        **{
+            k: v
+            for k, v in translate_stats.items()
+            if k not in {"tasks", "cache_hits", "provider_calls", "batch_fallbacks"}
+        },
+    }
+    duration = finish_stage("translate", started, translate_effect)
+    emit_stage("translated", duration, translate_effect, units=len(units), provider=provider.name)
 
+    started = time.perf_counter()
     typography: Typography | None = None
     measurer: Measurer = request.measurer or ApproxMeasurer()
     if request.measurer is None:
@@ -171,17 +247,52 @@ def transform(
             )
     elif request.font_path is not None:
         typography = resolve_typography(request.target_lang, request.font_path)
+    finish_stage(
+        "typography",
+        started,
+        {
+            "measurer": type(measurer).__name__,
+            "body_cjk": typography.body_cjk.name if typography else None,
+            "heading_cjk": typography.heading_cjk.name if typography else None,
+            "body_latin": typography.body_latin.name if typography and typography.body_latin else None,
+            "heading_latin": (
+                typography.heading_latin.name if typography and typography.heading_latin else None
+            ),
+        },
+    )
 
+    started = time.perf_counter()
     cjk_target = request.target_lang.lower().split("-")[0] in ("zh", "ja", "ko")
     typeset = fit_typeset(units, layout, measurer, cjk=cjk_target)
-    emit(
+    unit_source_fs = {u.unit_id: float(u.font_size or 10.0) for u in units}
+    ratios = [
+        line.font_size / max(4.0, unit_source_fs.get(line.unit_id, 10.0))
+        for line in typeset.lines
+    ]
+    shrunken_units = 0
+    for unit in units:
+        placed = [line.font_size for line in typeset.lines if line.unit_id == unit.unit_id]
+        if placed and max(placed) < max(4.0, float(unit.font_size or 10.0)) * 0.95:
+            shrunken_units += 1
+    typeset_effect = {
+        "scale": typeset.scale,
+        "lines": len(typeset.lines),
+        "lines_by_style": dict(Counter(line.style for line in typeset.lines)),
+        "extension_pages": len(typeset.extension_pages),
+        "overflow": bool(typeset.overflow),
+        "overflow_units": len(typeset.overflow_units),
+        "min_font_ratio": round(min(ratios), 3) if ratios else None,
+        "shrunken_units": shrunken_units,
+    }
+    duration = finish_stage("typeset", started, typeset_effect)
+    emit_stage(
         "typeset_done",
-        {
-            "scale": typeset.scale,
-            "lines": len(typeset.lines),
-            "extension_pages": len(typeset.extension_pages),
-            "overflow": typeset.overflow,
-        },
+        duration,
+        typeset_effect,
+        scale=typeset.scale,
+        lines=len(typeset.lines),
+        extension_pages=len(typeset.extension_pages),
+        overflow=typeset.overflow,
     )
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -196,6 +307,7 @@ def transform(
             typography = resolve_typography(request.target_lang, request.font_path)
         if typography is None:
             raise RuntimeError("Font path required for PDF composition")
+        started = time.perf_counter()
         translated_pdf = compose_pdf(
             pdf_path,
             output_dir / "translated.pdf",
@@ -203,24 +315,42 @@ def transform(
             typeset,
             typography=typography,
         )
-        emit("composed", {"pdf": str(translated_pdf)})
+        compose_effect = {
+            "pdf": translated_pdf.name,
+            "pages": layout.page_count + len(typeset.extension_pages),
+            "lines_drawn": len(typeset.lines),
+            "bytes": translated_pdf.stat().st_size if translated_pdf.is_file() else 0,
+        }
+        duration = finish_stage("compose", started, compose_effect)
+        emit_stage("composed", duration, compose_effect, pdf=str(translated_pdf))
         if request.preview:
+            started = time.perf_counter()
             preview_dir = output_dir / "previews"
             pages = request.preview_pages
             if pages is None:
                 total_pages = layout.page_count + len(typeset.extension_pages)
                 pages = list(range(1, min(total_pages, 2) + 1))
             preview_paths = render_previews(translated_pdf, preview_dir, pages=pages)
+            preview_effect = {
+                "previews": len(preview_paths),
+                "pages": list(pages),
+                "bytes": sum(p.stat().st_size for p in preview_paths if p.is_file()),
+            }
+            duration = finish_stage("preview", started, preview_effect)
+            emit_stage("previews_done", duration, preview_effect)
 
+    total_ms = int(round((time.perf_counter() - total_start) * 1000))
+    performance: dict[str, object] = {"total_ms": total_ms, "stages": stages}
     payload = _build_translation_payload(
         request=request,
         layout=layout,
         units=units,
         typeset=typeset,
         provider_name=provider.name,
+        performance=performance,
     )
     _write_json(translation_json, payload)
-    emit("artifacts_written", {"output_dir": str(output_dir)})
+    emit("artifacts_written", {"output_dir": str(output_dir), "performance": performance})
 
     return TransformResult(
         doc_id=layout.doc_id,
@@ -235,6 +365,7 @@ def transform(
         unit_count=len(units),
         frame_count=len(layout.frames),
         float_count=len(layout.floats),
+        performance=performance,
     )
 
 

@@ -27,7 +27,7 @@ from .typeset import (
     PlacedLine,
     TypesetResult,
     Typography,
-    iter_rich_runs,
+    iter_styled_runs,
     register_reportlab_font,
 )
 
@@ -67,9 +67,11 @@ def _draw_rich_line(
     line_h = max(1.0, line.rect.height)
     baseline_top = line.rect.y0 + (line_h - fs) / 2.0 + 0.88 * fs
     x = line.rect.x0
-    for run_text, script, is_cjk in iter_rich_runs(line.text):
-        path = typography.path_for(line.style, cjk=is_cjk)
-        fname = font_names[path]
+    for run_text, script, path in iter_styled_runs(line.text, line.style, typography):
+        fname = font_names.get(path)
+        if fname is None:
+            fname = register_reportlab_font(path)
+            font_names[path] = fname
         scale = _SCRIPT_SCALE if script in ("sup", "sub") else 1.0
         run_fs = fs * scale
         dy_top = 0.0
@@ -114,14 +116,8 @@ def compose_pdf(
         )
 
     font_names: dict[Path, str] = {}
-    for path in (
-        typography.body_cjk,
-        typography.heading_cjk,
-        typography.body_latin,
-        typography.heading_latin,
-    ):
-        if path is not None:
-            font_names[path] = register_reportlab_font(path)
+    for path in typography.font_paths():
+        font_names[path] = register_reportlab_font(path)
     lines_by_page = _group_lines_by_page(typeset.lines)
     erase_rects_by_page: dict[int, list[Rect]] = defaultdict(list)
     for block in layout.blocks:

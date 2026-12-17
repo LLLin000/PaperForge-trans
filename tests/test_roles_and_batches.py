@@ -2,6 +2,7 @@ from paperforge_trans.bundle import _looks_like_formula
 from paperforge_trans.models import Block, Rect, TranslationUnit, is_translatable
 from paperforge_trans.translate import (
     MockProvider,
+    TranslationProvider,
     _clean_unit_output,
     _plan_tasks,
     translate_units,
@@ -67,6 +68,60 @@ def test_formula_detector_recognizes_math_but_not_prose() -> None:
     assert not _looks_like_formula(
         "Deep learning models have shown great promise in medical image segmentation."
     )
+
+
+def test_untranslated_heading_is_retried_with_generic_prompt() -> None:
+    class RetryProvider(TranslationProvider):
+        name = "retry-test"
+
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def translate(self, units, *, source_lang, target_lang, glossary):
+            del source_lang, target_lang, glossary
+            texts = [u.text for u in units]
+            self.calls.append(texts)
+            if len(self.calls) == 1:
+                return list(texts)  # model leaves the heading in English
+            return ["1 引言" for _ in texts]
+
+    provider = RetryProvider()
+    unit = _u("h1", "heading", "section_heading", "1 Introduction", level=1)
+    stats: dict[str, object] = {}
+    out = translate_units(
+        [unit],
+        provider,
+        source_lang="en",
+        target_lang="zh",
+        glossary={},
+        stats=stats,
+    )
+    assert out[0].target_text == "1 引言"
+    assert len(provider.calls) == 2
+    assert stats["retranslated"] == 1
+    assert stats["provider_calls"] == 2
+
+
+def test_math_is_protected_from_provider_and_restored() -> None:
+    class EchoProvider(TranslationProvider):
+        name = "math-echo"
+
+        def translate(self, units, *, source_lang, target_lang, glossary):
+            del source_lang, target_lang, glossary
+            return [f"译文 {u.text}" for u in units]
+
+    unit = _u("m1", "paragraph", "body_paragraph", "Patch size $ 4 \\times 4 $.")
+    out = translate_units(
+        [unit],
+        EchoProvider(),
+        source_lang="en",
+        target_lang="zh",
+        glossary={},
+    )
+    assert "⟦" not in out[0].target_text
+    assert "MATH" not in out[0].target_text
+    assert "4 × 4" in out[0].target_text
+    assert "\\times" not in out[0].target_text
 
 
 def test_clean_unit_output_removes_leaks_and_hallucinated_tags() -> None:

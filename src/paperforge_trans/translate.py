@@ -11,9 +11,10 @@ import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .mathrich import protect_math, restore_math_with_count
 from .models import TranslationUnit
 
 LANG_NAMES = {
@@ -126,16 +127,36 @@ def _role_instruction(unit: TranslationUnit, target_lang: str) -> str:
             "numbering, hierarchy and acronyms; no final period; output only the heading."
         )
     if kind == "caption" or role in ("figure_caption", "table_caption"):
+        has_label = bool(
+            re.search(
+                r"^\s*(?:fig(?:ure)?\.?|table|图|表)\s*[A-Za-z0-9一二三四五六七八九十]+",
+                unit.text,
+                re.IGNORECASE,
+            )
+        )
         if zh:
+            if has_label:
+                return (
+                    "这是一段图注或表注。请翻译为简洁准确的中文图注，保留“Fig. 1 |”"
+                    "“Table 1 |”这类开头标签（可译为“图1 |”“表1 |”），保留分图标号 "
+                    "a/b/c、数学符号、引用标记和数字；只输出图注译文。"
+                )
             return (
-                "这是一段图注或表注。请翻译为简洁准确的中文图注，保留“Fig. 1 |”"
-                "“Table 1 |”这类开头标签（可译为“图1 |”“表1 |”），保留分图标号 "
-                "a/b/c、数学符号、引用标记和数字；只输出图注译文。"
+                "这是一段图注或表注的续写内容，原文没有图号或表号。不要自行添加"
+                "“图1”“表1”等编号或标签，直接翻译续写内容，保留分图标号 a/b/c、"
+                "数学符号、引用标记和数字；只输出译文。"
+            )
+        if has_label:
+            return (
+                "This is a figure/table caption. Translate it into a concise accurate caption; "
+                "preserve the leading label such as 'Fig. 1 |', panel letters a/b/c, math "
+                "symbols, citations and numbers; output only the caption."
             )
         return (
-            "This is a figure/table caption. Translate it into a concise accurate caption; "
-            "preserve the leading label such as 'Fig. 1 |', panel letters a/b/c, math "
-            "symbols, citations and numbers; output only the caption."
+            "This is a continuation of a figure/table caption with no label in the source. "
+            "Do not invent 'Fig. 1' or 'Table 1' labels; translate the continuation, "
+            "preserving panel letters a/b/c, math symbols, citations and numbers; output "
+            "only the translation."
         )
     if role == "abstract_body":
         if zh:
@@ -190,6 +211,16 @@ def _build_user_content(
             "严格保留文中的 <sup>...</sup> 与 <sub>...</sub> 标签及其中的内容。"
             if zh
             else " Keep every <sup>...</sup> and <sub>...</sub> tag and its content exactly."
+        )
+    if "⟦" in unit.text:
+        markers = list(dict.fromkeys(re.findall(r"⟦MATH\d+⟧", unit.text)))
+        listed = "、".join(markers[:6]) if markers else "⟦MATH0⟧"
+        instruction += (
+            f" 文中的公式占位符 {listed} 必须原样保留（包括符号与编号），"
+            "不要翻译、改写、删除或调整顺序。"
+            if zh
+            else f" Formula placeholders {listed} must be kept verbatim (symbols and "
+            "numbers); do not translate, rewrite, delete or reorder them."
         )
     if unit.context:
         if zh:
@@ -587,6 +618,19 @@ def _parse_batch(raw: str, expected: int) -> list[str] | None:
     return None
 
 
+def _needs_retranslate(source: str, target: str, target_lang: str) -> bool:
+    """Detect outputs the model left in English when the target is Chinese."""
+    if not _is_zh_target(target_lang):
+        return False
+    src_plain = _plain_tags(source)
+    tgt_plain = _plain_tags(target)
+    if re.search(r"[\u4e00-\u9fff]", tgt_plain):
+        return False
+    if len(re.findall(r"[A-Za-z]", src_plain)) < 8:
+        return False
+    return bool(re.search(r"[A-Za-z]{3,}", tgt_plain))
+
+
 def translate_units(
     units: Sequence[TranslationUnit],
     provider: TranslationProvider,
@@ -596,16 +640,33 @@ def translate_units(
     glossary: Mapping[str, str] | None = None,
     cache: TranslationCache | None = None,
     progress: Callable[[str, dict[str, object]], None] | None = None,
+    stats: dict[str, object] | None = None,
 ) -> list[TranslationUnit]:
-    """Translate units with role-aware prompts, paragraph chunks, and parallelism."""
+    """Translate units with role prompts, paragraph chunks, math protection, retries."""
     glossary = glossary or {}
-    tasks = _plan_tasks(units)
+    originals = list(units)
+    work_units: list[TranslationUnit] = []
+    tokens_by_uid: dict[str, list[str]] = {}
+    for unit in originals:
+        protected, tokens = protect_math(unit.text)
+        tokens_by_uid[unit.unit_id] = tokens
+        work = replace(unit, text=protected, target_text="")
+        work_units.append(work)
+
+    tasks = _plan_tasks(work_units)
     pending: list[_TranslationTask] = []
+    cache_hits = 0
+    single_key_by_uid: dict[str, str] = {}
+    batch_uids: set[str] = set()
     for task in tasks:
         if cache is not None:
             task.cache_key = cache.key(
                 provider.name, source_lang, target_lang, glossary, task.probe
             )
+            if not task.batch:
+                single_key_by_uid[task.units[0].unit_id] = task.cache_key
+            else:
+                batch_uids.update(member.unit_id for member in task.units)
             cached = cache.get(task.cache_key)
             if cached is not None:
                 if task.batch:
@@ -615,14 +676,17 @@ def translate_units(
                             member.target_text = _clean_unit_output(
                                 target, source_text=member.text
                             )
+                        cache_hits += 1
                         continue
                 else:
                     task.units[0].target_text = _clean_unit_output(
                         cached, source_text=task.units[0].text
                     )
+                    cache_hits += 1
                     continue
         pending.append(task)
 
+    batch_fallbacks = 0
     if pending:
         if progress:
             progress(
@@ -634,7 +698,7 @@ def translate_units(
                 },
             )
 
-        def run_task(task: _TranslationTask) -> tuple[list[str], str | None]:
+        def run_task(task: _TranslationTask) -> tuple[list[str], str | None, bool]:
             if task.batch:
                 raw = provider.translate(
                     [task.probe],
@@ -648,7 +712,7 @@ def translate_units(
                         _clean_unit_output(part, source_text=member.text)
                         for part, member in zip(parts, task.units, strict=True)
                     ]
-                    return cleaned, raw
+                    return cleaned, raw, False
                 parts = provider.translate(
                     task.units,
                     source_lang=source_lang,
@@ -664,7 +728,7 @@ def translate_units(
                     _clean_unit_output(part, source_text=member.text)
                     for part, member in zip(parts, task.units, strict=True)
                 ]
-                return cleaned, None
+                return cleaned, None, True
             raw = provider.translate(
                 [task.probe],
                 source_lang=source_lang,
@@ -672,7 +736,7 @@ def translate_units(
                 glossary=glossary,
             )[0]
             cleaned = _clean_unit_output(raw, source_text=task.probe.text)
-            return [cleaned], cleaned
+            return [cleaned], cleaned, False
 
         workers = max(1, int(os.environ.get("PAPERFORGE_TRANS_WORKERS", "4")))
         if workers > 1 and len(pending) > 1:
@@ -682,17 +746,65 @@ def translate_units(
         else:
             results = [run_task(task) for task in pending]
 
-        for task, (parts, cache_value) in zip(pending, results, strict=True):
+        for task, (parts, cache_value, fallback) in zip(pending, results, strict=True):
             if len(parts) != len(task.units):
                 raise TranslationError(
                     f"provider returned {len(parts)} translations for {len(task.units)} units"
                 )
+            if fallback:
+                batch_fallbacks += 1
             for member, target in zip(task.units, parts, strict=True):
                 member.target_text = target
             if cache is not None and cache_value is not None:
                 cache.put(task.cache_key, cache_value)
-        if cache is not None:
-            cache.save()
         if progress:
             progress("translate_done", {"count": sum(len(t.units) for t in pending)})
-    return list(units)
+
+    retranslated = 0
+    cache_dirty = False
+    for work in work_units:
+        target = work.target_text or ""
+        if not _needs_retranslate(work.text, target, target_lang):
+            continue
+        generic = replace(work, kind="paragraph", role="body_paragraph", context="")
+        raw = provider.translate(
+            [generic],
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+        )[0]
+        cleaned = _clean_unit_output(raw, source_text=work.text)
+        if not _needs_retranslate(work.text, cleaned, target_lang):
+            work.target_text = cleaned
+            retranslated += 1
+            cache_key = single_key_by_uid.get(work.unit_id)
+            if cache is not None and cache_key is not None and work.unit_id not in batch_uids:
+                cache.put(cache_key, cleaned)
+                cache_dirty = True
+
+    if cache is not None and (cache_dirty or pending):
+        cache.save()
+
+    math_tokens = 0
+    missing_math = 0
+    for original, work in zip(originals, work_units, strict=True):
+        tokens = tokens_by_uid.get(original.unit_id, [])
+        raw_target = work.target_text or ""
+        restored, restored_count = restore_math_with_count(raw_target, tokens)
+        math_tokens += len(tokens)
+        missing_math += max(0, len(tokens) - restored_count)
+        original.target_text = restored
+
+    if stats is not None:
+        stats.update(
+            {
+                "tasks": len(tasks),
+                "cache_hits": cache_hits,
+                "provider_calls": len(pending) + batch_fallbacks + retranslated,
+                "batch_fallbacks": batch_fallbacks,
+                "retranslated": retranslated,
+                "math_tokens": math_tokens,
+                "missing_math": missing_math,
+            }
+        )
+    return originals

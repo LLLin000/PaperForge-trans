@@ -221,7 +221,12 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
 
         groups = _assign_columns(translated, bands, content_w)
         page_floats = [f.rect for f in bundle.floats if f.page == page]
+        page_footnotes = sorted(
+            (b for b in translated if b.role == "footnote"),
+            key=lambda b: (b.rect.y0, b.rect.x0, b.reading_order),
+        )
         for col, group in groups.items():
+            group = [b for b in group if b.role != "footnote"]
             for run in _split_runs(group, gap_threshold):
                 block_ids = [b.block_id for b in run]
                 run_id_set = set(block_ids)
@@ -252,6 +257,26 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
                     block_ids=block_ids,
                 )
                 frames_raw.append((page, order_hint, frame))
+        if page_footnotes:
+            if len(page_footnotes) == 1:
+                foot = page_footnotes[0]
+                x0, x1 = foot.rect.x0, foot.rect.x1
+                column = -1
+            else:
+                x0 = min(b.rect.x0 for b in page_footnotes)
+                x1 = max(b.rect.x1 for b in page_footnotes)
+                column = -1
+            foot_top = min(b.rect.y0 for b in page_footnotes)
+            order_hint = min(b.reading_order for b in page_footnotes)
+            frame = Frame(
+                frame_id="",
+                page=page,
+                column=column,
+                rect=Rect(x0, foot_top, x1, page_h * 0.93),
+                order=order_hint,
+                block_ids=[b.block_id for b in page_footnotes],
+            )
+            frames_raw.append((page, order_hint, frame))
 
     frames_raw.sort(key=lambda item: (item[0], item[1], item[2].rect.y0, item[2].rect.x0))
     frames: list[Frame] = []

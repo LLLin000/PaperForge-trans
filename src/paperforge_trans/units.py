@@ -9,7 +9,14 @@ from __future__ import annotations
 
 import re
 
-from .models import CAPTION_ROLES, HEADING_ROLES, LayoutSkeleton, TranslationUnit, is_translatable
+from .models import (
+    CAPTION_ROLES,
+    HEADING_ROLES,
+    LayoutSkeleton,
+    Rect,
+    TranslationUnit,
+    is_translatable,
+)
 
 _SENTENCE_END_RE = re.compile(r"[.!?。！？][\"'”’)\]]*$")
 
@@ -70,12 +77,74 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
         for bid in frame.block_ids:
             block_frame[bid] = frame.frame_id
     block_owner = {b.block_id: b.owner_id for b in translated}
+    block_page = {b.block_id: b.page for b in translated}
+    block_by_id = {b.block_id: b for b in translated}
+    floats_by_page: dict[int, list[Rect]] = {}
+    for flt in layout.floats:
+        floats_by_page.setdefault(flt.page, []).append(flt.rect)
 
     units: list[TranslationUnit] = []
+    caption_owner_index: dict[tuple[int, str], int] = {}
+    open_footnote: dict[int, int] = {}
     for block in translated:
         kind = _unit_kind(block.role)
+        if kind == "footnote":
+            existing_idx = open_footnote.get(block.page)
+            if existing_idx is not None:
+                prev_unit = units[existing_idx]
+                prev_block = block_by_id.get(prev_unit.block_ids[-1])
+                same_frame = bool(
+                    block_frame.get(prev_unit.block_ids[-1]) is not None
+                    and block_frame.get(prev_unit.block_ids[-1]) == block_frame.get(block.block_id)
+                )
+                same_band = bool(
+                    prev_block is not None
+                    and (
+                        block.rect.vertical_overlap(prev_block.rect)
+                        > 0.35 * min(block.rect.height, prev_block.rect.height)
+                        or (
+                            block_page.get(prev_unit.block_ids[-1]) == block.page
+                            and units[-1] is prev_unit
+                        )
+                    )
+                )
+                continuation = bool(
+                    same_frame
+                    or (
+                        same_band
+                        and not _SENTENCE_END_RE.search(prev_unit.text.rstrip())
+                        and not re.match(r"^\s*(?:\$\s*\^|<sup>|[†‡*∗])", block.text)
+                    )
+                )
+                if continuation:
+                    prev_unit.text = _merge_text(prev_unit.text, block.text)
+                    prev_unit.block_ids.append(block.block_id)
+                    continue
+        if kind == "caption" and block.owner_id:
+            owner_key = (block.page, block.owner_id)
+            existing_idx = caption_owner_index.get(owner_key)
+            if existing_idx is not None:
+                target = units[existing_idx]
+                target.text = _merge_text(target.text, block.text)
+                target.block_ids.append(block.block_id)
+                target.font_size = max(target.font_size, float(block.font_size or 10.0))
+                continue
         if units:
             prev = units[-1]
+            prev_block = block_by_id.get(prev.block_ids[-1])
+            float_between = False
+            if (
+                prev_block is not None
+                and prev_block.page == block.page
+                and block.rect.y0 > prev_block.rect.y1
+            ):
+                for flt_rect in floats_by_page.get(block.page, []):
+                    if (
+                        flt_rect.y0 >= prev_block.rect.y1 - 1.0
+                        and flt_rect.y1 <= block.rect.y0 + 1.0
+                    ):
+                        float_between = True
+                        break
             same_caption_frame = bool(
                 prev.block_ids
                 and block_frame.get(prev.block_ids[-1]) is not None
@@ -84,7 +153,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
             same_owner = bool(
                 block.owner_id and block.owner_id == block_owner.get(prev.block_ids[-1], "")
             )
-            if _can_merge(
+            if not float_between and _can_merge(
                 prev,
                 prev.role,
                 block.role,
@@ -105,6 +174,11 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                 font_size=float(block.font_size or 10.0),
                 heading_level=block.heading_level,
                 context="",
+                owner_id=block.owner_id,
             )
         )
+        if kind == "caption" and block.owner_id:
+            caption_owner_index[(block.page, block.owner_id)] = len(units) - 1
+        if kind == "footnote":
+            open_footnote[block.page] = len(units) - 1
     return units

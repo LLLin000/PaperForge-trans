@@ -13,9 +13,13 @@
 - **无 PyMuPDF**：阅读/预览走 PaperForge-ocr 的 `PdfiumBackend`（pypdfium2）；合成走 ReportLab 透明 overlay + pypdf 合并，原页矢量内容保持不动。9 页端到端（mock provider + 2 页预览）约 1 s。
 - **中文排版舒适度**：正文宋体（STSong/Noto Serif SC）+ 西文/数字 Times New Roman + 标题粗黑体；正文最小 9pt、1.5 倍行距、首行缩进 2 字符、段后留白；标题/图注黑体层级；上/下标真实缩放位移；避免雅黑正文带来的“山寨感”。
 - **按角色翻译 + 并行**：标题、小标题、摘要、正文、图注各自专用提示与上下文；正文同章节连续段落按 `<p>` 标签成批送入翻译再拆回；图注保持独立、同 owner 跨栏续注合并并均衡排版；公式/图表永不翻译遮盖，保持原矢量位置；多任务 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS` 默认 4）。支持本地 Ollama（Hy-MT2）。
+- **公式与特殊字符**：行内 `$...$`/`\(...\)` 用占位符保护后恢复为 Unicode 富文本（`\frac`→`/`、`\sqrt`→`√`、上下标→`<sup>/<sub>`、`ℝ/∈/⌊⌋/希腊字母` 等）；Times 缺字自动回退到 Cambria/宋体，避免豆腐块；脚注锚定页面底部独立区域，不再穿脚注分隔线或混入正文；跨栏图注按 `owner_id` 合并且续写段不自造编号。
+- **性能记录**：每阶段耗时与效果写入 `translation.json.performance`（load/layout/units/translate/typography/typeset/compose/preview），CLI 输出 `perf:` 行，`--events` 事件带 `duration_ms`/`effect`；含缓存命中、批回退、重译、公式占位、缩字/溢出/续页统计。
 - **可接入 PaperForge**：`translation.json` 提供 source/target 单元、上下文、每行落点与样式，供双语 hover/定位。
 
-详细设计见 [docs/DESIGN.md](docs/DESIGN.md)，接口契约见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
+详细设计见 [docs/DESIGN.md](docs/DESIGN.md)，接口契约见 [docs/INTEGRATION.md](docs/INTEGRATION.md)，Rune/前端选型评估见 [docs/GUI_RUNE_EVAL.md](docs/GUI_RUNE_EVAL.md)。
+
+![PaperForge-trans GUI](docs/assets/gui.png)
 
 ## 安装
 

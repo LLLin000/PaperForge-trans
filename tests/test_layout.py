@@ -69,3 +69,27 @@ def test_build_layout_splits_frames_around_full_width_float_and_caption() -> Non
     assert caption.rect.y0 == 530
     assert caption.block_ids == ["cap"]
     assert [f.order for f in layout.frames] == [1, 2, 3]
+
+
+def test_footnote_gets_its_own_anchor_frame_below_body() -> None:
+    blocks = [
+        _block("b1", "body_paragraph", (40, 100, 290, 600), 1, "body"),
+        _block("fn", "footnote", (40, 620, 290, 650), 2, "footnote"),
+    ]
+    bundle = LoadedBundle(
+        doc_id="synthetic",
+        bundle_dir=None,  # type: ignore[arg-type]
+        pdf_path=None,
+        page_sizes={1: (600.0, 800.0)},
+        blocks=blocks,
+        floats=[],
+    )
+    layout = build_layout(bundle)
+    assert len(layout.frames) == 2
+    body, foot = layout.frames
+    assert body.block_ids == ["b1"]
+    assert body.rect.y1 <= 620
+    assert foot.block_ids == ["fn"]
+    assert foot.rect.y0 == 620
+    assert foot.rect.y1 > foot.rect.y0
+    assert foot.order > body.order

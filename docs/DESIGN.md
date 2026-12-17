@@ -99,7 +99,21 @@
 
 未做项：两端对齐（当前左对齐，避免伪加字距）；彩色底纹块采样；脚注/参考文献按需翻译。
 
-### 3.3 排版细节
+### 3.3 行内公式保护、特殊字符与脚注
+
+- **文本真源选择**：当 provider OCR 文本含 LaTeX 数学标记（`$...$` / `\frac` / `\sqrt`）且与 L2 证据长度比在 0.45–1.35 时，优先采用 provider 文本（保留 `$ \frac{1}{\sqrt{d_k}} $` 等结构），避免 L2 span 拼接把行内分数/取整符号拆成 `<sup>1</sup>` 或 `b...c`；无 LaTeX 时仍可用 L2 span 的 `<sup>/<sub>` 引用标记。
+- **行内公式保护**：翻译前将 `$...$` / `$$...$$` / `\(...\)` / `\[...\]` 替换为 `⟦MATH0⟧` 占位符，并在提示中列出当前单元实际出现的占位符（避免模型与脚注编号混淆而重编号）；纯上/下标标记（`^{1-4}`/`^{*}`/`^4`）直接转成字面 `<sup>` 标签以更稳地保留；翻译后按占位符恢复，若模型仍重编号/把 `⟧` 写成 `⟩` 也能回填；避免小模型把 `$\frac{1}{\sqrt{d_k}}$` 丢失成 `1`。指标记录 `math_tokens` / `missing_math`。
+- **LaTeX→富文本**：恢复时不再显示原始 TeX，而是转换为 Unicode + 富文本：`\frac`→`/`，`\sqrt`→`√`，上下标→`<sup>/<sub>`（嵌套上下标自动降级为 Unicode 上下标如 `M²`、`dₖ`），希腊字母/运算符/黑板体/花体/重音/取整符号等映射为 Unicode（如 `ℝ^{M²×d}`、`⌊M/2⌋`、`ẑ`）。
+- **字形回退**：Typography 增加 math fallback 字体（Windows `cambria.ttc` / `segoeuib`，Linux DejaVu，mac Arial Unicode）。逐字符检查 `charToGlyph`，Times 缺字（如 `∈`、`⌊`、`⌋`）自动回退到 Cambria/宋体，避免 `□` 豆腐块；测量和绘制共用同一 `iter_styled_runs` 分字体 run。
+- **脚注**：布局阶段把 `footnote` 块从正文流中拆出并锚定到页面底部独立 frame；正文流在脚注上方截止，不再跨过原脚注分隔线或把脚注搬进正文。跨栏脚注（同页、垂直重叠、无句末标点且续块无脚注标记）合并为一个单元，再均衡排入左右脚注帧。带 `*`/`†`/`‡`/`$ ^1 $` 标记的 unknown 块自动恢复为 `footnote`；`\bullet ... \operatorname{...}` 这类被误判为 formula 的列表项恢复为正文。
+- **图注续写**：同一 `owner_id` 的跨栏/跨段图注块合并为同一翻译单元；无开头 `Fig./Table` 标签的续写段明确禁止模型自造“图1/表1”编号。
+- **段间障碍**：正文段落只在没有公式/图表 float 夹在中间时合并，避免把公式前后的句子拼成一个单元（Attention 第 4 页 `We compute ... as:` 与公式后段落分开翻译）。
+- **标题上方 frontmatter**：若页面识别到 `paper_title`，其上方长 frontmatter 文本（如会议授权声明）降级为 `frontmatter_noise`，不进入正文流，避免占位排版挤进摘要标题。
+- **脚注页级合并**：同一页多个脚注块合并到一个页底 full-width/栏宽 anchor frame 与一个翻译单元；9pt 不再因逐条 10pt 高小框被压到 6.8pt。
+- **未翻译重试**：中文目标下，若单段/标题输出仍为英文（无 CJK 且源文有英文单词），用通用正文提示重试一次并记录 `retranslated`；典型修复 `1 Introduction` 未翻译。
+- **标题恢复**：首页 `frontmatter_noise` 单行、无 URL/邮箱、字号 ≥ max(14pt, 1.45×正文中位数) 时提升为 `paper_title`（修复 Attention 标题漏译）。
+
+### 3.4 排版细节
 
 - 每行输出 `rect`（页、x0/y0/x1/y1、字号、style），写入 `translation.json`，供 PaperForge 做双语定位/hover；
 - 基线 = 行盒顶部 `(line_h - fs)/2 + 0.88 × fs`（宋体/黑体视觉居中）；西文 run 用 Times 字体，上/下标 run 按比例缩放并偏移；
@@ -140,7 +154,7 @@
 - 遮盖色默认白色；彩色 callout 背景若被翻译需要采样底色（可扩展 `cover_color` / 按块底色）。
 - 旋转页、扫描件（无 L2 文本）暂按 bbox 回退；扫描件翻译需要上游 OCR 文本而非 PDF span。
 
-## 4.4 按角色翻译与并行（充分利用 PaperForge-ocr 角色）
+### 4.4 按角色翻译与并行（充分利用 PaperForge-ocr 角色）
 
 `translate.py` 不再按 block 逐个调用翻译器，而是消费 L4 role/owner/heading_level 做任务规划：
 

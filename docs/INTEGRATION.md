@@ -71,6 +71,13 @@ result = transform(TransformRequest(
 1. 宿主先用 `paperforge-ocr` 产出 DocumentBundle（`paperforge-ocr parse ... --bundle <dir>`）。
 2. 调用 `paperforge_trans.transform(...)`，或子进程调 CLI + `--events`。
 3. 把 `translation.json` 读入宿主：
+- `performance`：每次运行的逐阶段耗时与效果指标：
+  - `total_ms` 总耗时；
+  - `stages[]` 每项 `{stage, duration_ms, effect}`，阶段顺序为 `load_bundle → layout → build_units → translate → typography → typeset → compose → preview`；
+  - `translate.effect` 含 `tasks`、`provider_calls`、`cache_hits`、`batch_fallbacks`、`retranslated`、`math_tokens`、`missing_math`、`source_chars`、`target_chars`、`target_source_ratio`、`provider`；
+  - `typeset.effect` 含 `scale`、`lines`、`lines_by_style`、`extension_pages`、`overflow`、`overflow_units`、`min_font_ratio`、`shrunken_units`；
+  - `compose.effect` 含 `pages`、`lines_drawn`、`bytes`；`preview.effect` 含 `previews`、`pages`、`bytes`。
+  - CLI 普通模式输出 `perf: total=... load_bundle=...ms ...`，`--events` 在每个事件附带 `duration_ms` / `effect` 并最终输出 `artifacts_written` 的 `performance`。
    - `units[].block_ids` 关联原 L4 block；`units[].source_text` / `target_text` 做双语对照；`units[].context` 为章节路径上下文；
    - `units[].placed_lines[].bbox` 做译文定位/hover 高亮，`style` 为 body/heading/caption/title；
    - 译文行内可能含 `<sup>...</sup>` / `<sub>...</sub>` 富文本标记（渲染到 PDF 时已解析为真实上下标）；

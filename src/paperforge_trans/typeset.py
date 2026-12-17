@@ -169,6 +169,7 @@ class Typography:
     heading_cjk: Path
     body_latin: Path | None = None
     heading_latin: Path | None = None
+    fallback: Path | None = None
 
     def path_for(self, style: str, *, cjk: bool) -> Path:
         if style in ("title", "heading"):
@@ -178,6 +179,90 @@ class Typography:
         if cjk or self.body_latin is None:
             return self.body_cjk
         return self.body_latin
+
+    def font_paths(self) -> tuple[Path, ...]:
+        paths: list[Path] = []
+        for path in (
+            self.body_cjk,
+            self.heading_cjk,
+            self.body_latin,
+            self.heading_latin,
+            self.fallback,
+        ):
+            if path is not None and path not in paths:
+                paths.append(path)
+        return tuple(paths)
+
+
+_GLYPH_CACHE: dict[tuple[str, int], bool] = {}
+
+
+def _font_has_glyph(font_path: Path, ch: str) -> bool:
+    """Whether a registered TrueType face contains a glyph for ``ch``."""
+    if ch.isspace():
+        return True
+    key = (str(font_path), ord(ch))
+    cached = _GLYPH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from reportlab.pdfbase import pdfmetrics
+
+    name = register_reportlab_font(font_path)
+    try:
+        face = pdfmetrics.getFont(name).face
+        char_map = getattr(face, "charToGlyph", None)
+        supported = True if char_map is None else ord(ch) in char_map
+    except Exception:
+        supported = False
+    _GLYPH_CACHE[key] = supported
+    return supported
+
+
+def _font_for_char(
+    ch: str,
+    style: str,
+    typography: Typography,
+) -> Path:
+    cjk = _is_cjk(ch)
+    primary = typography.path_for(style, cjk=cjk)
+    if _font_has_glyph(primary, ch):
+        return primary
+    alternatives = [
+        typography.fallback,
+        typography.path_for(style, cjk=not cjk),
+        typography.body_cjk,
+        typography.heading_cjk,
+        typography.body_latin,
+        typography.heading_latin,
+    ]
+    for candidate in alternatives:
+        if candidate is not None and _font_has_glyph(candidate, ch):
+            return candidate
+    return primary
+
+
+def iter_styled_runs(
+    text: str,
+    style: str,
+    typography: Typography,
+) -> list[tuple[str, str | None, Path]]:
+    """Split rich text into (run_text, script, font_path) with glyph fallback."""
+    runs: list[tuple[str, str | None, Path]] = []
+    for segment, script in parse_rich_text(text):
+        current = ""
+        current_path: Path | None = None
+        for ch in segment:
+            path = _font_for_char(ch, style, typography)
+            if current and current_path is not None and path != current_path:
+                runs.append((current, script, current_path))
+                current = ""
+            current += ch
+            current_path = path
+        if current and current_path is not None:
+            runs.append((current, script, current_path))
+    if not runs and text:
+        runs.append((strip_rich_tags(text), None, typography.path_for(style, cjk=False)))
+    return runs
 
 
 class ReportLabMeasurer:
@@ -197,14 +282,8 @@ class ReportLabMeasurer:
         )
         self._metrics = pdfmetrics
         self._names: dict[Path, str] = {}
-        for path in (
-            self.typography.body_cjk,
-            self.typography.heading_cjk,
-            self.typography.body_latin,
-            self.typography.heading_latin,
-        ):
-            if path is not None:
-                self._names[path] = register_reportlab_font(path)
+        for path in self.typography.font_paths():
+            self._names[path] = register_reportlab_font(path)
         self._cache: dict[tuple[str, float, str], float] = {}
 
     def font_name(self, style: str, *, cjk: bool) -> str:
@@ -221,9 +300,10 @@ class ReportLabMeasurer:
         if cached is not None:
             return cached
         total = 0.0
-        for run_text, script, is_cjk in iter_rich_runs(text):
+        for run_text, script, path in iter_styled_runs(text, style, self.typography):
             run_fs = font_size * (_SCRIPT_SCALE if script in ("sup", "sub") else 1.0)
-            fname = self.font_name(style, cjk=is_cjk)
+            fname = self._names.get(path) or register_reportlab_font(path)
+            self._names.setdefault(path, fname)
             total += float(self._metrics.stringWidth(run_text, fname, run_fs))
         self._cache[key] = total
         return total
@@ -268,6 +348,25 @@ def _heading_candidates() -> list[Path]:
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
     ]
+
+
+def _fallback_candidates() -> list[Path]:
+    """Math/symbol fallback faces (covers ∈ ℝ ⌊⌋ etc. missing in Times/宋体)."""
+    if os.name == "nt":
+        fonts = _windows_fonts()
+        return [fonts / n for n in ("cambria.ttc", "seguisym.ttf", "segoeui.ttf")]
+    return [
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+        Path("/Library/Fonts/Arial Unicode.ttf"),
+    ]
+
+
+def _resolve_fallback() -> Path | None:
+    for candidate in _fallback_candidates():
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _latin_candidates() -> tuple[Path | None, Path | None]:
@@ -322,6 +421,7 @@ def resolve_typography(
         heading_cjk=heading,
         body_latin=body_latin,
         heading_latin=heading_latin or body_latin,
+        fallback=_resolve_fallback(),
     )
 
 
@@ -495,8 +595,10 @@ class TypesetResult:
     overflow_units: list[str] = field(default_factory=list)
 
 
-ANCHOR_ROLES = frozenset({"paper_title", "abstract_body", "figure_caption", "table_caption"})
-ANCHOR_KINDS = frozenset({"title", "caption"})
+ANCHOR_ROLES = frozenset(
+    {"paper_title", "abstract_body", "figure_caption", "table_caption", "footnote"}
+)
+ANCHOR_KINDS = frozenset({"title", "caption", "footnote"})
 
 
 def _unit_style(unit: TranslationUnit) -> str:
@@ -773,6 +875,11 @@ def typeset_units(
                     stop = True
                     break
                 frame = frames_pool[fi]
+                if anchor_min is not None:
+                    # Shrink-to-fit below decides whether this frame can host the
+                    # anchor unit; do not skip a short footnote/caption frame at
+                    # base size before trying the shrink budget.
+                    break
                 if cursor_y + fs * line_factor > frame.rect.y1 + 0.5:
                     if not advance_frame():
                         overflow_units.append(unit.unit_id)

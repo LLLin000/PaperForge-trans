@@ -153,6 +153,31 @@ def test_transform_end_to_end_with_mock_provider(tmp_path: Path) -> None:
     payload = json.loads(result.translation_json.read_text(encoding="utf-8"))
     assert payload["schema_version"]
     assert len(payload["units"]) == 2
+    perf = payload["performance"]
+    stage_names = [stage["stage"] for stage in perf["stages"]]
+    assert stage_names == [
+        "load_bundle",
+        "layout",
+        "build_units",
+        "translate",
+        "typography",
+        "typeset",
+        "compose",
+        "preview",
+    ]
+    assert perf["total_ms"] >= 0
+    translate_effect = next(
+        stage["effect"] for stage in perf["stages"] if stage["stage"] == "translate"
+    )
+    assert translate_effect["tasks"] >= 1
+    assert translate_effect["provider_calls"] >= 1
+    assert translate_effect["target_source_ratio"] > 0
+    typeset_effect = next(
+        stage["effect"] for stage in perf["stages"] if stage["stage"] == "typeset"
+    )
+    assert typeset_effect["lines"] >= 2
+    assert typeset_effect["overflow"] is False
+    assert result.performance["total_ms"] == perf["total_ms"]
     for unit in payload["units"]:
         assert unit["target_text"].startswith("【模拟译文】")
         assert unit["placed_lines"]
