@@ -44,6 +44,29 @@ class LoadedBundle:
     warnings: list[str] = field(default_factory=list)
 
 
+def _looks_like_author_or_affiliation(text: str) -> bool:
+    """Frontmatter author lists/affiliations must stay untranslated verbatim."""
+    plain = re.sub(r"</?(?:sup|sub)>", "", text, flags=re.IGNORECASE).strip()
+    if not plain:
+        return False
+    # Case-sensitive: prose such as "segmentation foundation models" must not
+    # be mistaken for an institutional affiliation.
+    if re.search(
+        r"\b(?:University|Universit[äé]|Institute|Institut|Department|Hospital|"
+        r"Laboratory|School|College|Center|Centre|Academy|Foundation)\b",
+        plain,
+    ):
+        return True
+    if re.search(r"@|✉", plain):
+        return True
+    sup_count = len(re.findall(r"<sup[^>]*>", text, flags=re.IGNORECASE))
+    if sup_count >= 2 and not re.search(r"[.!?。！？]\s", plain):
+        names = [part.strip() for part in re.split(r",|&|\band\b", plain) if part.strip()]
+        if len(names) >= 2 and all(len(name) <= 60 for name in names):
+            return True
+    return False
+
+
 def _sanitize_text(text: str) -> str:
     for src, dst in _LIGATURES.items():
         text = text.replace(src, dst)
@@ -505,6 +528,7 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
             and "doi.org" not in text.lower()
             and "http://" not in text.lower()
             and "https://" not in text.lower()
+            and not _looks_like_author_or_affiliation(text)
         ):
             height_ratio = rect.center_y / max(1.0, page_pt[1])
             if 0.04 <= height_ratio <= 0.94:

@@ -324,6 +324,9 @@ fn run_packager() -> Result<(), String> {
     copy_dir_all(&cli_dir, &work)?;
     copy_dir_all(&opts.fonts_dir, &work.join("fonts"))?;
     copy_file(&root.join("README.md"), &work.join("README.md"))?;
+    if root.join("INSTALLATION.md").is_file() {
+        copy_file(&root.join("INSTALLATION.md"), &work.join("INSTALLATION.md"))?;
+    }
     copy_file(&root.join("LICENSE"), &work.join("LICENSE"))?;
     copy_file(&opts.ocr_src.join("LICENSE"), &work.join("OCR-LICENSE"))?;
 

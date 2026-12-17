@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from paperforge_trans.bundle import _looks_like_author_or_affiliation
 from paperforge_trans.models import TranslationUnit
 from paperforge_trans.translate import OpenAICompatProvider, TranslationError
 
@@ -71,6 +72,71 @@ def test_length_retry_at_cap_still_retries_at_cap(monkeypatch):
         unit("Some short text."), source_lang="en", target_lang="zh", glossary={}, context=""
     ) == "有效翻译"
     assert [call["max_tokens"] for call in calls] == [12000, 16384]
+
+
+def test_prompt_leak_retries_then_returns_translation(monkeypatch):
+    leaked = "这是一篇论文的正文。请将下面文本翻译为连贯、规范的简体中文，只输出译文，不要解释。"
+    assert translate("A short sentence.", [response(leaked), response("短句译文")], monkeypatch) == "短句译文"
+
+
+def test_persistent_prompt_leak_raises_instruction_leak(monkeypatch):
+    from paperforge_trans.translate import InstructionLeakError
+
+    leaked = "这是一篇论文的正文。请将下面文本翻译，只输出译文。"
+    queue_responses(monkeypatch, [response(leaked), response(leaked), response(leaked)])
+    with pytest.raises(InstructionLeakError):
+        OpenAICompatProvider()._translate_one(
+            unit("A short sentence."), source_lang="en", target_lang="zh", glossary={}, context=""
+        )
+
+
+def test_translate_units_falls_back_to_source_on_instruction_leak(monkeypatch):
+    from paperforge_trans.translate import InstructionLeakError, translate_units
+
+    class LeakingProvider:
+        name = "leak"
+
+        def translate(self, units, *, source_lang, target_lang, glossary):
+            raise InstructionLeakError("provider echoed translation instructions")
+
+    source = unit("A short sentence.")
+    stats: dict[str, object] = {}
+    result = translate_units(
+        [source],
+        LeakingProvider(),
+        source_lang="en",
+        target_lang="zh",
+        stats=stats,
+    )
+    assert result[0].target_text == "A short sentence."
+    assert stats["output_fallbacks"] == 1
+
+
+def test_clean_unit_output_strips_prompt_leak_or_falls_back():
+    from paperforge_trans.translate import _clean_unit_output
+
+    assert _clean_unit_output("请将下面文本翻译，只输出译文。\n短句译文", source_text="A sentence.") == "短句译文"
+    assert _clean_unit_output("只输出译文，不要解释。", source_text="A sentence.") == "A sentence."
+
+
+def test_author_and_affiliation_lines_are_not_promoted():
+    authors = (
+        "Jun Ma<sup>1,2,3</sup>, Yuting He<sup>4</sup>, Feifei Li <sup>1</sup>, "
+        "Lin Han<sup>5</sup>, Chenyu You <sup>6</sup> & Bo Wang <sup>1,2,3,7,8</sup>"
+    )
+    assert _looks_like_author_or_affiliation(authors)
+    assert _looks_like_author_or_affiliation(
+        "Department of Electrical Engineering, Yale University, New Haven, CT, USA."
+    )
+    assert _looks_like_author_or_affiliation("contact: author@example.edu")
+    assert not _looks_like_author_or_affiliation(
+        "Medical image segmentation is a critical component in clinical practice, "
+        "facilitating accurate diagnosis, treatment planning and disease monitoring."
+    )
+    assert not _looks_like_author_or_affiliation(
+        "field of natural image segmentation have witnessed the emergence of "
+        "segmentation foundation models, such as SAM<sup>7</sup> and another model<sup>8</sup>."
+    )
 
 
 def test_invalid_output_retries_are_bounded(monkeypatch):

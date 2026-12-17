@@ -35,6 +35,15 @@ LANG_NAMES = {
 class TranslationError(RuntimeError):
     """Raised when a provider cannot return a translation."""
 
+
+class TranslationOutputError(TranslationError):
+    """Raised when a provider repeatedly returns unusable output for one unit."""
+
+
+class InstructionLeakError(TranslationOutputError):
+    """Raised when a provider echoes the translation prompt instead of the target text."""
+
+
 class WorkflowCancelled(RuntimeError):
     """Raised when the translation workflow is cancelled."""
 
@@ -254,6 +263,35 @@ def _build_user_content(
     return f"{instruction}\n\n{unit.text}"
 
 
+_PROMPT_LEAK_MARKERS = (
+    "这是一篇论文的正文",
+    "这是一篇学术论文的标题",
+    "请将下面文本翻译",
+    "只输出译文",
+    "只输出标题译文",
+    "术语表（必须遵循）",
+    "当前章节为",
+    "严格保留文中的",
+    "This is academic body text",
+    "This is an academic paper title",
+    "Translate the user's text",
+    "Output ONLY the translation",
+    "must be kept verbatim",
+    "Do not summarize or omit content",
+    "Section context is",
+)
+
+
+def _looks_like_prompt_leak(text: str) -> bool:
+    return any(marker in text for marker in _PROMPT_LEAK_MARKERS)
+
+
+def _strip_prompt_leak(text: str) -> str:
+    lines = [line for line in text.splitlines() if not _looks_like_prompt_leak(line)]
+    cleaned = "\n".join(lines).strip()
+    return "" if _looks_like_prompt_leak(cleaned) else cleaned
+
+
 def _clean_unit_output(raw: str, *, source_text: str) -> str:
     """Remove leaked paragraph tags, context echoes and hallucinated script tags."""
     text = raw.strip()
@@ -281,6 +319,11 @@ def _clean_unit_output(raw: str, *, source_text: str) -> str:
     text = text.strip()
     if len(text) > 1 and text[0] in "/／":
         text = text.lstrip("/／ ").strip()
+    if _looks_like_prompt_leak(text):
+        stripped = _strip_prompt_leak(text)
+        if stripped:
+            return stripped
+        return source_text.strip() if source_text.strip() else ""
     return text
 
 
@@ -340,7 +383,7 @@ class OpenAICompatProvider(TranslationProvider):
         )
         payload = {
             "model": self.model,
-            "temperature": temperature,
+            "temperature": 0.0 if is_title else temperature,
             "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -394,19 +437,38 @@ class OpenAICompatProvider(TranslationProvider):
             else:
                 text = ""
             text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, count=1, flags=re.IGNORECASE | re.DOTALL).strip()
-            invalid = not text
-            invalid |= (
+            reasons: list[str] = []
+            if not text:
+                reasons.append("empty")
+            if (
                 _is_zh_target(target_lang)
                 and len(re.findall(r"[A-Za-z]", unit.text)) >= 8
                 and not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", text)
-            )
-            invalid |= len(unit.text) >= 20 and target_lang.lower() != source_lang.lower() and text.strip() == unit.text.strip()
-            invalid |= any(token not in text for token in math_tokens)
-            if not invalid:
+            ):
+                reasons.append("no target-language text")
+            if len(unit.text) >= 20 and target_lang.lower() != source_lang.lower() and text.strip() == unit.text.strip():
+                reasons.append("source echo")
+            if any(token not in text for token in math_tokens):
+                reasons.append("missing math tokens")
+            leaked = _looks_like_prompt_leak(text)
+            if leaked:
+                reasons.append("instruction leak")
+            if not reasons:
                 return text
+            last_reasons = reasons
             if attempt < retries:
                 payload["messages"][-1]["content"] = f"{content}\n\n{corrective}"
-        raise TranslationError("provider returned invalid translation after output retries")
+        if leaked:
+            stripped = _strip_prompt_leak(text)
+            if stripped and not _looks_like_prompt_leak(stripped):
+                return stripped
+            raise InstructionLeakError(
+                f"provider echoed translation instructions after output retries (unit {unit.unit_id})"
+            )
+        raise TranslationOutputError(
+            "provider returned invalid translation after output retries "
+            f"({', '.join(last_reasons)}; unit {unit.unit_id})"
+        )
 
     def translate(
         self,
@@ -528,7 +590,7 @@ class TranslationCache:
         unit: TranslationUnit,
     ) -> str:
         payload = {
-            "cache_version": 3,
+            "cache_version": 4,
             "provider": provider_name,
             "source_lang": source_lang,
             "target_lang": target_lang,
@@ -777,6 +839,8 @@ def translate_units(
         pending.append(task)
 
     batch_fallbacks = 0
+    output_fallbacks = 0
+    fallback_uids: set[str] = set()
     if pending:
         if progress:
             progress(
@@ -887,11 +951,24 @@ def translate_units(
             with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
                 futures = {pool.submit(run_task, task): task for task in pending}
                 for future in as_completed(futures):
-                    complete(futures[future], future.result())
+                    task = futures[future]
+                    try:
+                        result = future.result()
+                    except TranslationOutputError:
+                        output_fallbacks += 1
+                        fallback_uids.update(member.unit_id for member in task.units)
+                        result = ([member.text for member in task.units], None, False)
+                    complete(task, result)
         else:
             for task in pending:
                 _check_cancel(cancel_event)
-                complete(task, run_task(task))
+                try:
+                    result = run_task(task)
+                except TranslationOutputError:
+                    output_fallbacks += 1
+                    fallback_uids.update(member.unit_id for member in task.units)
+                    result = ([member.text for member in task.units], None, False)
+                complete(task, result)
         if progress:
             progress("translate_done", {"count": sum(len(t.units) for t in pending)})
 
@@ -900,7 +977,7 @@ def translate_units(
     for work in work_units:
         _check_cancel(cancel_event)
         target = work.target_text or ""
-        if not _needs_retranslate(work.text, target, target_lang):
+        if work.unit_id in fallback_uids or not _needs_retranslate(work.text, target, target_lang):
             continue
         _check_cancel(cancel_event)
         generic = replace(work, kind="paragraph", role="body_paragraph", context="")
@@ -940,6 +1017,7 @@ def translate_units(
                 "retranslated": retranslated,
                 "math_tokens": math_tokens,
                 "missing_math": missing_math,
+                "output_fallbacks": output_fallbacks,
             }
         )
     return originals

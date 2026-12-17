@@ -112,6 +112,15 @@ def _build_translation_payload(
         item["placed_lines"] = lines_by_unit.get(unit.unit_id, [])
         item_payloads.append(item)
 
+    warnings = list(layout.warnings)
+    for stage in (performance or {}).get("stages", []):
+        if isinstance(stage, dict) and stage.get("stage") == "translate":
+            effect = stage.get("effect")
+            if isinstance(effect, dict) and effect.get("output_fallbacks"):
+                warnings.append(
+                    f"{effect['output_fallbacks']} translation unit(s) fell back to source "
+                    "after invalid provider output"
+                )
     return {
         "schema_version": SCHEMA_VERSION,
         "doc_id": layout.doc_id,
@@ -125,7 +134,7 @@ def _build_translation_payload(
         "frames": [f.to_dict() for f in layout.frames],
         "floats": [f.to_dict() for f in layout.floats],
         "units": item_payloads,
-        "warnings": list(layout.warnings),
+        "warnings": warnings,
         "performance": performance or {},
     }
 
