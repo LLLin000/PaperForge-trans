@@ -113,6 +113,21 @@
 - **未翻译重试**：中文目标下，若单段/标题输出仍为英文（无 CJK 且源文有英文单词），用通用正文提示重试一次并记录 `retranslated`；典型修复 `1 Introduction` 未翻译。
 - **标题恢复**：首页 `frontmatter_noise` 单行、无 URL/邮箱、字号 ≥ max(14pt, 1.45×正文中位数) 时提升为 `paper_title`（修复 Attention 标题漏译）。
 
+### 3.3.1 充分利用 PaperForge-ocr 的结构元数据
+
+PaperForge-trans 不把 bundle 当成“文本 + bbox”，而是消费 OCR 的结构语义：
+
+| 元数据 | 用途 | 直观效果 |
+|---|---|---|
+| `exports/structure-tree.json` | 回填 `heading_level`，给每个 block 计算父章节路径（如 `Results > MedSAM: ...`） | 小标题缺失层级时仍能稳定带章节上下文；正文批翻译按章节上下文隔离，术语前后一致 |
+| `figures` / `tables` / `*_inventory.json` | `asset_block_ids`、`caption_block_ids`、`legend_block_id`、`figure_number`/`table_number` | 图/表资产成为固定 float 障碍；图注/表注绑定 owner 与 `Figure N`/`Table N` 标签，不漂移、不混入正文流 |
+| `owner_id` + caption metadata | 同一 owner 的 caption 续写按 owner 合并，不受页码限制 | **跨栏/跨页图注合并**：这是逐 block 原位替换或单页版面工具很难自然做到的卖点；续写不会被误当成新图注或自行编造“图1” |
+| `inner_text_block_ids` | 强制保护图内文字（chart/坐标/标注） | 图表内部文字保持原样，不会被翻译模型误翻或覆盖 |
+| `span_metadata` (`is_bold`/`is_italic`) | 块级加权统计后保守渲染：标题/整块粗体用黑体；中文输出不合成假斜体；纯拉丁行才做轻微倾斜 | 视觉层次更接近原论文，同时避免中文斜体/正文变标题的“山寨感” |
+| `quality/readiness.json` | 非 green 或 `recommended_use` 门禁失败写入 warnings | 用户/宿主能区分“翻译完成”和“上游 OCR 结构质量有风险” |
+
+**跨页图注是结构性优势**：pdf2zh/BabelDOC 等以单页或局部版面为单位的原位重建工具，通常把 caption 当成当前页/当前块文字；PaperForge-ocr 的 `owner_id` 跨页归属 + PaperForge-trans 的 anchor 流/flow 流模型可以把它作为同一个翻译与排版单元处理，同时保持图/表位置不动。
+
 ### 3.4 排版细节
 
 - 每行输出 `rect`（页、x0/y0/x1/y1、字号、style），写入 `translation.json`，供 PaperForge 做双语定位/hover；

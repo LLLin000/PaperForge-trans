@@ -29,6 +29,8 @@
 
 耗时来自各自 `translation.json` 的单次本地运行记录，硬件、服务状态、文本量都会影响结果，不应当作跨设备速度承诺。翻译调用走统一的 OpenAI-compatible API；本地 Ollama 示例不需要 API key。首次配置向导会展示服务方官方入口：Ollama 下载与模型库（https://ollama.com/download、https://ollama.com/search）；PaddleOCR 服务与 Access Token（https://aistudio.baidu.com/paddleocr/task、https://aistudio.baidu.com/account/accessToken）；MinerU API Token 与文档（https://mineru.net/apiManage/token、https://mineru.net/apiManage/docs）。OCR 侧可接 PaddleOCR、MinerU 本地或 MinerU Tasks API。
 
+这里还有一个其他 PDF 翻译工具很难自然做到的点：**跨栏/跨页图注合并**。PaperForge-ocr 会给出图/表资产、图注 owner、章节树和图内文字保护；PaperForge-trans 用这些信息把图注绑定到同一张图，续写图注合并成一个翻译单元，再锚定回原图区域，而不是按页按块各翻各的。图表位置不动，正文按栏流动，图注不会被正文挤走。
+
 边界也说清楚：识别结果取决于上游 OCR；复杂公式的 Unicode 重建不等于完整 LaTeX 源码恢复，建议对照原文核查。版式与跨页阅读会受 PDF 本身结构影响，图表保留也不代表每篇论文都能做到像素级一致。图里的页面是实际输出，不是人工修图后的效果图。
 
 PaperForge-trans v0.1.0 已开源，Apache-2.0。它是 PaperForge-ocr 之后的下游翻译工具；CLI Release 面向 Windows、macOS、Linux。GitHub 搜 `LLLin000/PaperForge-trans` 可以找到项目。
