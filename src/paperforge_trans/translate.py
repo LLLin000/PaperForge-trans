@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 from .models import TranslationUnit
@@ -57,13 +60,17 @@ class MockProvider(TranslationProvider):
         target_lang: str,
         glossary: Mapping[str, str],
     ) -> list[str]:
+        del source_lang
         marker = "【模拟译文】" if target_lang.lower().startswith("zh") else "[mock] "
         out: list[str] = []
         for unit in units:
             text = unit.text
             for src, dst in glossary.items():
                 text = text.replace(src, dst)
-            out.append(f"{marker}{text}")
+            if "<p>" in text:
+                out.append(re.sub(r"<p>", f"<p>{marker}", text, flags=re.IGNORECASE))
+            else:
+                out.append(f"{marker}{text}")
         return out
 
 
@@ -71,8 +78,166 @@ _SYSTEM_PROMPT = (
     "You are a professional academic translator. Translate the user's text from "
     "{source} to {target}. Output ONLY the translation with no commentary. Use formal "
     "academic prose. Preserve LaTeX/math expressions, citation markers, numbers, "
-    "symbols, URLs and figure/table references exactly. Do not summarize or omit content."
+    "symbols, URLs and figure/table references exactly. Keep inline "
+    "<p>...</p>, <sup>...</sup> and <sub>...</sub> tags exactly as given. "
+    "Do not summarize or omit content."
 )
+
+_HEADING_ROLES = frozenset(
+    {
+        "section_heading",
+        "subsection_heading",
+        "sub_subsection_heading",
+        "abstract_heading",
+        "reference_heading",
+        "frontmatter_heading",
+        "backmatter_heading",
+    }
+)
+
+
+def _is_zh_target(target_lang: str) -> bool:
+    return target_lang.lower().startswith("zh")
+
+
+def _role_instruction(unit: TranslationUnit, target_lang: str) -> str:
+    zh = _is_zh_target(target_lang)
+    role = unit.role
+    kind = unit.kind
+    if kind == "title" or role == "paper_title":
+        if zh:
+            return (
+                "这是一篇学术论文的标题。请翻译为简洁、准确的中文学术标题，不要添加书名号"
+                "或句末句号，保留专有名词和缩写，只输出标题译文。"
+            )
+        return (
+            "This is an academic paper title. Translate it into a concise academic title; "
+            "do not add quotes or a final period; preserve proper nouns and acronyms; "
+            "output only the title."
+        )
+    if kind == "heading" or role in _HEADING_ROLES:
+        if zh:
+            return (
+                "这是一段章节标题。请翻译为简洁的中文章节标题，保留编号、层级和缩写，"
+                "不添加句末句号，只输出标题译文。"
+            )
+        return (
+            "This is a section heading. Translate it into a concise heading; preserve "
+            "numbering, hierarchy and acronyms; no final period; output only the heading."
+        )
+    if kind == "caption" or role in ("figure_caption", "table_caption"):
+        if zh:
+            return (
+                "这是一段图注或表注。请翻译为简洁准确的中文图注，保留“Fig. 1 |”"
+                "“Table 1 |”这类开头标签（可译为“图1 |”“表1 |”），保留分图标号 "
+                "a/b/c、数学符号、引用标记和数字；只输出图注译文。"
+            )
+        return (
+            "This is a figure/table caption. Translate it into a concise accurate caption; "
+            "preserve the leading label such as 'Fig. 1 |', panel letters a/b/c, math "
+            "symbols, citations and numbers; output only the caption."
+        )
+    if role == "abstract_body":
+        if zh:
+            return (
+                "这是一篇论文的摘要正文。请翻译为规范、连贯的中文学术摘要，保持术语前后"
+                "一致，严格保留数字、公式、引用标记和 URL，只输出译文。"
+            )
+        return (
+            "This is the paper abstract. Translate it into formal coherent academic prose; "
+            "keep terminology consistent; preserve numbers, formulas, citations and URLs; "
+            "output only the translation."
+        )
+    if role == "footnote":
+        if zh:
+            return "这是一段脚注。请翻译为简洁准确的中文脚注，保留数字和符号，只输出译文。"
+        return (
+            "This is a footnote. Translate it into a concise footnote; preserve numbers "
+            "and symbols; output only the translation."
+        )
+    if zh:
+        return (
+            "这是一篇论文的正文。请将下面文本翻译为连贯、规范的简体中文，保持术语前后"
+            "一致、逻辑衔接自然；严格保留数字、公式、引用标记和 URL；只输出译文，"
+            "不要解释。"
+        )
+    return (
+        "This is academic body text. Translate it into coherent formal prose; keep "
+        "terminology consistent; preserve numbers, formulas, citations and URLs; output "
+        "only the translation."
+    )
+
+
+def _build_user_content(
+    unit: TranslationUnit,
+    *,
+    source_lang: str,
+    target_lang: str,
+    glossary: Mapping[str, str],
+) -> str:
+    zh = _is_zh_target(target_lang)
+    instruction = _role_instruction(unit, target_lang)
+    lower = unit.text.lower()
+    if "<p>" in lower:
+        instruction += (
+            "输入和输出中每个 <p>...</p> 对应一个段落，必须一一对应保留 <p> 标签，"
+            "不得合并或拆分段落。"
+            if zh
+            else " Preserve each <p>...</p> tag one-to-one; do not merge or split paragraphs."
+        )
+    if "<sup>" in lower or "<sub>" in lower:
+        instruction += (
+            "严格保留文中的 <sup>...</sup> 与 <sub>...</sub> 标签及其中的内容。"
+            if zh
+            else " Keep every <sup>...</sup> and <sub>...</sub> tag and its content exactly."
+        )
+    if unit.context:
+        if zh:
+            instruction += (
+                f" 当前章节为「{unit.context}」，仅供术语与风格参考，不要输出章节名。"
+            )
+        else:
+            instruction += (
+                f" Section context is '{unit.context}' for terminology/style only; do not output it."
+            )
+    if glossary:
+        terms = "\n".join(f"- {k} => {v}" for k, v in glossary.items())
+        if zh:
+            instruction += f"\n\n术语表（必须遵循）：\n{terms}"
+        else:
+            instruction += f"\n\nGlossary (must follow):\n{terms}"
+    del source_lang
+    return f"{instruction}\n\n{unit.text}"
+
+
+def _clean_unit_output(raw: str, *, source_text: str) -> str:
+    """Remove leaked paragraph tags, context echoes and hallucinated script tags."""
+    text = raw.strip()
+    text = re.sub(r"</?p[^>]*>", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(
+        r"^当前章节(?:/上下文|为)?[：:「 ].*?不要输出章节名[。.\n「」]*\s*",
+        "",
+        text,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r"^Section context[^\n]*?(?:output it[^\n]*?\n\s*|\n\s*)",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    source_lower = source_text.lower()
+    if "<sup>" not in source_lower:
+        text = re.sub(
+            r"<sup>\s*[0-9,，、–\-–—\s]+\s*</sup>", "", text, flags=re.IGNORECASE
+        )
+        text = re.sub(r"</?sup>", "", text, flags=re.IGNORECASE)
+    if "<sub>" not in source_lower:
+        text = re.sub(r"</?sub>", "", text, flags=re.IGNORECASE)
+    text = text.strip()
+    if len(text) > 1 and text[0] in "/／":
+        text = text.lstrip("/／ ").strip()
+    return text
 
 
 class OpenAICompatProvider(TranslationProvider):
@@ -114,23 +279,22 @@ class OpenAICompatProvider(TranslationProvider):
         glossary: Mapping[str, str],
         context: str,
     ) -> str:
+        del context
         src_name = LANG_NAMES.get(source_lang.lower(), source_lang)
         dst_name = LANG_NAMES.get(target_lang.lower(), target_lang)
         system = _SYSTEM_PROMPT.format(source=src_name, target=dst_name)
-        parts: list[str] = []
-        if glossary:
-            terms = "\n".join(f"- {k} => {v}" for k, v in glossary.items())
-            parts.append(f"Glossary (must follow):\n{terms}")
-        if context:
-            parts.append(f"Section context: {context}")
-        parts.append(f"Block kind: {unit.kind}")
-        parts.append(f"Source text:\n{unit.text}")
+        content = _build_user_content(
+            unit,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+        )
         payload = {
             "model": self.model,
             "temperature": 0.2,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": "\n\n".join(parts)},
+                {"role": "user", "content": content},
             ],
         }
         req = urllib.request.Request(
@@ -168,17 +332,103 @@ class OpenAICompatProvider(TranslationProvider):
         glossary: Mapping[str, str],
     ) -> list[str]:
         results: list[str] = []
-        context = ""
         for unit in units:
-            if unit.kind in ("heading", "title"):
-                context = unit.text.strip()[:300]
             results.append(
                 self._translate_one(
                     unit,
                     source_lang=source_lang,
                     target_lang=target_lang,
                     glossary=glossary,
-                    context=context,
+                    context="",
+                )
+            )
+        return results
+
+
+class OllamaProvider(TranslationProvider):
+    """Local Ollama `/api/chat` client (works with Hy-MT2 translation models)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "http://127.0.0.1:11434",
+        model: str = "hy-mt2-translate:latest",
+        timeout: float = 180.0,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+        self.name = f"ollama:{model}"
+
+    @classmethod
+    def from_env(cls) -> OllamaProvider:
+        return cls(
+            base_url=os.environ.get("PAPERFORGE_TRANS_OLLAMA_URL", "http://127.0.0.1:11434"),
+            model=os.environ.get("PAPERFORGE_TRANS_OLLAMA_MODEL", "hy-mt2-translate:latest"),
+        )
+
+    def _translate_one(
+        self,
+        unit: TranslationUnit,
+        *,
+        source_lang: str,
+        target_lang: str,
+        glossary: Mapping[str, str],
+        context: str,
+    ) -> str:
+        del context
+        content = _build_user_content(
+            unit,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            glossary=glossary,
+        )
+        payload = {
+            "model": self.model,
+            "stream": False,
+            "options": {"temperature": 0.1},
+            "messages": [{"role": "user", "content": content}],
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+            raise TranslationError(f"ollama HTTP {exc.code}: {body}") from exc
+        except Exception as exc:
+            raise TranslationError(f"ollama request failed: {exc}") from exc
+        try:
+            content = data["message"]["content"]
+        except (KeyError, TypeError) as exc:
+            raise TranslationError(f"unexpected ollama response: {str(data)[:300]}") from exc
+        text = str(content).strip()
+        if not text:
+            raise TranslationError("ollama returned empty translation")
+        return text
+
+    def translate(
+        self,
+        units: Sequence[TranslationUnit],
+        *,
+        source_lang: str,
+        target_lang: str,
+        glossary: Mapping[str, str],
+    ) -> list[str]:
+        results: list[str] = []
+        for unit in units:
+            results.append(
+                self._translate_one(
+                    unit,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    glossary=glossary,
+                    context="",
                 )
             )
         return results
@@ -233,6 +483,110 @@ class TranslationCache:
         os.replace(tmp, self.path)
 
 
+_MAX_BATCH_CHARS = 4200
+_MAX_BATCH_PARAGRAPHS = 10
+
+
+@dataclass(slots=True)
+class _TranslationTask:
+    units: list[TranslationUnit]
+    probe: TranslationUnit
+    batch: bool = False
+    cache_key: str = ""
+
+
+def _plain_tags(text: str) -> str:
+    return re.sub(r"</?(?:p|sup|sub)>", "", text, flags=re.IGNORECASE).strip()
+
+
+def _plan_tasks(units: Sequence[TranslationUnit]) -> list[_TranslationTask]:
+    """Group units by role: coherent body chunks, isolated captions/headings."""
+    tasks: list[_TranslationTask] = []
+    section_path: list[tuple[int, str]] = []
+
+    def context() -> str:
+        return " > ".join(label for _, label in section_path if label)
+
+    i = 0
+    while i < len(units):
+        unit = units[i]
+        kind = unit.kind
+        role = unit.role
+        if kind == "title" or role == "paper_title":
+            unit.context = ""
+            tasks.append(_TranslationTask([unit], unit))
+            i += 1
+            continue
+        if kind == "heading" or role in _HEADING_ROLES:
+            parent_context = context()
+            level = unit.heading_level if isinstance(unit.heading_level, int) and unit.heading_level > 0 else 1
+            while section_path and section_path[-1][0] >= level:
+                section_path.pop()
+            section_path.append((level, _plain_tags(unit.text)[:80]))
+            unit.context = parent_context
+            tasks.append(_TranslationTask([unit], unit))
+            i += 1
+            continue
+        if kind == "caption" or role in ("figure_caption", "table_caption"):
+            unit.context = ""
+            tasks.append(_TranslationTask([unit], unit))
+            i += 1
+            continue
+        if kind == "paragraph" and role == "body_paragraph":
+            group: list[TranslationUnit] = [unit]
+            total = len(unit.text)
+            j = i + 1
+            while (
+                j < len(units)
+                and len(group) < _MAX_BATCH_PARAGRAPHS
+                and total < _MAX_BATCH_CHARS
+            ):
+                nxt = units[j]
+                if not (nxt.kind == "paragraph" and nxt.role == "body_paragraph"):
+                    break
+                if total + len(nxt.text) > _MAX_BATCH_CHARS:
+                    break
+                group.append(nxt)
+                total += len(nxt.text)
+                j += 1
+            ctx = context()
+            for member in group:
+                member.context = ctx
+            if len(group) == 1:
+                tasks.append(_TranslationTask(group, group[0]))
+            else:
+                chunk = "\n".join(f"<p>{member.text.strip()}</p>" for member in group)
+                probe = TranslationUnit(
+                    unit_id=f"batch_{len(tasks) + 1:04d}",
+                    kind="paragraph",
+                    role="body_paragraph",
+                    text=chunk,
+                    block_ids=[bid for member in group for bid in member.block_ids],
+                    font_size=group[0].font_size,
+                    heading_level=None,
+                    context=ctx,
+                )
+                tasks.append(_TranslationTask(group, probe, batch=True))
+            i = j
+            continue
+        unit.context = context()
+        tasks.append(_TranslationTask([unit], unit))
+        i += 1
+    return tasks
+
+
+def _parse_batch(raw: str, expected: int) -> list[str] | None:
+    matches = re.findall(r"<p[^>]*>(.*?)</p>", raw, flags=re.IGNORECASE | re.DOTALL)
+    parts = [m.strip() for m in matches if m.strip()]
+    if len(parts) == expected:
+        return parts
+    if "<p" not in raw.lower() and expected > 1:
+        alt = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+        if len(alt) == expected:
+            return alt
+    return None
+
+
 def translate_units(
     units: Sequence[TranslationUnit],
     provider: TranslationProvider,
@@ -243,40 +597,102 @@ def translate_units(
     cache: TranslationCache | None = None,
     progress: Callable[[str, dict[str, object]], None] | None = None,
 ) -> list[TranslationUnit]:
-    """Fill ``unit.target_text`` in place, using cache when available."""
+    """Translate units with role-aware prompts, paragraph chunks, and parallelism."""
     glossary = glossary or {}
-    pending: list[tuple[TranslationUnit, str]] = []
-    for unit in units:
-        cached: str | None = None
-        cache_key = ""
+    tasks = _plan_tasks(units)
+    pending: list[_TranslationTask] = []
+    for task in tasks:
         if cache is not None:
-            cache_key = cache.key(provider.name, source_lang, target_lang, glossary, unit)
-            cached = cache.get(cache_key)
-        if cached is not None:
-            unit.target_text = cached
-            continue
-        pending.append((unit, cache_key))
+            task.cache_key = cache.key(
+                provider.name, source_lang, target_lang, glossary, task.probe
+            )
+            cached = cache.get(task.cache_key)
+            if cached is not None:
+                if task.batch:
+                    parts = _parse_batch(cached, len(task.units))
+                    if parts is not None:
+                        for member, target in zip(task.units, parts, strict=True):
+                            member.target_text = _clean_unit_output(
+                                target, source_text=member.text
+                            )
+                        continue
+                else:
+                    task.units[0].target_text = _clean_unit_output(
+                        cached, source_text=task.units[0].text
+                    )
+                    continue
+        pending.append(task)
 
     if pending:
-        pending_units = [u for u, _ in pending]
         if progress:
-            progress("translate_start", {"count": len(pending_units), "provider": provider.name})
-        translations = provider.translate(
-            pending_units,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            glossary=glossary,
-        )
-        if len(translations) != len(pending_units):
-            raise TranslationError(
-                f"provider returned {len(translations)} translations for {len(pending_units)} units"
+            progress(
+                "translate_start",
+                {
+                    "count": sum(len(t.units) for t in pending),
+                    "tasks": len(pending),
+                    "provider": provider.name,
+                },
             )
-        for (unit, cache_key), target in zip(pending, translations, strict=True):
-            unit.target_text = target
-            if cache is not None:
-                cache.put(cache_key, target)
+
+        def run_task(task: _TranslationTask) -> tuple[list[str], str | None]:
+            if task.batch:
+                raw = provider.translate(
+                    [task.probe],
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    glossary=glossary,
+                )[0]
+                parts = _parse_batch(raw, len(task.units))
+                if parts is not None:
+                    cleaned = [
+                        _clean_unit_output(part, source_text=member.text)
+                        for part, member in zip(parts, task.units, strict=True)
+                    ]
+                    return cleaned, raw
+                parts = provider.translate(
+                    task.units,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    glossary=glossary,
+                )
+                if len(parts) != len(task.units):
+                    raise TranslationError(
+                        f"provider returned {len(parts)} translations for "
+                        f"{len(task.units)} units"
+                    )
+                cleaned = [
+                    _clean_unit_output(part, source_text=member.text)
+                    for part, member in zip(parts, task.units, strict=True)
+                ]
+                return cleaned, None
+            raw = provider.translate(
+                [task.probe],
+                source_lang=source_lang,
+                target_lang=target_lang,
+                glossary=glossary,
+            )[0]
+            cleaned = _clean_unit_output(raw, source_text=task.probe.text)
+            return [cleaned], cleaned
+
+        workers = max(1, int(os.environ.get("PAPERFORGE_TRANS_WORKERS", "4")))
+        if workers > 1 and len(pending) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
+                futures = [pool.submit(run_task, task) for task in pending]
+                results = [future.result() for future in futures]
+        else:
+            results = [run_task(task) for task in pending]
+
+        for task, (parts, cache_value) in zip(pending, results, strict=True):
+            if len(parts) != len(task.units):
+                raise TranslationError(
+                    f"provider returned {len(parts)} translations for {len(task.units)} units"
+                )
+            for member, target in zip(task.units, parts, strict=True):
+                member.target_text = target
+            if cache is not None and cache_value is not None:
+                cache.put(task.cache_key, cache_value)
         if cache is not None:
             cache.save()
         if progress:
-            progress("translate_done", {"count": len(pending_units)})
+            progress("translate_done", {"count": sum(len(t.units) for t in pending)})
     return list(units)

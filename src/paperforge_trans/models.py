@@ -106,8 +106,12 @@ CAPTION_ROLES: frozenset[str] = frozenset({"figure_caption", "table_caption"})
 # Roles whose text is translated and re-typeset.
 TRANSLATE_ROLES: frozenset[str] = BODY_ROLES | HEADING_ROLES | CAPTION_ROLES
 
+FORMULA_ROLES: frozenset[str] = frozenset(
+    {"formula", "equation", "display_equation", "math_block", "math"}
+)
+
 # Roles that are fixed visual objects (never erased or reflowed).
-FLOAT_ROLES: frozenset[str] = frozenset({"figure_asset", "table_asset", "formula"})
+FLOAT_ROLES: frozenset[str] = frozenset({"figure_asset", "table_asset"}) | FORMULA_ROLES
 
 # Roles kept as original page background (never erased).
 def is_translatable(block: Block) -> bool:
@@ -146,6 +150,7 @@ class Block:
     font_size: float = 10.0
     zone: str = ""
     has_evidence_spans: bool = False
+    owner_id: str = ""
 
 
 @dataclass(slots=True)
@@ -240,8 +245,9 @@ class LayoutSkeleton:
                     "bbox": b.rect.to_list(),
                     "reading_order": b.reading_order,
                     "heading_level": b.heading_level,
-                    "font_size": b.font_size,
-                    "has_evidence_spans": b.has_evidence_spans,
+                     "font_size": b.font_size,
+                     "has_evidence_spans": b.has_evidence_spans,
+                     "owner_id": b.owner_id,
                 }
                 for b in self.blocks
             ],
@@ -259,6 +265,7 @@ class TranslationUnit:
     font_size: float = 10.0
     heading_level: int | None = None
     target_text: str = ""
+    context: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -270,4 +277,5 @@ class TranslationUnit:
             "heading_level": self.heading_level,
             "source_text": self.text,
             "target_text": self.target_text,
+            "context": self.context,
         }

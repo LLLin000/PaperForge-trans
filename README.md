@@ -11,7 +11,9 @@
   - `flow stream`（正文/小标题）按栏矩形连续排版，段落可跨栏、跨页续排。
 - **长度策略**：EN→ZH 通常变短（自然留白）；ZH→EN 先全局缩字（下限 0.85），仍溢出则追加续页；图、表位置不动。
 - **无 PyMuPDF**：阅读/预览走 PaperForge-ocr 的 `PdfiumBackend`（pypdfium2）；合成走 ReportLab 透明 overlay + pypdf 合并，原页矢量内容保持不动。9 页端到端（mock provider + 2 页预览）约 1 s。
-- **可接入 PaperForge**：`translation.json` 提供 source/target 单元与译文每行落点，供双语 hover/定位。
+- **中文排版舒适度**：正文宋体（STSong/Noto Serif SC）+ 西文/数字 Times New Roman + 标题粗黑体；正文最小 9pt、1.5 倍行距、首行缩进 2 字符、段后留白；标题/图注黑体层级；上/下标真实缩放位移；避免雅黑正文带来的“山寨感”。
+- **按角色翻译 + 并行**：标题、小标题、摘要、正文、图注各自专用提示与上下文；正文同章节连续段落按 `<p>` 标签成批送入翻译再拆回；图注保持独立、同 owner 跨栏续注合并并均衡排版；公式/图表永不翻译遮盖，保持原矢量位置；多任务 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS` 默认 4）。支持本地 Ollama（Hy-MT2）。
+- **可接入 PaperForge**：`translation.json` 提供 source/target 单元、上下文、每行落点与样式，供双语 hover/定位。
 
 详细设计见 [docs/DESIGN.md](docs/DESIGN.md)，接口契约见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
 
@@ -31,6 +33,11 @@ pip install -e .
 python -m paperforge_trans translate paper.pdf `
   --bundle path/to/bundle_dir --output out `
   --from en --to zh --provider mock --events
+
+# 本地 Ollama 翻译（如 Hy-MT2）
+$env:PAPERFORGE_TRANS_OLLAMA_MODEL = "hy-mt2-translate:latest"
+python -m paperforge_trans translate paper.pdf `
+  --bundle path/to/bundle_dir --output out --from en --to zh --provider ollama
 
 # 真实翻译（OpenAI 兼容接口）
 $env:PAPERFORGE_TRANS_API_KEY = "sk-..."
@@ -72,8 +79,9 @@ python -m pytest -q
 ## 已知限制
 
 - 阶段 1 用白色遮罩覆盖原文字而非删除内容流，原英文仍可能被文本抽取搜到；阶段 2 可在合并前做 pypdf 内容流文本移除。
-- 彩色底纹区域的遮罩色可后续采样；
+- 彩色底纹区域的遮罩色可后续采样；两端对齐尚未实现（当前左对齐）。
 - 上游 PaperForge-ocr 的跨栏文本合并、unknown 正文块、标题误标等缺口在本仓有带 warning 的恢复逻辑，根修应回到 PaperForge-ocr。
+- 演示 bundle（`build/promo_cache/medsam_bundle`）只覆盖 PDF 前 4 页，所以 9 页样例的第 5–9 页保持原英文；需完整 bundle 才能整篇翻译。
 
 ## License
 

@@ -22,7 +22,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .models import LayoutSkeleton, Rect, is_translatable
-from .typeset import PlacedLine, TypesetResult, register_reportlab_font
+from .typeset import (
+    _SCRIPT_SCALE,
+    PlacedLine,
+    TypesetResult,
+    Typography,
+    iter_rich_runs,
+    register_reportlab_font,
+)
 
 
 class ComposeError(RuntimeError):
@@ -47,13 +54,42 @@ def _require_compose_deps():
     return PdfReader, PdfWriter, canvas
 
 
+def _draw_rich_line(
+    c,
+    line: PlacedLine,
+    typography: Typography,
+    font_names: dict[Path, str],
+    page_h: float,
+) -> None:
+    from reportlab.pdfbase import pdfmetrics
+
+    fs = float(line.font_size)
+    line_h = max(1.0, line.rect.height)
+    baseline_top = line.rect.y0 + (line_h - fs) / 2.0 + 0.88 * fs
+    x = line.rect.x0
+    for run_text, script, is_cjk in iter_rich_runs(line.text):
+        path = typography.path_for(line.style, cjk=is_cjk)
+        fname = font_names[path]
+        scale = _SCRIPT_SCALE if script in ("sup", "sub") else 1.0
+        run_fs = fs * scale
+        dy_top = 0.0
+        if script == "sup":
+            dy_top = -0.34 * fs
+        elif script == "sub":
+            dy_top = 0.20 * fs
+        c.setFont(fname, run_fs)
+        c.drawString(x, page_h - (baseline_top + dy_top), run_text)
+        x += float(pdfmetrics.stringWidth(run_text, fname, run_fs))
+
+
 def compose_pdf(
     source_pdf: Path | str,
     output_pdf: Path | str,
     layout: LayoutSkeleton,
     typeset: TypesetResult,
     *,
-    font_path: Path | str,
+    font_path: Path | str | None = None,
+    typography: Typography | None = None,
     cover_color: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> Path:
     """Write a translated PDF preserving figure/table positions and columns."""
@@ -61,11 +97,15 @@ def compose_pdf(
 
     src = Path(source_pdf)
     dst = Path(output_pdf)
-    font_file = Path(font_path)
+    if typography is None:
+        if font_path is None:
+            raise ComposeError("compose_pdf requires typography or font_path")
+        font_file = Path(font_path)
+        if not font_file.is_file():
+            raise ComposeError(f"Font file not found: {font_file}")
+        typography = Typography(body_cjk=font_file, heading_cjk=font_file)
     if not src.is_file():
         raise ComposeError(f"Source PDF not found: {src}")
-    if not font_file.is_file():
-        raise ComposeError(f"Font file not found: {font_file}")
 
     reader = PdfReader(str(src))
     if len(reader.pages) != layout.page_count:
@@ -73,7 +113,15 @@ def compose_pdf(
             f"PDF page count ({len(reader.pages)}) does not match bundle layout ({layout.page_count})"
         )
 
-    font_name = register_reportlab_font(font_file)
+    font_names: dict[Path, str] = {}
+    for path in (
+        typography.body_cjk,
+        typography.heading_cjk,
+        typography.body_latin,
+        typography.heading_latin,
+    ):
+        if path is not None:
+            font_names[path] = register_reportlab_font(path)
     lines_by_page = _group_lines_by_page(typeset.lines)
     erase_rects_by_page: dict[int, list[Rect]] = defaultdict(list)
     for block in layout.blocks:
@@ -113,11 +161,7 @@ def compose_pdf(
         if lines:
             c.setFillColorRGB(0.0, 0.0, 0.0)
             for line in lines:
-                fs = float(line.font_size)
-                line_h = max(1.0, line.rect.height)
-                baseline_top = line.rect.y0 + (line_h - fs) / 2.0 + 0.85 * fs
-                c.setFont(font_name, fs)
-                c.drawString(line.rect.x0, page_h - baseline_top, line.text)
+                _draw_rich_line(c, line, typography, font_names, page_h)
         c.showPage()
     c.save()
     overlay_buf.seek(0)

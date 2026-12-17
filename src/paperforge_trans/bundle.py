@@ -146,8 +146,46 @@ def _join_spans(
         parts = ""
         prev_x1: float | None = None
         em = max(1.0, float(group["size"]))
+        main_cys = [e["cy"] for e in items if e["size"] >= 0.75 * em]
+        main_cy = sum(main_cys) / len(main_cys) if main_cys else float(group["anchor"])
+        pending_kind: str | None = None
+        pending_text = ""
+
+        def flush_pending() -> None:
+            nonlocal pending_kind, pending_text
+            if pending_kind and pending_text.strip():
+                parts_local = pending_text.strip()
+                nonlocal_parts(pending_kind, parts_local)
+            pending_kind = None
+            pending_text = ""
+
+        def nonlocal_parts(kind: str, content: str) -> None:
+            nonlocal parts
+            parts += f"<{kind}>{content}</{kind}>"
+
         for entry in items:
             text = entry["text"]
+            small_kind: str | None = None
+            if em >= 4.0 and entry["size"] <= 0.8 * em:
+                if entry["cy"] <= main_cy - 0.08 * em:
+                    small_kind = "sup"
+                elif entry["cy"] >= main_cy + 0.10 * em:
+                    small_kind = "sub"
+            if small_kind is not None:
+                if pending_kind is not None and pending_kind != small_kind:
+                    flush_pending()
+                if (
+                    pending_kind is not None
+                    and prev_x1 is not None
+                    and entry["x0"] - prev_x1 > max(0.35 * em, 1.5)
+                ):
+                    flush_pending()
+                if pending_kind is None:
+                    pending_kind = small_kind
+                pending_text += text.strip()
+                prev_x1 = max(prev_x1 or entry["x1"], entry["x1"])
+                continue
+            flush_pending()
             if prev_x1 is not None:
                 gap = entry["x0"] - prev_x1
                 if (
@@ -158,6 +196,7 @@ def _join_spans(
                     parts += " "
             parts += text
             prev_x1 = max(prev_x1 or entry["x1"], entry["x1"])
+        flush_pending()
         cleaned = re.sub(r"[ \t]+", " ", parts).strip()
         if cleaned:
             lines.append(cleaned)
@@ -182,6 +221,23 @@ def _join_spans(
     ]
     median_size = _weighted_median_size(weight_items)
     return joined, Rect.from_union(rects), median_size
+
+_MATH_SYMBOLS = set("=+-−×÷±≤≥≠≈∑∏∫√∞∂∇^_{}[]()<>|/\\")
+
+
+def _looks_like_formula(text: str) -> bool:
+    """Conservative detector for standalone math/formula blocks."""
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 240:
+        return False
+    letters = sum(1 for ch in stripped if ch.isalpha() and ord(ch) < 0x4E00)
+    math_count = sum(1 for ch in stripped if ch in _MATH_SYMBOLS or ch.isdigit())
+    return (
+        math_count >= 3
+        and letters <= max(8, int(len(stripped) * 0.35))
+        and any(op in stripped for op in ("=", "^", "_", "∫", "√", "∑"))
+    )
+
 
 def _provider_page_dims(
     structured_rows: list[dict[str, Any]],
@@ -372,16 +428,21 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
             if not provider_text:
                 text = evidence_text
             else:
-                ratio = len(evidence_text) / max(1, len(provider_text))
-                if 0.75 <= ratio <= 1.35:
+                ev_plain = re.sub(r"</?(?:sup|sub)>", "", evidence_text, flags=re.IGNORECASE)
+                ratio = len(ev_plain) / max(1, len(provider_text))
+                if 0.75 <= ratio <= 1.35 and not (
+                    "<sup>" in evidence_text.lower() or "<sub>" in evidence_text.lower()
+                ):
                     # Provider OCR text is cleaner prose; evidence supplies geometry.
                     text = provider_text
                 else:
                     text = evidence_text
-                    warnings.append(
-                        f"block {block_id}: text reconciled from L2 evidence spans "
-                        f"(provider={len(provider_text)} chars, evidence={len(evidence_text)} chars)"
-                    )
+                    if not (0.75 <= ratio <= 1.35):
+                        warnings.append(
+                            f"block {block_id}: text reconciled from L2 evidence spans "
+                            f"(provider={len(provider_text)} chars, "
+                            f"evidence={len(ev_plain)} chars)"
+                        )
         elif role in TRANSLATE_ROLES and not text:
             warnings.append(f"block {block_id}: translated role has no text")
 
@@ -401,7 +462,12 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         # Recovery: PDF evidence proves this unknown-role block is a multi-line
         # prose block (not a URL, author affiliation list, or header/footer).
         span_lines = sum(1 for s in spans if str(s.get("text") or "").strip())
-        if (
+        if role == "unknown" and _looks_like_formula(text):
+            role = "formula"
+            warnings.append(
+                f"block {block_id}: promoted unknown role to formula from L2 evidence"
+            )
+        elif (
             role == "unknown"
             and len(text.strip()) >= 120
             and span_lines >= 2
@@ -419,6 +485,7 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
 
         blocks.append(
             Block(
+                owner_id=str(raw.get("owner_id") or (row or {}).get("owner_id") or ""),
                 block_id=block_id,
                 page=page,
                 role=role,

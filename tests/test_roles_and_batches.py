@@ -1,0 +1,102 @@
+from paperforge_trans.bundle import _looks_like_formula
+from paperforge_trans.models import Block, Rect, TranslationUnit, is_translatable
+from paperforge_trans.translate import (
+    MockProvider,
+    _clean_unit_output,
+    _plan_tasks,
+    translate_units,
+)
+
+
+def _u(uid: str, kind: str, role: str, text: str, level: int | None = None) -> TranslationUnit:
+    return TranslationUnit(
+        unit_id=uid,
+        kind=kind,
+        role=role,
+        text=text,
+        block_ids=[f"b_{uid}"],
+        font_size=10.0,
+        heading_level=level,
+    )
+
+
+def test_formula_roles_are_never_translatable() -> None:
+    block = Block(
+        "f1",
+        1,
+        "formula",
+        "E = mc^2",
+        Rect(40, 40, 200, 60),
+        1,
+        owner_id="",
+    )
+    assert not is_translatable(block)
+
+
+def test_plan_tasks_groups_body_chunks_but_isolates_captions() -> None:
+    units = [
+        _u("u1", "title", "paper_title", "A paper title"),
+        _u("u2", "heading", "section_heading", "Introduction", level=1),
+        _u("u3", "paragraph", "body_paragraph", "First body paragraph."),
+        _u("u4", "paragraph", "body_paragraph", "Second body paragraph."),
+        _u("u5", "caption", "figure_caption", "Fig. 1 | A caption."),
+        _u("u6", "heading", "section_heading", "Methods", level=1),
+        _u("u7", "paragraph", "body_paragraph", "Methods paragraph."),
+    ]
+    tasks = _plan_tasks(units)
+    # title, heading, body chunk (2 paragraphs), caption, heading, body paragraph
+    assert len(tasks) == 6
+    body_batch = tasks[2]
+    assert body_batch.batch is True
+    assert len(body_batch.units) == 2
+    assert "<p>First body paragraph.</p>" in body_batch.probe.text
+    assert "<p>Second body paragraph.</p>" in body_batch.probe.text
+    assert body_batch.probe.context == "Introduction"
+    caption_task = tasks[3]
+    assert caption_task.batch is False
+    assert caption_task.units[0].unit_id == "u5"
+    assert caption_task.units[0].context == ""
+    assert tasks[1].units[0].context == ""
+    methods_task = tasks[5]
+    assert methods_task.units[0].context == "Methods"
+
+
+def test_formula_detector_recognizes_math_but_not_prose() -> None:
+    assert _looks_like_formula("E = mc^2")
+    assert _looks_like_formula("x_i = (y_i + 1) / 2")
+    assert not _looks_like_formula(
+        "Deep learning models have shown great promise in medical image segmentation."
+    )
+
+
+def test_clean_unit_output_removes_leaks_and_hallucinated_tags() -> None:
+    assert (
+        _clean_unit_output("<p>医学图像分割。</p>", source_text="Medical image segmentation.")
+        == "医学图像分割。"
+    )
+    leaked = (
+        "当前章节为「Results > Quantitative and qualitative analysis」，"
+        "仅供术语与风格参考，不要输出章节名。外部验证包含 60 项任务。"
+    )
+    cleaned = _clean_unit_output(leaked, source_text="External validation included tasks.")
+    assert cleaned == "外部验证包含 60 项任务。"
+    hallucinated = _clean_unit_output("<sup>1</sup>/<sub>结果</sub>", source_text="Results")
+    assert hallucinated == "结果"
+
+
+def test_translate_units_splits_batch_results_back_to_paragraphs() -> None:
+    units = [
+        _u("u1", "heading", "section_heading", "Results", level=1),
+        _u("u2", "paragraph", "body_paragraph", "First paragraph."),
+        _u("u3", "paragraph", "body_paragraph", "Second paragraph."),
+    ]
+    result = translate_units(
+        units,
+        MockProvider(),
+        source_lang="en",
+        target_lang="zh",
+        glossary={},
+    )
+    assert len(result) == 3
+    assert result[1].target_text == "【模拟译文】First paragraph."
+    assert result[2].target_text == "【模拟译文】Second paragraph."

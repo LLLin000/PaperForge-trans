@@ -23,8 +23,9 @@ from .typeset import (
     Measurer,
     ReportLabMeasurer,
     TypesetResult,
+    Typography,
     fit_typeset,
-    resolve_font_path,
+    resolve_typography,
 )
 from .units import build_units
 
@@ -89,6 +90,7 @@ def _build_translation_payload(
                 "bbox": line.rect.to_list(),
                 "text": line.text,
                 "font_size": line.font_size,
+                "style": line.style,
             }
         )
 
@@ -157,20 +159,21 @@ def transform(
     )
     emit("translated", {"units": len(units), "provider": provider.name})
 
-    font_path: Path | None = None
+    typography: Typography | None = None
     measurer: Measurer = request.measurer or ApproxMeasurer()
     if request.measurer is None:
-        font_path = resolve_font_path(request.target_lang, request.font_path)
-        if font_path is not None:
-            measurer = ReportLabMeasurer(font_path)
+        typography = resolve_typography(request.target_lang, request.font_path)
+        if typography is not None:
+            measurer = ReportLabMeasurer(typography.body_cjk, typography=typography)
         elif not request.layout_only:
             raise RuntimeError(
                 "No CJK-capable font found. Pass --font <path> or set PAPERFORGE_TRANS_FONT."
             )
     elif request.font_path is not None:
-        font_path = Path(request.font_path)
+        typography = resolve_typography(request.target_lang, request.font_path)
 
-    typeset = fit_typeset(units, layout, measurer)
+    cjk_target = request.target_lang.lower().split("-")[0] in ("zh", "ja", "ko")
+    typeset = fit_typeset(units, layout, measurer, cjk=cjk_target)
     emit(
         "typeset_done",
         {
@@ -189,16 +192,16 @@ def transform(
     translated_pdf: Path | None = None
     preview_paths: list[Path] = []
     if not request.layout_only:
-        if font_path is None:
-            font_path = resolve_font_path(request.target_lang, request.font_path)
-        if font_path is None:
+        if typography is None:
+            typography = resolve_typography(request.target_lang, request.font_path)
+        if typography is None:
             raise RuntimeError("Font path required for PDF composition")
         translated_pdf = compose_pdf(
             pdf_path,
             output_dir / "translated.pdf",
             layout,
             typeset,
-            font_path=font_path,
+            typography=typography,
         )
         emit("composed", {"pdf": str(translated_pdf)})
         if request.preview:

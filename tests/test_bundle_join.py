@@ -19,10 +19,22 @@ def test_join_spans_orders_superscript_by_x_and_joins_ligatures() -> None:
         _span("cant", 35.4, 60.0, 120.0, 128.0),
     ]
     text, _rect, size = _join_spans(spans)
-    assert "disease2. Next" in text
+    assert "disease<sup>2</sup>. Next" in text
     assert "significant" in text
     assert "signi fi" not in text
     assert size is not None and abs(size - 8.2) < 0.1
+
+
+def test_join_spans_groups_adjacent_superscript_markers() -> None:
+    spans = [
+        _span("models", 10.0, 40.0, 100.0, 108.0),
+        _span("2", 40.4, 42.4, 99.0, 103.0, size=5.0),
+        _span(",", 42.7, 44.0, 101.0, 103.0, size=5.0),
+        _span("3", 44.3, 46.3, 99.0, 103.0, size=5.0),
+        _span(".", 46.6, 47.5, 100.0, 108.0),
+    ]
+    text, _rect, _size = _join_spans(spans)
+    assert "models<sup>2,3</sup>." in text
 
 
 def test_join_spans_handles_soft_hyphen_line_break_and_weighted_size() -> None:
@@ -34,4 +46,5 @@ def test_join_spans_handles_soft_hyphen_line_break_and_weighted_size() -> None:
     text, _rect, size = _join_spans(spans)
     assert "segmentation" in text
     assert "seg mentation" not in text
+    assert "<sup>1</sup>" in text
     assert size is not None and size >= 8.0

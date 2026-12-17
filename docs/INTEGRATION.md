@@ -5,7 +5,7 @@
 ```text
 paperforge-trans translate <pdf> --bundle <ocr_bundle_dir> --output <out_dir>
     --from en --to zh
-    --provider openai|mock
+    --provider openai|ollama|mock
     [--glossary glossary.json] [--font /path/to/font.ttf]
     [--layout-only] [--no-preview] [--preview-pages 1,2]
     [--events]
@@ -18,12 +18,16 @@ paperforge-trans doctor [--json]
   - `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`）
   - `PAPERFORGE_TRANS_BASE_URL`（默认 `https://api.openai.com/v1`）
   - `PAPERFORGE_TRANS_MODEL`（默认 `gpt-4o-mini`）
-- 字体解析顺序：`--font` → `PAPERFORGE_TRANS_FONT` → 系统 CJK 字体（Windows `msyh.ttc` 等）。
+- `--provider ollama` 使用本地 Ollama `/api/chat`（如 Hy-MT2）：
+  - `PAPERFORGE_TRANS_OLLAMA_URL`（默认 `http://127.0.0.1:11434`）
+  - `PAPERFORGE_TRANS_OLLAMA_MODEL`（默认 `hy-mt2-translate:latest`）
+- 并发翻译批任务数：`PAPERFORGE_TRANS_WORKERS`（默认 4）。
+- 字体解析顺序：`--font` → `PAPERFORGE_TRANS_FONT` → 系统字体（Windows 正文 `STSONG.TTF` 宋体、标题 `msyhbd.ttc` 黑体、西文 `times.ttf`）。
 - `--events` 时 stdout 每行一个 JSON 事件（GUI/宿主消费）：
 
 ```json
 {"event":"layout_done","doc_id":"...","pages":9,"frames":14,"floats":7,"warnings":7}
-{"event":"translate_start","count":20,"provider":"openai:gpt-4o-mini"}
+{"event":"translate_start","count":20,"tasks":6,"provider":"openai:gpt-4o-mini"}
 {"event":"translate_done","count":20}
 {"event":"translated","units":20,"provider":"openai:gpt-4o-mini"}
 {"event":"typeset_done","scale":1.0,"lines":273,"extension_pages":0,"overflow":false}
@@ -67,8 +71,9 @@ result = transform(TransformRequest(
 1. 宿主先用 `paperforge-ocr` 产出 DocumentBundle（`paperforge-ocr parse ... --bundle <dir>`）。
 2. 调用 `paperforge_trans.transform(...)`，或子进程调 CLI + `--events`。
 3. 把 `translation.json` 读入宿主：
-   - `units[].block_ids` 关联原 L4 block；`units[].source_text` / `target_text` 做双语对照；
-   - `units[].placed_lines[].bbox` 做译文定位/hover 高亮；
+   - `units[].block_ids` 关联原 L4 block；`units[].source_text` / `target_text` 做双语对照；`units[].context` 为章节路径上下文；
+   - `units[].placed_lines[].bbox` 做译文定位/hover 高亮，`style` 为 body/heading/caption/title；
+   - 译文行内可能含 `<sup>...</sup>` / `<sub>...</sub>` 富文本标记（渲染到 PDF 时已解析为真实上下标）；
    - `frames` / `floats` 对应版面骨架，可直接在宿主预览中画出来源区域。
 4. 宿主只需持久化 `translated.pdf` 和 `translation.json`；缓存可放项目目录复用。
 

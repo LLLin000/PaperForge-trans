@@ -1,26 +1,36 @@
-"""Metric-driven text wrapping and frame-based reflow.
+"""Metric-driven text wrapping, CJK typography, and frame-based reflow.
 
 Flow model:
 - frames are ordered column segments (fixed geometry from the layout skeleton);
 - text fills frames top-to-bottom in reading order and re-wraps when it crosses
   into a frame of a different width;
+- title/abstract/captions are anchored to their own regions (shrink-to-fit);
 - if content overflows all original frames, we first shrink globally within a
   bounded range (``FIT_SCALES``), then append continuation pages using the
   document's dominant column template.
+
+CJK typography (zh/ja/ko targets) follows Chinese academic norms and reading
+research: Songti/serif body + Heiti bold headings, Times-style Latin/digits,
+first-line indent of 2 full-width characters, 1.5x leading for body text, and
+real superscript/subscript runs from ``<sup>``/``<sub>`` inline markup.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from .models import Frame, LayoutSkeleton, Rect, TranslationUnit
+from .models import CAPTION_ROLES, HEADING_ROLES, Frame, LayoutSkeleton, Rect, TranslationUnit
 
 FIT_SCALES: tuple[float, ...] = (1.0, 0.97, 0.94, 0.91, 0.88, 0.85)
+_SCRIPT_SCALE = 0.64
+_RICH_TAG_RE = re.compile(r"<(sup|sub)>(.*?)</\1>", re.IGNORECASE)
+_STRAY_TAG_RE = re.compile(r"</?(?:sup|sub)>", re.IGNORECASE)
 
 _OPEN_PUNCT = frozenset("（《【「『“‘([{")
 _CLOSE_PUNCT = frozenset("，。！？；：、）》】」』”’.,;:!?)]}%")
@@ -31,7 +41,8 @@ def _is_cjk(ch: str) -> bool:
         return False
     code = ord(ch)
     return (
-        0x3000 <= code <= 0x303F
+        0x2010 <= code <= 0x2027  # dashes, curly quotes, ellipsis, middle dot
+        or 0x3000 <= code <= 0x303F
         or 0x3040 <= code <= 0x30FF
         or 0x3400 <= code <= 0x4DBF
         or 0x4E00 <= code <= 0x9FFF
@@ -45,28 +56,91 @@ def _is_open_only(text: str) -> bool:
     return bool(text) and all(ch in _OPEN_PUNCT for ch in text)
 
 
+def parse_rich_text(text: str) -> list[tuple[str, str | None]]:
+    """Split inline ``<sup>``/``<sub>`` markup into (text, script) segments."""
+    source = text or ""
+    segments: list[tuple[str, str | None]] = []
+    pos = 0
+    for match in _RICH_TAG_RE.finditer(source):
+        if match.start() > pos:
+            segments.append((source[pos : match.start()], None))
+        content = match.group(2)
+        if content:
+            segments.append((content, match.group(1).lower()))
+        pos = match.end()
+    if pos < len(source):
+        segments.append((source[pos:], None))
+    cleaned: list[tuple[str, str | None]] = []
+    for seg, script in segments:
+        if script is None:
+            seg = _STRAY_TAG_RE.sub("", seg)
+        if seg:
+            cleaned.append((seg, script))
+    return cleaned
+
+
+def strip_rich_tags(text: str) -> str:
+    return "".join(seg for seg, _ in parse_rich_text(text))
+
+
+def iter_rich_runs(text: str) -> list[tuple[str, str | None, bool]]:
+    """Split text into (run_text, script, is_cjk) for font selection/drawing."""
+    runs: list[tuple[str, str | None, bool]] = []
+    for segment, script in parse_rich_text(text):
+        current = ""
+        current_cjk: bool | None = None
+        for ch in segment:
+            if ch.isspace():
+                flag = current_cjk if current_cjk is not None else False
+            else:
+                flag = _is_cjk(ch)
+            if current and current_cjk is not None and flag != current_cjk:
+                runs.append((current, script, current_cjk))
+                current = ""
+            current += ch
+            current_cjk = flag
+        if current:
+            runs.append((current, script, bool(current_cjk)))
+    return runs
+
+
+def _visible_last_char(text: str) -> str:
+    plain = strip_rich_tags(text).rstrip()
+    return plain[-1:] if plain else ""
+
+
+def _visible_first_char(text: str) -> str:
+    plain = strip_rich_tags(text).lstrip()
+    return plain[:1] if plain else ""
+
+
 class Measurer(Protocol):
-    def width(self, text: str, font_size: float) -> float: ...
+    def width(self, text: str, font_size: float, *, style: str = "body") -> float: ...
 
 
 class ApproxMeasurer:
     """Dependency-free fallback width estimator (CJK = 1em)."""
 
-    def width(self, text: str, font_size: float) -> float:
+    def width(self, text: str, font_size: float, *, style: str = "body") -> float:
+        del style
         total = 0.0
-        for ch in text:
-            if ch.isspace():
-                total += 0.3
-            elif _is_cjk(ch):
-                total += 1.0
-            elif unicodedata.east_asian_width(ch) in ("W", "F"):
-                total += 1.0
-            elif ch in _OPEN_PUNCT or ch in _CLOSE_PUNCT:
-                total += 0.55
-            elif ch.isupper():
-                total += 0.62
-            else:
-                total += 0.5
+        for segment, script in parse_rich_text(text):
+            scale = _SCRIPT_SCALE if script in ("sup", "sub") else 1.0
+            seg_width = 0.0
+            for ch in segment:
+                if ch.isspace():
+                    seg_width += 0.3
+                elif _is_cjk(ch):
+                    seg_width += 1.0
+                elif unicodedata.east_asian_width(ch) in ("W", "F"):
+                    seg_width += 1.0
+                elif ch in _OPEN_PUNCT or ch in _CLOSE_PUNCT:
+                    seg_width += 0.55
+                elif ch.isupper():
+                    seg_width += 0.62
+                else:
+                    seg_width += 0.5
+            total += seg_width * scale
         return total * font_size
 
 
@@ -87,55 +161,132 @@ def register_reportlab_font(font_path: Path | str) -> str:
     return name
 
 
-class ReportLabMeasurer:
-    """Exact glyph widths from the same font ReportLab embeds in the PDF."""
+@dataclass(frozen=True, slots=True)
+class Typography:
+    """Font stack used for typesetting and PDF composition."""
 
-    def __init__(self, font_path: Path | str):
+    body_cjk: Path
+    heading_cjk: Path
+    body_latin: Path | None = None
+    heading_latin: Path | None = None
+
+    def path_for(self, style: str, *, cjk: bool) -> Path:
+        if style in ("title", "heading"):
+            if cjk or self.heading_latin is None:
+                return self.heading_cjk
+            return self.heading_latin
+        if cjk or self.body_latin is None:
+            return self.body_cjk
+        return self.body_latin
+
+
+class ReportLabMeasurer:
+    """Exact glyph widths from the same fonts ReportLab embeds in the PDF."""
+
+    def __init__(
+        self,
+        font_path: Path | str,
+        *,
+        typography: Typography | None = None,
+    ):
         from reportlab.pdfbase import pdfmetrics
 
         self.font_path = Path(font_path)
-        self.font_name = register_reportlab_font(self.font_path)
+        self.typography = typography or Typography(
+            body_cjk=self.font_path, heading_cjk=self.font_path
+        )
         self._metrics = pdfmetrics
-        self._cache: dict[tuple[str, float], float] = {}
+        self._names: dict[Path, str] = {}
+        for path in (
+            self.typography.body_cjk,
+            self.typography.heading_cjk,
+            self.typography.body_latin,
+            self.typography.heading_latin,
+        ):
+            if path is not None:
+                self._names[path] = register_reportlab_font(path)
+        self._cache: dict[tuple[str, float, str], float] = {}
 
-    def width(self, text: str, font_size: float) -> float:
-        key = (text, round(font_size, 2))
+    def font_name(self, style: str, *, cjk: bool) -> str:
+        path = self.typography.path_for(style, cjk=cjk)
+        name = self._names.get(path)
+        if name is None:
+            name = register_reportlab_font(path)
+            self._names[path] = name
+        return name
+
+    def width(self, text: str, font_size: float, *, style: str = "body") -> float:
+        key = (text, round(font_size, 2), style)
         cached = self._cache.get(key)
-        if cached is None:
-            cached = float(self._metrics.stringWidth(text, self.font_name, font_size))
-            self._cache[key] = cached
-        return cached
+        if cached is not None:
+            return cached
+        total = 0.0
+        for run_text, script, is_cjk in iter_rich_runs(text):
+            run_fs = font_size * (_SCRIPT_SCALE if script in ("sup", "sub") else 1.0)
+            fname = self.font_name(style, cjk=is_cjk)
+            total += float(self._metrics.stringWidth(run_text, fname, run_fs))
+        self._cache[key] = total
+        return total
+
+
+def _windows_fonts() -> Path:
+    return Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 
 def _font_candidates() -> list[Path]:
-    candidates: list[str] = []
+    """Body font candidates in preference order (Songti/serif first for zh)."""
     if os.name == "nt":
-        windir = os.environ.get("WINDIR", r"C:\Windows")
-        candidates += [
-            rf"{windir}\Fonts\msyh.ttc",
-            rf"{windir}\Fonts\msyh.ttf",
-            rf"{windir}\Fonts\simhei.ttf",
-            rf"{windir}\Fonts\simsun.ttc",
-            rf"{windir}\Fonts\NotoSansSC-VF.ttf",
-            rf"{windir}\Fonts\NotoSerifSC-VF.ttf",
+        fonts = _windows_fonts()
+        names = [
+            "STSONG.TTF",  # 华文宋体, elegant academic serif
+            "NotoSerifSC-VF.ttf",
+            "simsun.ttc",
+            "simsun.ttf",
+            "msyh.ttc",
+            "simhei.ttf",
+            "NotoSansSC-VF.ttf",
         ]
+        return [fonts / n for n in names]
+    return [
+        Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
+        Path("/System/Library/Fonts/PingFang.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+    ]
+
+
+def _heading_candidates() -> list[Path]:
+    """Heading font candidates (bold Heiti/sans for Chinese academic style)."""
+    if os.name == "nt":
+        fonts = _windows_fonts()
+        return [fonts / n for n in ("msyhbd.ttc", "simhei.ttf", "msyh.ttc", "NotoSansSC-VF.ttf")]
+    return [
+        Path("/System/Library/Fonts/STHeiti Medium.ttc"),
+        Path("/System/Library/Fonts/PingFang.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    ]
+
+
+def _latin_candidates() -> tuple[Path | None, Path | None]:
+    """Times-style regular/bold Latin fonts when available."""
+    if os.name == "nt":
+        fonts = _windows_fonts()
+        regular = fonts / "times.ttf"
+        bold = fonts / "timesbd.ttf"
     else:
-        candidates += [
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-            "/Library/Fonts/Arial Unicode.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ]
-    return [Path(c) for c in candidates]
+        regular = Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf")
+        bold = Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf")
+    return (regular if regular.is_file() else None, bold if bold.is_file() else None)
 
 
 def resolve_font_path(
     target_lang: str = "zh", explicit: str | Path | None = None
 ) -> Path | None:
-    """Resolve a CJK-capable font file.  Explicit path wins; env var next."""
+    """Resolve a CJK-capable body font. Explicit path wins; env var next."""
+    del target_lang
     if explicit:
         path = Path(explicit)
         if not path.is_file():
@@ -148,6 +299,30 @@ def resolve_font_path(
         if candidate.is_file():
             return candidate
     return None
+
+
+def resolve_typography(
+    target_lang: str = "zh", explicit: str | Path | None = None
+) -> Typography | None:
+    """Resolve the full CJK/Latin body + heading font stack."""
+    body = resolve_font_path(target_lang, explicit)
+    if body is None:
+        return None
+    if explicit:
+        heading = body
+    else:
+        heading = body
+        for candidate in _heading_candidates():
+            if candidate.is_file():
+                heading = candidate
+                break
+    body_latin, heading_latin = _latin_candidates()
+    return Typography(
+        body_cjk=body,
+        heading_cjk=heading,
+        body_latin=body_latin,
+        heading_latin=heading_latin or body_latin,
+    )
 
 
 @dataclass(slots=True)
@@ -167,6 +342,18 @@ def _tokenize(line: str) -> list[_Token]:
             pending_space = True
             i += 1
             continue
+        if ch == "<" and (line.startswith("<sup>", i) or line.startswith("<sub>", i)):
+            end_tag = "</sup>" if line.startswith("<sup>", i) else "</sub>"
+            end = line.find(end_tag, i)
+            if end != -1:
+                chunk = line[i : end + len(end_tag)]
+                i = end + len(end_tag)
+                if tokens and not pending_space:
+                    tokens[-1].text += chunk
+                else:
+                    tokens.append(_Token(chunk, pending_space))
+                pending_space = False
+                continue
         if _is_cjk(ch):
             i += 1
             if ch in _CLOSE_PUNCT and tokens:
@@ -195,12 +382,17 @@ def _tokenize(line: str) -> list[_Token]:
 
 
 def _split_token(
-    token: str, max_width: float, font_size: float, measurer: Measurer
+    token: str,
+    max_width: float,
+    font_size: float,
+    measurer: Measurer,
+    *,
+    style: str,
 ) -> list[str]:
     pieces: list[str] = []
     cur = ""
     for ch in token:
-        if cur and measurer.width(cur + ch, font_size) > max_width:
+        if cur and measurer.width(cur + ch, font_size, style=style) > max_width:
             pieces.append(cur)
             cur = ch
         else:
@@ -215,10 +407,19 @@ def wrap_text(
     max_width: float,
     font_size: float,
     measurer: Measurer,
+    *,
+    style: str = "body",
+    first_indent: float = 0.0,
 ) -> list[str]:
-    """Wrap mixed CJK/Latin text using metric widths and basic kinsoku rules."""
+    """Wrap mixed CJK/Latin text using metric widths and basic kinsoku rules.
+
+    ``first_indent`` reserves horizontal space on the first output line (used
+    for the 2-character Chinese paragraph indent). Inline ``<sup>``/``<sub>``
+    markup is measured at reduced size and never split across lines.
+    """
     if max_width <= 0:
-        return [text.strip()] if text.strip() else []
+        plain = strip_rich_tags(text).strip()
+        return [plain] if plain else []
     lines: list[str] = []
     for hard_line in text.split("\n"):
         if not hard_line.strip():
@@ -226,18 +427,23 @@ def wrap_text(
         tokens = _tokenize(hard_line)
         cur = ""
         for tok in tokens:
+            limit = max_width - (first_indent if not lines else 0.0)
             prefix = " " if (tok.space_before and cur) else ""
             candidate = cur + prefix + tok.text
-            if measurer.width(candidate, font_size) <= max_width:
+            if measurer.width(candidate, font_size, style=style) <= limit:
                 cur = candidate
                 continue
             if cur:
                 lines.append(cur.rstrip())
                 cur = ""
-            if measurer.width(tok.text, font_size) <= max_width:
+            limit = max_width - (first_indent if not lines else 0.0)
+            if measurer.width(tok.text, font_size, style=style) <= limit:
                 cur = tok.text
             else:
-                pieces = _split_token(tok.text, max_width, font_size, measurer)
+                tok_text = tok.text
+                if "<sup>" in tok_text or "<sub>" in tok_text:
+                    tok_text = strip_rich_tags(tok_text)
+                pieces = _split_token(tok_text, limit, font_size, measurer, style=style)
                 lines.extend(pieces[:-1])
                 cur = pieces[-1]
         if cur:
@@ -253,7 +459,7 @@ def _join_wrapped(lines: Sequence[str]) -> str:
             continue
         if not result:
             result = line
-        elif _is_cjk(result[-1]) and _is_cjk(line[0]):
+        elif _is_cjk(_visible_last_char(result)) and _is_cjk(_visible_first_char(line)):
             result += line
         else:
             result += " " + line
@@ -267,6 +473,7 @@ class PlacedLine:
     text: str
     rect: Rect
     font_size: float
+    style: str = "body"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -275,6 +482,7 @@ class PlacedLine:
             "text": self.text,
             "bbox": self.rect.to_list(),
             "font_size": self.font_size,
+            "style": self.style,
         }
 
 
@@ -291,12 +499,26 @@ ANCHOR_ROLES = frozenset({"paper_title", "abstract_body", "figure_caption", "tab
 ANCHOR_KINDS = frozenset({"title", "caption"})
 
 
+def _unit_style(unit: TranslationUnit) -> str:
+    if unit.kind == "title" or unit.role == "paper_title":
+        return "title"
+    if unit.kind == "heading" or unit.role in HEADING_ROLES:
+        return "heading"
+    if unit.kind == "caption" or unit.role in CAPTION_ROLES:
+        return "caption"
+    return "body"
+
+
 def _is_anchor_unit(unit: TranslationUnit, anchor_block_ids: set[str]) -> bool:
     if not unit.block_ids:
         return False
     if not all(bid in anchor_block_ids for bid in unit.block_ids):
         return False
     return unit.role in ANCHOR_ROLES or unit.kind in ANCHOR_KINDS
+
+
+_CJK_MIN_FONT = {"body": 9.0, "heading": 9.2, "caption": 8.0, "title": 0.0}
+_CJK_LINE_FACTOR = {"body": 1.5, "heading": 1.38, "caption": 1.45, "title": 1.32}
 
 
 def typeset_units(
@@ -306,6 +528,7 @@ def typeset_units(
     *,
     scale: float = 1.0,
     allow_extension: bool = False,
+    cjk: bool = False,
 ) -> TypesetResult:
     """Place units in two parallel streams over disjoint frame pools.
 
@@ -328,12 +551,13 @@ def typeset_units(
     anchor_units = [u for u in units if _is_anchor_unit(u, anchor_block_ids)]
     flow_units = [u for u in units if not _is_anchor_unit(u, anchor_block_ids)]
 
-    ext_state: dict[str, object] = {"next": layout.page_count + 1, "pages": []}
-    extension_pages: list[int] = ext_state["pages"]  # type: ignore[assignment]
+    ext_next = layout.page_count + 1
+    extension_pages: list[int] = []
 
     def add_extension_frames(pool: list[Frame], *, full_width: bool) -> None:
-        page = int(ext_state["next"])  # type: ignore[arg-type]
-        ext_state["next"] = page + 1
+        nonlocal ext_next
+        page = ext_next
+        ext_next += 1
         extension_pages.append(page)
         cols = layout.template_columns
         if full_width:
@@ -415,13 +639,123 @@ def typeset_units(
             has_next_unit = any(
                 (later.target_text or "").strip() for later in stream_units[unit_idx + 1 :]
             )
-            base_fs = max(4.0, float(unit.font_size or 10.0) * scale)
+            style = _unit_style(unit)
+            raw_fs = max(1.0, float(unit.font_size or 10.0))
+            if cjk:
+                raw_fs = max(raw_fs, _CJK_MIN_FONT.get(style, 9.0))
+            base_fs = max(4.0, raw_fs * scale)
+            line_factor = _CJK_LINE_FACTOR.get(style, 1.5) if cjk else 1.32
             fs = base_fs
+            first_line_done = False
+            indent_enabled = bool(
+                cjk
+                and style == "body"
+                and unit.kind == "paragraph"
+                and unit.role != "abstract_body"
+            )
+
             anchor_min: float | None = None
             if anchor_stream:
-                anchor_min = 0.65 if unit.role == "abstract_body" else 0.55
+                if cjk:
+                    anchor_min = 0.72
+                else:
+                    anchor_min = 0.65 if unit.role == "abstract_body" else 0.55
             elif unit.kind in ("title", "heading", "caption"):
                 anchor_min = 0.55
+
+            # A caption split across columns (same owner, several anchor frames)
+            # is placed across its original frame chain at one consistent size.
+            chain: list[int] = []
+            if anchor_stream and len(unit.block_ids) > 1:
+                unit_blocks = set(unit.block_ids)
+                chain = [
+                    idx
+                    for idx, candidate in enumerate(frames_pool)
+                    if unit_blocks & set(candidate.block_ids)
+                ]
+            if len(chain) >= 2:
+                chain_frames = [frames_pool[idx] for idx in chain]
+                chain_width = min(cf.rect.width for cf in chain_frames)
+                chosen_fs: float | None = None
+                all_lines: list[str] = []
+                min_k = 0.72 if cjk else 0.55
+                k = 1.0
+                while k >= min_k - 1e-6:
+                    cand_fs = max(4.0, base_fs * k)
+                    cand_lh = cand_fs * line_factor
+                    candidate_lines = wrap_text(
+                        text, chain_width, cand_fs, measurer, style=style
+                    )
+                    total_capacity = sum(
+                        max(0, int((cf.rect.height + 0.5) / cand_lh))
+                        for cf in chain_frames
+                    )
+                    if len(candidate_lines) <= total_capacity:
+                        chosen_fs = cand_fs
+                        all_lines = candidate_lines
+                        break
+                    k -= 0.03
+                if chosen_fs is None:
+                    chosen_fs = max(4.0, base_fs * min_k)
+                    all_lines = wrap_text(
+                        text, chain_width, chosen_fs, measurer, style=style
+                    )
+                chain_lh = chosen_fs * line_factor
+                capacities = [
+                    max(0, int((cf.rect.height + 0.5) / chain_lh)) for cf in chain_frames
+                ]
+                counts = [0] * len(chain_frames)
+                remaining_count = len(all_lines)
+                for idx in range(len(chain_frames)):
+                    cap = capacities[idx]
+                    cap_after = sum(capacities[idx + 1 :])
+                    min_needed = max(0, remaining_count - cap_after)
+                    remaining_frames = len(chain_frames) - idx
+                    target = (remaining_count + remaining_frames - 1) // remaining_frames
+                    take = min(cap, max(min_needed, target))
+                    take = min(take, remaining_count)
+                    counts[idx] = take
+                    remaining_count -= take
+                if remaining_count > 0:
+                    overflow_units.append(unit.unit_id)
+                    stop = True
+                    break
+                cursor = 0
+                for cf, count in zip(chain_frames, counts, strict=True):
+                    y = cf.rect.y0
+                    for line in all_lines[cursor : cursor + count]:
+                        width = min(
+                            measurer.width(line, chosen_fs, style=style), cf.rect.width
+                        )
+                        lines.append(
+                            PlacedLine(
+                                unit_id=unit.unit_id,
+                                page=cf.page,
+                                text=line,
+                                rect=Rect(
+                                    cf.rect.x0,
+                                    y,
+                                    cf.rect.x0 + width,
+                                    y + chain_lh,
+                                ),
+                                font_size=chosen_fs,
+                                style=style,
+                            )
+                        )
+                        y += chain_lh
+                    cursor += count
+                if has_next_unit:
+                    fi = chain[-1]
+                    advance_frame()
+                continue
+
+            # Extra leading space before a CJK heading in the flow stream.
+            if cjk and style == "heading" and fi < len(frames_pool):
+                frame = frames_pool[fi]
+                if cursor_y > frame.rect.y0 + 1.0:
+                    gap = 0.45 * base_fs
+                    if cursor_y + gap + base_fs * line_factor <= frame.rect.y1 + 0.5:
+                        cursor_y += gap
 
             # Make sure a frame can host the first line at base size.
             while True:
@@ -439,7 +773,7 @@ def typeset_units(
                     stop = True
                     break
                 frame = frames_pool[fi]
-                if cursor_y + base_fs * 1.32 > frame.rect.y1 + 0.5:
+                if cursor_y + fs * line_factor > frame.rect.y1 + 0.5:
                     if not advance_frame():
                         overflow_units.append(unit.unit_id)
                         stop = True
@@ -457,8 +791,10 @@ def typeset_units(
                     k = 1.0
                     while k >= anchor_min - 1e-6:
                         cand_fs = max(4.0, base_fs * k)
-                        cand_lh = cand_fs * 1.32
-                        n_lines = len(wrap_text(text, frame.rect.width, cand_fs, measurer))
+                        cand_lh = cand_fs * line_factor
+                        n_lines = len(
+                            wrap_text(text, frame.rect.width, cand_fs, measurer, style=style)
+                        )
                         if n_lines * cand_lh <= avail + 0.5:
                             fitted = (cand_fs, cand_lh)
                             break
@@ -474,8 +810,11 @@ def typeset_units(
                         continue
                     break
 
-            line_h = fs * 1.32
-            after_gap = fs * 0.28
+            line_h = fs * line_factor
+            if cjk:
+                after_gap = fs * (0.5 if style == "body" else 0.35)
+            else:
+                after_gap = fs * 0.28
 
             while text:
                 while True:
@@ -504,7 +843,15 @@ def typeset_units(
                     break
 
                 frame = frames_pool[fi]
-                wrapped = wrap_text(text, frame.rect.width, fs, measurer)
+                indent = 2.0 * fs if (indent_enabled and not first_line_done) else 0.0
+                wrapped = wrap_text(
+                    text,
+                    frame.rect.width,
+                    fs,
+                    measurer,
+                    style=style,
+                    first_indent=indent,
+                )
                 if not wrapped:
                     text = ""
                     break
@@ -512,23 +859,27 @@ def typeset_units(
                 for line in wrapped:
                     if cursor_y + line_h > frame.rect.y1 + 0.5:
                         break
-                    width = min(measurer.width(line, fs), frame.rect.width)
+                    line_indent = indent if not first_line_done else 0.0
+                    max_line_width = max(1.0, frame.rect.width - line_indent)
+                    width = min(measurer.width(line, fs, style=style), max_line_width)
                     lines.append(
                         PlacedLine(
                             unit_id=unit.unit_id,
                             page=frame.page,
                             text=line,
                             rect=Rect(
-                                frame.rect.x0,
+                                frame.rect.x0 + line_indent,
                                 cursor_y,
-                                frame.rect.x0 + width,
+                                frame.rect.x0 + line_indent + width,
                                 cursor_y + line_h,
                             ),
                             font_size=fs,
+                            style=style,
                         )
                     )
                     cursor_y += line_h
                     consumed += 1
+                    first_line_done = True
 
                 if consumed == len(wrapped):
                     text = ""
@@ -566,16 +917,20 @@ def typeset_units(
         overflow_units=overflow_units,
     )
 
+
 def fit_typeset(
     units: Sequence[TranslationUnit],
     layout: LayoutSkeleton,
     measurer: Measurer,
     *,
     scales: Sequence[float] = FIT_SCALES,
+    cjk: bool = False,
 ) -> TypesetResult:
     """Find the largest uniform scale that fits original frames; else spill."""
     for scale in scales:
-        result = typeset_units(units, layout, measurer, scale=scale, allow_extension=False)
+        result = typeset_units(
+            units, layout, measurer, scale=scale, allow_extension=False, cjk=cjk
+        )
         if not result.overflow:
             return result
     return typeset_units(
@@ -584,4 +939,5 @@ def fit_typeset(
         measurer,
         scale=scales[-1],
         allow_extension=True,
+        cjk=cjk,
     )

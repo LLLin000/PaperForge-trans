@@ -213,6 +213,7 @@ impl eframe::App for TransApp {
                         .selected_text(self.provider.clone())
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.provider, "openai".into(), "openai");
+                            ui.selectable_value(&mut self.provider, "ollama".into(), "ollama");
                             ui.selectable_value(&mut self.provider, "mock".into(), "mock");
                         });
                     ui.end_row();

@@ -1,3 +1,5 @@
+import pytest
+
 from paperforge_trans.models import Frame, LayoutSkeleton, Rect, TranslationUnit
 from paperforge_trans.typeset import (
     ApproxMeasurer,
@@ -112,6 +114,68 @@ def test_typeset_adds_extension_page_when_allowed() -> None:
     assert ext_lines
     # first frame on extension page is column 0
     assert all(ln.rect.x0 == 40.0 for ln in ext_lines)
+
+
+def test_cjk_typography_sets_indent_leading_and_style() -> None:
+    from paperforge_trans.models import Block
+
+    frame = Frame("f", 1, 0, Rect(40, 40, 300, 500), 1, ["b1"])
+    layout = _layout([frame])
+    layout.blocks = [
+        Block("b1", 1, "body_paragraph", "正文", Rect(40, 40, 300, 500), 1, font_size=8.2)
+    ]
+    text = "医学图像分割是临床应用的关键组成部分，" * 12
+    unit = _unit("u1", text, fs=8.2)
+    result = typeset_units([unit], layout, ApproxMeasurer(), cjk=True)
+    lines = [ln for ln in result.lines if ln.unit_id == "u1"]
+    assert lines
+    assert all(ln.style == "body" for ln in lines)
+    # CJK body floor (9pt) and 1.5x leading
+    body_fs = lines[0].font_size
+    assert body_fs >= 9.0 - 1e-6
+    assert abs(lines[0].rect.height - body_fs * 1.5) < 0.01
+    # First line has a 2-character indent; following lines start at frame edge.
+    assert abs(lines[0].rect.x0 - (frame.rect.x0 + 2 * body_fs)) < 0.01
+    assert lines[1].rect.x0 == frame.rect.x0
+    assert lines[1].rect.y0 - lines[0].rect.y0 == pytest.approx(body_fs * 1.5, abs=0.01)
+
+
+def test_rich_sup_sub_markup_is_measured_and_not_split() -> None:
+    measurer = ApproxMeasurer()
+    plain = measurer.width("models", 10.0)
+    rich = measurer.width("models<sup>2</sup>", 10.0)
+    assert rich > plain
+    lines = wrap_text("deep models<sup>2,3</sup> achieve results", 100.0, 10.0, measurer)
+    joined = " ".join(lines)
+    assert "<sup>2,3</sup>" in joined
+    assert joined.count("<sup>") == 1 and joined.count("</sup>") == 1
+
+
+def test_multi_frame_caption_flows_across_column_chain() -> None:
+    from paperforge_trans.models import Block
+
+    left = Frame("cap_l", 1, 0, Rect(40, 500, 290, 560), 1, ["c1"])
+    right = Frame("cap_r", 1, 1, Rect(310, 500, 560, 560), 2, ["c2"])
+    layout = _layout([left, right])
+    layout.blocks = [
+        Block("c1", 1, "figure_caption", "Fig. 1 | caption", Rect(40, 500, 290, 560), 1, font_size=8.0, owner_id="fig1"),
+        Block("c2", 1, "figure_caption", "continued", Rect(310, 500, 560, 560), 2, font_size=8.0, owner_id="fig1"),
+    ]
+    unit = TranslationUnit(
+        unit_id="cap",
+        kind="caption",
+        role="figure_caption",
+        text="Fig. 1 | 图注第一列延续，图注第二列继续排版。" * 6,
+        block_ids=["c1", "c2"],
+        font_size=8.0,
+        target_text="图1 | 图注第一列内容继续，第二列承接同一段图注文字。" * 8,
+    )
+    result = typeset_units([unit], layout, ApproxMeasurer(), cjk=True)
+    lines = [ln for ln in result.lines if ln.unit_id == "cap"]
+    assert not result.overflow
+    assert lines
+    assert any(ln.rect.x0 == left.rect.x0 for ln in lines)
+    assert any(ln.rect.x0 == right.rect.x0 for ln in lines)
 
 
 def test_anchor_unit_shrinks_inside_its_region() -> None:

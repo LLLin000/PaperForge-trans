@@ -33,12 +33,13 @@ def _can_merge(
     text: str,
     *,
     caption_same_frame: bool = False,
+    same_owner: bool = False,
 ) -> bool:
     stripped = prev.text.rstrip()
     if not stripped or not text.strip():
         return False
     if prev.kind == "caption" and role in CAPTION_ROLES and prev_role in CAPTION_ROLES:
-        return caption_same_frame and not _SENTENCE_END_RE.search(stripped)
+        return (caption_same_frame or same_owner) and not _SENTENCE_END_RE.search(stripped)
     if prev.kind != "paragraph" or role != "body_paragraph" or prev_role != "body_paragraph":
         return False
     return not _SENTENCE_END_RE.search(stripped)
@@ -68,6 +69,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
     for frame in layout.frames:
         for bid in frame.block_ids:
             block_frame[bid] = frame.frame_id
+    block_owner = {b.block_id: b.owner_id for b in translated}
 
     units: list[TranslationUnit] = []
     for block in translated:
@@ -79,12 +81,16 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                 and block_frame.get(prev.block_ids[-1]) is not None
                 and block_frame.get(prev.block_ids[-1]) == block_frame.get(block.block_id)
             )
+            same_owner = bool(
+                block.owner_id and block.owner_id == block_owner.get(prev.block_ids[-1], "")
+            )
             if _can_merge(
                 prev,
                 prev.role,
                 block.role,
                 block.text,
                 caption_same_frame=same_caption_frame,
+                same_owner=same_owner,
             ):
                 prev.text = _merge_text(prev.text, block.text)
                 prev.block_ids.append(block.block_id)
@@ -98,6 +104,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                 block_ids=[block.block_id],
                 font_size=float(block.font_size or 10.0),
                 heading_level=block.heading_level,
+                context="",
             )
         )
     return units

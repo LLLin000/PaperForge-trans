@@ -11,7 +11,7 @@ from pathlib import Path
 from .bundle import load_bundle
 from .layout import build_layout
 from .pipeline import TransformRequest, load_glossary, transform
-from .translate import MockProvider, OpenAICompatProvider
+from .translate import MockProvider, OllamaProvider, OpenAICompatProvider
 from .typeset import resolve_font_path
 
 __version__ = "0.1.0"
@@ -33,9 +33,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--to", dest="target_lang", default="zh", help="Target language (default: zh).")
     p_run.add_argument(
         "--provider",
-        choices=("openai", "mock"),
+        choices=("openai", "ollama", "mock"),
         default="openai",
-        help="Translation provider (default: openai; mock for offline smoke tests).",
+        help="Translation provider (default: openai; ollama for local models; mock for smoke tests).",
     )
     p_run.add_argument("--glossary", default=None, help="Optional glossary JSON path.")
     p_run.add_argument("--font", default=None, help="CJK-capable font file (auto-detected if omitted).")
@@ -65,7 +65,12 @@ def _cmd_translate(args: argparse.Namespace) -> int:
             print(json.dumps({"event": event, **payload}, ensure_ascii=False), flush=True)
 
     glossary = load_glossary(args.glossary)
-    provider = MockProvider() if args.provider == "mock" else OpenAICompatProvider.from_env()
+    if args.provider == "mock":
+        provider = MockProvider()
+    elif args.provider == "ollama":
+        provider = OllamaProvider.from_env()
+    else:
+        provider = OpenAICompatProvider.from_env()
     preview_pages = None
     if args.preview_pages:
         preview_pages = [int(x) for x in args.preview_pages.split(",") if x.strip()]
