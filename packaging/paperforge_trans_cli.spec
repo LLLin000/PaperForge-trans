@@ -45,5 +45,5 @@ a = Analysis(
     optimize=0,
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="paperforge-trans-cli", console=True, strip=False, upx=False)
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="paperforge-trans-cli")
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="paperforge-trans", console=True, strip=False, upx=False)
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="paperforge-trans")

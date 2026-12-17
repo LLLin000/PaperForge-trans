@@ -1,6 +1,8 @@
-# PaperForge-trans GUI
+# PaperForge-trans GUI（实验性，不随 Release 发布）
 
-Native Rune desktop front end for the PaperForge-trans CLI. The release bundles include the GUI, a self-contained CLI, and bundled CJK fonts; using the desktop build does not require a system Python installation.
+> 当前发行版本为 CLI-only，本目录 GUI 保留作实验代码，不参与 Release 打包；后续接入 PaperForge 时重新设计界面。
+
+Historical development notes below describe the experimental Rune front end. Release archives now contain only the standalone CLI and fonts.
 
 ## Download and run
 

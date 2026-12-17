@@ -101,7 +101,7 @@ def main():
     attn_before=source_page("attn")
     med_before=source_page("medsam")
     swin_before=source_page("swin")
-    gui=Image.open(ROOT/"docs/assets/gui.png").convert("RGB")
+
     # 01 cover
     im,d=page("attn",1,"原位翻译 · 保留论文阅读结构","把顶刊 PDF 原位翻译成中文，版式保持原样","真实论文页面实测 · 本地翻译模型 · 保留原文图表与公式")
     paste_panel(im,d,attn_before,(84,370),(570,700),"SOURCE / ATTENTION · P.1")
@@ -109,7 +109,7 @@ def main():
     for i,(t,desc,col) in enumerate([("版式尽量保持","按原页面结构排版，避免整篇变成纯文本。",GREEN),("图表与公式保留","图表作为原 PDF 内容保留；公式不承诺完整 LaTeX 重建。",RED),("双栏跨页阅读","识别页面布局与段落角色，再组织译文。",BLUE),("统一 API 配置","OpenAI-compatible 接口，也可连本地 Ollama。",GREEN)]):
         x=84+(i%2)*646; y=1100+(i//2)*180; box(d,(x,y,x+620,y+150),f"0{i+1} / FEATURES",t,desc,col)
     d.text((84,1480),"真实运行记录",font=font(25,True),fill=INK)
-    labels=[("版式 / 图表公式","保留原页面视觉"),("双栏跨页","按页面结构组织"),("统一 API","本地或兼容接口"),("桌面端","独立应用路线")]
+    labels=[("版式 / 图表公式","保留原页面视觉"),("双栏跨页","按页面结构组织"),("统一 API","本地或兼容接口"),("CLI 工具链","TUI 首次配置")]
     for i,(a,b) in enumerate(labels):
         x=84+i*318; d.text((x,1530),a,font=font(23,True),fill=GREEN); d.text((x,1570),b,font=font(18),fill=MUTE)
     footer(im,d); im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"01_cover.png")
@@ -165,15 +165,49 @@ def main():
     footer(im,d,"MEASURED FROM .tmp_final_* / translation.json · LOCAL RUNS, NOT BENCHMARKS")
     im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"05_performance_providers.png")
     # 06 product / teaser
-    im,d=page("product",6,"PAPERFORGE-TRANS · OPEN SOURCE","把翻译工作流带进桌面应用","PaperForge-ocr 之后的独立翻译工具：配置 API，导入论文，检查译后页面。")
-    paste_panel(im,d,gui,(84,370),(1272,700),"UNIFIED TRANSLATION API · GUI")
-    box(d,(84,1120,680,1375),"APP","独立桌面应用","面向论文 PDF 翻译的 GUI 工作流。",GREEN)
-    box(d,(710,1120,1356,1375),"PLATFORMS","Windows / macOS / Linux","以项目支持的发行版本为准。",BLUE)
-    d.rectangle((84,1420,1356,1710),fill=INK)
-    d.text((120,1460),"github.com/LLLin000/PaperForge-trans",font=font(34,True),fill=WHITE)
-    d.text((120,1525),"Apache-2.0  ·  v0.1.0",font=font(24,mono=True),fill="#81d3aa")
-    textblock(d,(120,1590),"欢迎试用、提 Issue；报告问题时附上论文版式、OCR 来源与复现步骤。",22,WHITE,1120)
-    footer(im,d,"OPEN SOURCE · DOWNSTREAM OF PAPERFORGE-OCR")
+    im,d=page("product",6,"PAPERFORGE-TRANS · CLI TOOLCHAIN","从首次配置到论文翻译，一条命令完成","交互式 TUI 向导测试翻译 API、引导 OCR 凭据；配置保存后即可翻译。")
+    x,y,w,h=84,370,1272,760
+    d.rounded_rectangle((x,y,x+w,y+h),radius=12,fill="#171816",outline=LINE,width=2)
+    d.rounded_rectangle((x,y,x+w,y+48),radius=12,fill="#252723")
+    d.rectangle((x,y+30,x+w,y+48),fill="#252723")
+    for i,col in enumerate((RED,"#c99a2e",GREEN)):
+        d.ellipse((x+20+i*25,y+16,x+32+i*25,y+28),fill=col)
+    d.text((x+112,y+13),"PAPERFORGE-TRANS  /  FIRST-RUN SETUP",font=font(16,mono=True),fill="#c5c7c1")
+    lines=[
+        ("$ paperforge-trans setup", "#81d3aa"),
+        ("┌ PaperForge-trans 首次配置", WHITE),
+        ("[1/3] 翻译 API（OpenAI 兼容接口）", "#81d3aa"),
+        ("  本地 Ollama（无需 API Key）: https://ollama.com/download", "#c5c7c1"),
+        ("  ✓ 连接成功，示例译文：您好。", "#81d3aa"),
+        ("[2/3] OCR 版式解析", "#81d3aa"),
+        ("  PaddleOCR 服务: https://aistudio.baidu.com/paddleocr/task", "#c5c7c1"),
+        ("  PaddleOCR Token: https://aistudio.baidu.com/account/accessToken", "#c5c7c1"),
+        ("  MinerU API Token: https://mineru.net/apiManage/token", "#c5c7c1"),
+        ("[3/3] 确认配置", "#81d3aa"),
+        ("  ✓ 配置已保存", "#81d3aa"),
+        ("", WHITE),
+        ("$ paperforge-trans translate paper.pdf --output out", WHITE),
+    ]
+    for i,(line,col) in enumerate(lines):
+        line_y=y+68+i*40
+        if line.startswith("  ✓ "):
+            d.line((x+38,line_y+16,x+43,line_y+21,x+52,line_y+10),fill=col,width=3)
+            line=line[4:]
+            line_x=x+58
+        else:
+            line_x=x+28
+        d.text((line_x,line_y),line,font=font(19),fill=col)
+    cards=[
+        ("01 / CLI + TUI","命令行工具链","首次运行进入交互式配置向导。",GREEN),
+        ("02 / CONFIG","配置持久化","翻译 API 与 OCR 提供商配置保存到本机。",BLUE),
+        ("03 / LICENSE","开源 Apache-2.0","代码与发行版本公开，欢迎提 Issue。",RED),
+        ("04 / RELEASE","Windows / macOS / Linux","跨平台 CLI Release。",GREEN),
+    ]
+    for i,(label,title,desc,col) in enumerate(cards):
+        cx=84+(i%2)*646; cy=1170+(i//2)*175
+        box(d,(cx,cy,cx+620,cy+150),label,title,desc,col)
+    d.text((84,1535),"github.com/LLLin000/PaperForge-trans",font=font(25,mono=True),fill=GREEN)
+    footer(im,d,"OPEN SOURCE CLI · DOWNSTREAM OF PAPERFORGE-OCR")
     im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"06_teaser.png")
 
 if __name__ == "__main__":

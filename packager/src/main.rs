@@ -12,16 +12,14 @@ struct Options {
     outdir: PathBuf,
     ocr_src: PathBuf,
     fonts_dir: PathBuf,
-    skip_cargo: bool,
     skip_cli_build: bool,
-    gui_bin: Option<PathBuf>,
     python: String,
 }
 
 fn usage() -> ! {
     eprintln!(
         "Usage: paperforge-trans-packager [--outdir DIR] [--ocr-src DIR] [--fonts-dir DIR]\n\
-         \x20 [--skip-cargo] [--skip-cli-build] [--gui-bin FILE] [--python EXE]"
+         \x20 [--skip-cli-build] [--python EXE]"
     );
     std::process::exit(2);
 }
@@ -34,9 +32,7 @@ fn parse_args() -> Options {
             .map(PathBuf::from)
             .unwrap_or_else(|| root.parent().unwrap_or(&root).join("PaperForge-ocr")),
         fonts_dir: root.join("build").join("fonts"),
-        skip_cargo: false,
         skip_cli_build: false,
-        gui_bin: None,
         python: env::var("PAPERFORGE_TRANS_PYTHON").unwrap_or_else(|_| {
             if cfg!(windows) {
                 "python".into()
@@ -52,9 +48,7 @@ fn parse_args() -> Options {
             "--outdir" => opts.outdir = PathBuf::from(value("--outdir")),
             "--ocr-src" => opts.ocr_src = PathBuf::from(value("--ocr-src")),
             "--fonts-dir" => opts.fonts_dir = PathBuf::from(value("--fonts-dir")),
-            "--gui-bin" => opts.gui_bin = Some(PathBuf::from(value("--gui-bin"))),
             "--python" => opts.python = value("--python"),
-            "--skip-cargo" => opts.skip_cargo = true,
             "--skip-cli-build" => opts.skip_cli_build = true,
             "-h" | "--help" => usage(),
             other => {
@@ -173,16 +167,6 @@ fn ensure_fonts(root: &Path, fonts: &Path, python: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn build_gui(root: &Path) -> Result<PathBuf, String> {
-    let mut command = Command::new("cargo");
-    command
-        .args(["build", "--release", "--locked"])
-        .current_dir(root.join("gui"));
-    run(command)?;
-    let exe = if cfg!(windows) { "paperforge-trans.exe" } else { "paperforge-trans" };
-    Ok(root.join("gui").join("target").join("release").join(exe))
-}
-
 fn build_cli(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     let dist = opts.outdir.join("pyinstaller-dist");
     let work = opts.outdir.join("pyinstaller-work");
@@ -202,11 +186,11 @@ fn build_cli(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     command.env("PAPERFORGE_OCR_SRC", opts.ocr_src.join("src"));
     command.env("PYTHONPATH", env::join_paths(paths).map_err(|e| e.to_string())?);
     run(command)?;
-    let folder = dist.join("paperforge-trans-cli");
+    let folder = dist.join("paperforge-trans");
     let exe = if cfg!(windows) {
-        folder.join("paperforge-trans-cli.exe")
+        folder.join("paperforge-trans.exe")
     } else {
-        folder.join("paperforge-trans-cli")
+        folder.join("paperforge-trans")
     };
     if !exe.is_file() {
         return Err(format!("PyInstaller output missing: {}", exe.display()));
@@ -301,48 +285,6 @@ fn smoke(cli: &Path, fonts: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stage_macos(
-    root: &Path,
-    work: &Path,
-    opts: &Options,
-    gui: &Path,
-    cli_dir: &Path,
-    version: &str,
-) -> Result<(PathBuf, PathBuf), String> {
-    let app = work.join("PaperForge-trans.app");
-    let macos = app.join("Contents").join("MacOS");
-    let resources = app.join("Contents").join("Resources");
-    copy_file(gui, &macos.join("paperforge-trans"))?;
-    copy_dir_all(cli_dir, &macos.join("paperforge-trans-cli"))?;
-    copy_dir_all(&opts.fonts_dir, &resources.join("fonts"))?;
-    copy_file(&root.join("README.md"), &resources.join("README.md"))?;
-    copy_file(&root.join("LICENSE"), &resources.join("LICENSE"))?;
-    copy_file(&opts.ocr_src.join("LICENSE"), &resources.join("OCR-LICENSE"))?;
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.paperforge.trans</string>
-<key>CFBundleName</key><string>PaperForge-trans</string>
-<key>CFBundleShortVersionString</key><string>{version}</string>
-<key>CFBundleVersion</key><string>{version}</string>
-<key>CFBundleExecutable</key><string>paperforge-trans</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>NSHighResolutionCapable</key><true/>
-<key>LSMinimumSystemVersion</key><string>11.0</string>
-</dict></plist>
-"#
-    );
-    fs::write(app.join("Contents").join("Info.plist"), plist).map_err(|e| e.to_string())?;
-    let mut sign = Command::new("codesign");
-    sign.args(["--force", "--deep", "--sign", "-"]).arg(&app);
-    run(sign)?;
-    let cli = macos
-        .join("paperforge-trans-cli")
-        .join("paperforge-trans-cli");
-    Ok((cli, resources.join("fonts")))
-}
-
 fn main() -> ExitCode {
     match run_packager() {
         Ok(()) => ExitCode::SUCCESS,
@@ -365,20 +307,8 @@ fn run_packager() -> Result<(), String> {
     fs::create_dir_all(&opts.outdir).map_err(|e| e.to_string())?;
     ensure_fonts(&root, &opts.fonts_dir, &opts.python)?;
 
-    let gui = match &opts.gui_bin {
-        Some(path) => absolute(path.clone()),
-        None if opts.skip_cargo => {
-            let exe = if cfg!(windows) { "paperforge-trans.exe" } else { "paperforge-trans" };
-            root.join("gui").join("target").join("release").join(exe)
-        }
-        None => build_gui(&root)?,
-    };
-    if !gui.is_file() {
-        return Err(format!("GUI binary not found: {}", gui.display()));
-    }
-
     let cli_dir = if opts.skip_cli_build {
-        opts.outdir.join("pyinstaller-dist").join("paperforge-trans-cli")
+        opts.outdir.join("pyinstaller-dist").join("paperforge-trans")
     } else {
         build_cli(&root, &opts)?
     };
@@ -391,27 +321,19 @@ fn run_packager() -> Result<(), String> {
         fs::remove_dir_all(&work).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-
-    let (cli, smoke_fonts) = if cfg!(target_os = "macos") {
-        stage_macos(&root, &work, &opts, &gui, &cli_dir, &version)?
-    } else {
-        let gui_name = if cfg!(windows) { "paperforge-trans.exe" } else { "paperforge-trans" };
-        copy_file(&gui, &work.join(gui_name))?;
-        copy_dir_all(&cli_dir, &work.join("paperforge-trans-cli"))?;
-        copy_dir_all(&opts.fonts_dir, &work.join("fonts"))?;
-        copy_file(&root.join("README.md"), &work.join("README.md"))?;
-        copy_file(&root.join("LICENSE"), &work.join("LICENSE"))?;
-        copy_file(&opts.ocr_src.join("LICENSE"), &work.join("OCR-LICENSE"))?;
-        let cli_name = if cfg!(windows) { "paperforge-trans-cli.exe" } else { "paperforge-trans-cli" };
-        let cli = work.join("paperforge-trans-cli").join(cli_name);
-        (cli, work.join("fonts"))
-    };
+    copy_dir_all(&cli_dir, &work)?;
+    copy_dir_all(&opts.fonts_dir, &work.join("fonts"))?;
+    copy_file(&root.join("README.md"), &work.join("README.md"))?;
+    copy_file(&root.join("LICENSE"), &work.join("LICENSE"))?;
+    copy_file(&opts.ocr_src.join("LICENSE"), &work.join("OCR-LICENSE"))?;
 
     let archive = opts
         .outdir
         .join(format!("PaperForge-trans-v{version}-{os}-{arch}.zip"));
     zip_directory(&work, &archive)?;
-    smoke(&cli, &smoke_fonts)?;
+    let cli_name = if cfg!(windows) { "paperforge-trans.exe" } else { "paperforge-trans" };
+    let cli = work.join(cli_name);
+    smoke(&cli, &work.join("fonts"))?;
     let size = fs::metadata(&archive).map_err(|e| e.to_string())?.len();
     let digest = sha256(&archive)?;
     println!("Archive: {}", archive.display());
