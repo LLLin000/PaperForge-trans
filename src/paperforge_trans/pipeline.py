@@ -94,15 +94,17 @@ def _build_translation_payload(
 ) -> dict[str, object]:
     lines_by_unit: dict[str, list[dict[str, object]]] = defaultdict(list)
     for line in typeset.lines:
-        lines_by_unit[line.unit_id].append(
-            {
-                "page": line.page,
-                "bbox": line.rect.to_list(),
-                "text": line.text,
-                "font_size": line.font_size,
-                "style": line.style,
-            }
-        )
+        payload_line: dict[str, object] = {
+            "page": line.page,
+            "bbox": line.rect.to_list(),
+            "text": line.text,
+            "font_size": line.font_size,
+            "style": line.style,
+        }
+        if line.justify:
+            payload_line["justify"] = True
+            payload_line["char_spacing"] = line.char_spacing
+        lines_by_unit[line.unit_id].append(payload_line)
 
     item_payloads: list[dict[str, object]] = []
     for unit in units:

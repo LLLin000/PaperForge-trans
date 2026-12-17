@@ -79,9 +79,21 @@ def _draw_rich_line(
             dy_top = -0.34 * fs
         elif script == "sub":
             dy_top = 0.20 * fs
-        c.setFont(fname, run_fs)
-        c.drawString(x, page_h - (baseline_top + dy_top), run_text)
-        x += float(pdfmetrics.stringWidth(run_text, fname, run_fs))
+        y = page_h - (baseline_top + dy_top)
+        if line.char_spacing:
+            # Canvas has no setCharSpace; PDF Tc lives on the text object and is
+            # reset automatically when the object ends.
+            text_obj = c.beginText(x, y)
+            text_obj.setFont(fname, run_fs)
+            text_obj.setCharSpace(line.char_spacing)
+            text_obj.textOut(run_text)
+            c.drawText(text_obj)
+            x += float(pdfmetrics.stringWidth(run_text, fname, run_fs))
+            x += line.char_spacing * len(run_text)
+        else:
+            c.setFont(fname, run_fs)
+            c.drawString(x, y, run_text)
+            x += float(pdfmetrics.stringWidth(run_text, fname, run_fs))
 
 
 def compose_pdf(

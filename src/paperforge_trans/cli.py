@@ -12,6 +12,7 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .bundle import load_bundle
 from .config import (
@@ -99,9 +100,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--model", default=None)
     p_doctor.set_defaults(func=_cmd_doctor)
 
-    p_setup = sub.add_parser("setup", help="Interactive first-run configuration wizard.")
+    p_setup = sub.add_parser("setup", help="Configure translation and OCR providers.")
     p_setup.add_argument("--config", default=None, help="Config file path (default: standard user config directory).")
     p_setup.add_argument("--skip-test", action="store_true", help="Do not test the translation endpoint while saving.")
+    p_setup.add_argument("--non-interactive", action="store_true", help="Use flags, environment, existing config, and defaults; never prompt.")
+    p_setup.add_argument("--base-url", default=None)
+    p_setup.add_argument("--model", default=None)
+    p_setup.add_argument("--api-key", default=None)
+    p_setup.add_argument("--ocr-provider", choices=OCR_PROVIDERS, default=None)
+    p_setup.add_argument("--ocr-token", default=None)
+    p_setup.add_argument("--json", action="store_true", help="Emit one machine-readable JSON object.")
     p_setup.set_defaults(func=_cmd_setup)
     return parser
 
@@ -189,11 +197,14 @@ def _choose(label: str, options: Sequence[str], default_index: int = 0) -> int:
 
 
 def _validate_url(value: str) -> str | None:
-    if not value.startswith(("http://", "https://")):
-        return "API 地址必须以 http:// 或 https:// 开头"
-    if " " in value:
-        return "API 地址不能包含空格"
-    return None
+    try:
+        parsed = urlsplit(value)
+        valid = parsed.scheme in {"http", "https"} and bool(parsed.netloc) and not any(
+            char.isspace() for char in value
+        )
+    except ValueError:
+        valid = False
+    return None if valid else "API 地址必须是有效的 http:// 或 https:// URL"
 
 
 def _test_translation(settings: EffectiveSettings) -> tuple[bool, str]:
@@ -353,7 +364,90 @@ def _setup_wizard(config_file: Path | None, *, skip_test: bool) -> int:
     return 0
 
 
+def _setup_non_interactive(args: argparse.Namespace) -> int:
+    target = Path(args.config).expanduser() if args.config else config_path()
+    try:
+        settings = resolve_settings(
+            base_url=args.base_url,
+            model=args.model,
+            api_key=args.api_key,
+            ocr_provider=args.ocr_provider,
+            path=target,
+        )
+        existing = load_config(target)
+        if args.ocr_token is not None:
+            token = args.ocr_token.strip()
+        elif settings.ocr_provider == "mineru-api":
+            token = os.environ.get("MINERU_API_KEY", "").strip() or (
+                existing.ocr_token if existing.ocr_provider == "mineru-api" else ""
+            )
+        elif settings.ocr_provider == "paddleocr":
+            token = (
+                os.environ.get("PADDLEOCR_ACCESS_TOKEN")
+                or os.environ.get("PADDLEOCR_API_TOKEN")
+                or (existing.ocr_token if existing.ocr_provider == "paddleocr" else "")
+            ).strip()
+        else:
+            token = existing.ocr_token if existing.ocr_provider == "mineru" else ""
+        url_error = _validate_url(settings.base_url)
+        if url_error:
+            raise ValueError(url_error)
+        if settings.ocr_provider == "paddleocr" and not token:
+            raise ValueError("PaddleOCR requires a token: https://aistudio.baidu.com/account/accessToken")
+        if settings.ocr_provider == "mineru-api" and not token:
+            raise ValueError("MinerU API requires a key: https://mineru.net/apiManage/token")
+        settings.ocr_token = token
+        candidate = settings
+        tested = False
+        if not args.skip_test:
+            ok, message = _test_translation(candidate)
+            if not ok:
+                raise RuntimeError(f"Translation API test failed: {message}")
+            tested = True
+        save_config(
+            AppConfig(
+                base_url=settings.base_url,
+                model=settings.model,
+                api_key=settings.api_key,
+                ocr_provider=settings.ocr_provider,
+                ocr_token=token,
+            ),
+            target,
+        )
+    except (ConfigError, OSError, ValueError, RuntimeError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"Setup failed: {exc}", file=sys.stderr)
+        return 2 if isinstance(exc, ValueError) and (
+            "PaddleOCR requires" in str(exc) or "MinerU API requires" in str(exc)
+        ) else 1
+
+    result = {
+        "ok": True,
+        "config_path": str(target),
+        "base_url": settings.base_url,
+        "model": settings.model,
+        "api_key_set": bool(settings.api_key),
+        "ocr_provider": settings.ocr_provider,
+        "ocr_token_set": bool(token),
+        "tested": tested,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"Configuration saved: {target}")
+        print(f"Translation: {settings.base_url} ({settings.model}); API key: {'set' if settings.api_key else 'not set'}")
+        print(f"OCR: {settings.ocr_provider}; token: {'set' if token else 'not set'}")
+        print(f"Translation test: {'passed' if tested else 'skipped'}")
+        print("Next: paperforge-trans doctor --json")
+        print("      paperforge-trans translate paper.pdf --output out --events")
+    return 0
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
+    if args.non_interactive:
+        return _setup_non_interactive(args)
     try:
         return _setup_wizard(
             Path(args.config).expanduser() if args.config else None,

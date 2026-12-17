@@ -69,6 +69,10 @@ cargo run --manifest-path packager/Cargo.toml --release --locked -- `
 
 字体缺失时会自动调用 `scripts/fetch_fonts.py` 下载。输出 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含顶层 `paperforge-trans(.exe)`、`_internal/`、`fonts/`、README 与许可。发行流程见 `.github/workflows/release.yml`；推送 `v*.*.*` tag 会在 Windows x86_64、Linux x86_64、macOS arm64/x86_64 构建并创建 GitHub Release。独立 Rune GUI 保留为实验代码（`gui/`），不随 Release 发布；后续接入 PaperForge 时重新设计界面。
 
+## Agent / headless setup
+
+Automated agents and scripts can use `paperforge-trans setup --non-interactive` without prompts. See [INSTALLATION.md](INSTALLATION.md) for release installation, setup examples, JSON output, and automation details.
+
 ## 快速开始
 
 ```powershell

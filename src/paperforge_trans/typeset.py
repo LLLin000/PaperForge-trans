@@ -611,6 +611,8 @@ class PlacedLine:
     rect: Rect
     font_size: float
     style: str = "body"
+    justify: bool = False
+    char_spacing: float = 0.0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -620,6 +622,11 @@ class PlacedLine:
             "bbox": self.rect.to_list(),
             "font_size": self.font_size,
             "style": self.style,
+            **(
+                {"justify": True, "char_spacing": self.char_spacing}
+                if self.justify
+                else {}
+            ),
         }
 
 
@@ -1006,19 +1013,41 @@ def typeset_units(
                     line_indent = indent if not first_line_done else 0.0
                     max_line_width = max(1.0, frame.rect.width - line_indent)
                     width = min(measurer.width(line, fs, style=style), max_line_width)
+                    # A consumed line ending at a frame boundary still continues
+                    # in the next frame when wrapped lines remain.
+                    continues = consumed < len(wrapped) - 1
+                    is_cjk_line = cjk and any(_is_cjk(ch) for ch in strip_rich_tags(line))
+                    justify = False
+                    char_spacing = 0.0
+                    available = max_line_width
+                    if (
+                        is_cjk_line
+                        and style in ("body", "caption")
+                        and continues
+                        and available > 0
+                    ):
+                        extra = available - width
+                        if extra > 0 and extra <= max(0.12 * available, 2.2 * fs):
+                            char_spacing = extra / max(1, len(strip_rich_tags(line)))
+                            justify = True
+                    x0 = frame.rect.x0 + line_indent
+                    if style == "title" and width <= frame.rect.width:
+                        x0 = frame.rect.x0 + max(0.0, (frame.rect.width - width) / 2.0)
                     lines.append(
                         PlacedLine(
                             unit_id=unit.unit_id,
                             page=frame.page,
                             text=line,
                             rect=Rect(
-                                frame.rect.x0 + line_indent,
+                                x0,
                                 cursor_y,
-                                frame.rect.x0 + line_indent + width,
+                                x0 + width,
                                 cursor_y + line_h,
                             ),
                             font_size=fs,
                             style=style,
+                            justify=justify,
+                            char_spacing=char_spacing,
                         )
                     )
                     cursor_y += line_h

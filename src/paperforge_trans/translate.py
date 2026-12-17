@@ -120,13 +120,14 @@ def _role_instruction(unit: TranslationUnit, target_lang: str) -> str:
     if kind == "title" or role == "paper_title":
         if zh:
             return (
-                "这是一篇学术论文的标题。请翻译为简洁、准确的中文学术标题，不要添加书名号"
-                "或句末句号，保留专有名词和缩写，只输出标题译文。"
+                "这是一篇学术论文的标题。逐词直译，保留所有实词，不要意译或省略。"
+                "不要添加书名号或句末句号，保留专有名词和缩写，只输出中文标题。"
             )
         return (
-            "This is an academic paper title. Translate it into a concise academic title; "
-            "do not add quotes or a final period; preserve proper nouns and acronyms; "
-            "output only the title."
+            "This is an academic paper title. Translate every word completely and "
+            "accurately into a concise academic title; do not paraphrase, summarize or "
+            "omit meaning; do not add quotes or a final period; preserve proper nouns "
+            "and acronyms; output only the title."
         )
     if kind == "heading" or role in _HEADING_ROLES:
         if zh:
@@ -328,55 +329,84 @@ class OpenAICompatProvider(TranslationProvider):
         try:
             max_tokens = int(os.environ.get("PAPERFORGE_TRANS_MAX_TOKENS", "4096"))
             temperature = float(os.environ.get("PAPERFORGE_TRANS_TEMPERATURE", "0.2"))
+            retries = min(5, max(0, int(os.environ.get("PAPERFORGE_TRANS_OUTPUT_RETRIES", "2"))))
         except ValueError as exc:
             raise TranslationError(f"invalid translation generation setting: {exc}") from exc
+        is_title = unit.kind == "title" or unit.role == "paper_title"
+        system_prompt = (
+            "You are a professional academic translator. Output ONLY the translation."
+            if is_title
+            else _SYSTEM_PROMPT.format(source=src_name, target=dst_name)
+        )
         payload = {
             "model": self.model,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT.format(source=src_name, target=dst_name)},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
             ],
         }
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
+        math_tokens = set(re.findall(r"⟦MATH\d+⟧", unit.text))
+        length_retried = False
+        corrective = (
+            f"Translate fully into {dst_name}; do not copy the source. "
+            "Preserve every ⟦MATHn⟧ token exactly."
         )
-        data = _request_json(
-            req,
-            timeout=self.timeout,
-            provider="provider",
-            cancel_event=getattr(self, "cancel_event", None),
-        )
-        try:
-            choice = data["choices"][0]
-            message = choice["message"]
-            response_content = message["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise TranslationError(f"unexpected provider response: {str(data)[:300]}") from exc
-        if choice.get("finish_reason") == "length":
-            raise TranslationError(
-                "provider truncated the translation (finish_reason=length); increase PAPERFORGE_TRANS_MAX_TOKENS"
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(
+                f"{self.base_url}/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
             )
-        if isinstance(response_content, str):
-            text = response_content
-        elif isinstance(response_content, list):
-            text = "".join(
-                part.get("text", "") for part in response_content
-                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            data = _request_json(
+                req,
+                timeout=self.timeout,
+                provider="provider",
+                cancel_event=getattr(self, "cancel_event", None),
             )
-        else:
-            text = ""
-        text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, count=1, flags=re.IGNORECASE | re.DOTALL).strip()
-        if not text:
-            raise TranslationError("provider returned empty translation")
-        return text
+            try:
+                choice = data["choices"][0]
+                message = choice["message"]
+                response_content = message["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise TranslationError(f"unexpected provider response: {str(data)[:300]}") from exc
+            if choice.get("finish_reason") == "length":
+                if length_retried:
+                    raise TranslationError(
+                        "provider truncated the translation (finish_reason=length); increase PAPERFORGE_TRANS_MAX_TOKENS"
+                    )
+                payload["max_tokens"] = min(16384, payload["max_tokens"] * 2)
+                length_retried = True
+                payload["messages"][-1]["content"] = f"{content}\n\n{corrective}"
+                continue
+            if isinstance(response_content, str):
+                text = response_content
+            elif isinstance(response_content, list):
+                text = "".join(
+                    part.get("text", "") for part in response_content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+            else:
+                text = ""
+            text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, count=1, flags=re.IGNORECASE | re.DOTALL).strip()
+            invalid = not text
+            invalid |= (
+                _is_zh_target(target_lang)
+                and len(re.findall(r"[A-Za-z]", unit.text)) >= 8
+                and not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]", text)
+            )
+            invalid |= len(unit.text) >= 20 and target_lang.lower() != source_lang.lower() and text.strip() == unit.text.strip()
+            invalid |= any(token not in text for token in math_tokens)
+            if not invalid:
+                return text
+            if attempt < retries:
+                payload["messages"][-1]["content"] = f"{content}\n\n{corrective}"
+        raise TranslationError("provider returned invalid translation after output retries")
 
     def translate(
         self,
@@ -498,6 +528,7 @@ class TranslationCache:
         unit: TranslationUnit,
     ) -> str:
         payload = {
+            "cache_version": 3,
             "provider": provider_name,
             "source_lang": source_lang,
             "target_lang": target_lang,
