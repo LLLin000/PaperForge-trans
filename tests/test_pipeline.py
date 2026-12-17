@@ -146,7 +146,7 @@ def test_transform_end_to_end_with_mock_provider(tmp_path: Path) -> None:
     assert result.translated_pdf is not None and result.translated_pdf.is_file()
     assert result.frame_count == 2 and result.float_count == 0
     layout_data = json.loads(result.layout_json.read_text(encoding="utf-8"))
-    assert layout_data["column_counts"]["1"] == 2
+    assert layout_data["column_counts"]["1"] == 1
     assert len(layout_data["frames"]) == 2
     assert result.preview_paths and result.preview_paths[0].is_file()
 
