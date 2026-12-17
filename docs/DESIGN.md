@@ -1,0 +1,139 @@
+# PaperForge-trans 设计：版式保持的论文翻译
+
+本文回答两个问题：**在版式被完全理解的前提下，怎样翻译才能保持论文版式、又不受原文 block 框的束缚**；以及对应的工程分层、性能与依赖路线。
+
+## 1. 结论先行：版式骨架 + 双流重排
+
+不要做“逐 block 原地替换”。正确抽象是把 PDF 拆成两类对象：
+
+1. **固定视觉对象（anchor / float）**：图、表、公式、图内文字、页眉页脚等。它们的位置、尺寸、矢量内容永不移动。
+2. **文字区域（flow region）**：由原版式推出来的“栏段矩形”。正文按阅读顺序在这些矩形里像排版引擎一样流动：
+   - 双栏仍是双栏，左栏 → 右栏 → 下一页左栏；
+   - 段落允许跨栏、跨页续排，不要求每一句都落在原 block 的 bbox 内；
+   - 标题、摘要、图注是“锚定文字”（anchor unit），留在自己的区域里，用有界缩字适配（shrink-to-fit），既不挤占正文，也不会被正文溢出吞掉。
+
+这解决了中英长度差的核心矛盾：**版面约束是区域级的（栏宽、栏段高度、图的位置），不是 block 级的**。原文 block 只是“这里原来有文字”的证据，不是目标文字的牢笼。
+
+实测（PaperForge-ocr 的 `medsam_bundle` + 9 页 PDF，mock provider，含 2 页预览渲染）：**端到端约 1.0 s**，9 页保持原页数、图位置不变、双栏重排成功。
+
+## 2. 版式理解：以 L2 几何证据为真源
+
+`PaperForge-trans` 不复制 OCR/Layout 引擎，只消费 `PaperForge-ocr` 的 `DocumentBundle`：
+
+| 来源 | 用途 |
+|---|---|
+| `derived/resolved_document.json` | L4 role、reading_order、图/表归属 |
+| `derived/blocks.structured.jsonl` | provider 文本回退、span 字号 |
+| `evidence/document_evidence.json` | **L2 PDF 原生 span 文本、精确 bbox、字号**（几何与文本真源） |
+
+上游 bundle 里发现过三类真实问题，`bundle.py` 做了带 warning 的适配：
+
+- **provider 跨栏合并文本**：例如 `p2_b6` 的 provider text 把右栏整段并进左栏 block（1778 字符 vs evidence 338 字符）。适配器按长度比（`[0.75, 1.35]`）判断，偏差大时改用 L2 evidence 文本并记录 warning。
+- **L2 有文本但 L4 role=unknown**：`p2_b7` 有 32 个 L2 span（1446 字符）却是 `unknown` 且 text 为空。对“≥120 字符、≥2 行 span、非 URL、位于正文纵向区间”的 unknown 块提升为 `body_paragraph` 并记录 warning。真正的修复应回到 PaperForge-ocr 的 L4。
+- **L2 span 切分噪声**：PDF 抽取会把 `fi` ligature、上标引用数字、行尾软连字符 `\x02` 拆成独立 span。适配器按**垂直中心聚类成行**、**按 x 排序**、小间距无空格拼接、软连字符跨行直连，并按字符数加权求字号（忽略上标字号）。
+- **首页大字号标题被标成 `frontmatter_noise`**：页面 1 上字号 ≥ `max(14pt, 1.8×正文中位字号)` 的非空块提升为 `paper_title`。
+
+这些恢复都会写入 `layout.json` / `translation.json` 的 `warnings`，便于上游回归修复后删除适配。
+
+### 2.1 分栏识别
+
+`infer_column_bands` 只用正文类 block（`body_paragraph` / `abstract_body` 等）：
+
+1. 宽度 < 58% 正文内容宽度的块为“窄块候选”；
+2. 按其 x 中心做间隔聚类；
+3. 只有**垂直区间有重叠**的两个聚类才算并排栏（排除 URL、徽章、作者行等孤立窄块）；
+4. 取包含块数最多的连通分量，得到每页栏带 `[(x0,x1), ...]`。
+
+首页 abstract 这种宽块（>58% 内容宽）自动归为通栏。
+
+### 2.2 流区（Frame）与障碍
+
+- 同一栏内按 y 排序，纵向间隙 > `max(10pt, 2×中位字号)` 切成不同 run；
+- 每个 run 形成一帧：x 取栏带（通栏块取自身 x 范围），y0 为首块顶部；
+- 帧底 = 下方最近的障碍（所有其它 block/float，含未翻译的脚注、页眉页脚）的 `y0 - 4pt`，保证重排文字不压住图、表、脚注；
+- 帧按 `(page, 最小 reading_order)` 排序，得到跨页阅读顺序。
+
+### 2.3 翻译单元
+
+- 正文段落：连续 `body_paragraph` 且前一段不以句末标点结尾时合并（跨栏/跨页 continuation，如 `p1_b12+p1_b13`、`p2_b6+p2_b7`、`p1_b15+p2_b2`），交给翻译器完整上下文；
+- 标题/小标题、摘要、图注保持独立单元；跨栏拆开的图注不跨帧合并，避免破坏两栏图注布局；
+- 最终单元顺序严格按 L4 `reading_order`。
+
+## 3. 双流排版模型
+
+`typeset.py` 将帧分成两个互不串流的池：
+
+| 流 | 成员 | 行为 |
+|---|---|---|
+| **anchor stream** | 标题、摘要、图注（整帧只由这些 role 组成） | 每个单元绑定自己的区域；在 `[0.55, 1.0]`（摘要 `[0.65, 1.0]`）内缩字适配；不吞正文、不被正文吞；每单元结束前进到下一个 anchor 帧 |
+| **flow stream** | 正文段落、栏内小标题 | 按帧顺序连续排版：段落可拆行跨帧、跨栏、跨页；帧内放不下时进入下一个 flow 帧，跳过 anchor 帧 |
+
+为什么必须分开：实测把正文溢出流进图注帧，会把 `Fig. 1` 图注挤到下一页；反向让标题/摘要溢出进正文栏，会把正文整体推走。双流保证**图注永远贴着图、标题/摘要在原位、正文只在自己的栏里流动**。
+
+### 3.1 长度差异处理策略（中英互译）
+
+| 场景 | 现象 | 策略 |
+|---|---|---|
+| EN → ZH | 通常缩短（汉字 1em/字，英文平均 ~0.5em/字母），栏底留白变多 | 保持字号；不拉伸、不加无意义行距；允许栏底自然留白 |
+| ZH → EN | 膨胀 1.2–1.6× | 先全局等比缩字 `FIT_SCALES = 1.0 → 0.85`（步长 0.03），找能放下全部 flow 内容的最大 scale；仍溢出则按文档主栏模板追加续页，正文继续流，图位置不动 |
+| 标题/图注/摘要 | 局部膨胀会在区域底溢出 | 单元级 shrink-to-fit；不参与全局缩字，不换区域 |
+| 段落跨栏 | 原文 block 边界与栏边界不同 | 合并翻译，排版时按帧宽重新断行；跨帧时对剩余文本重排（不是搬原行） |
+| 混合 CJK / 拉丁 | 断行规则不同 | 逐字宽度度量（ReportLab TTFont metrics，与最终 PDF 完全一致）；CJK 逐字可断、拉丁按词断；避头尾标点（`，。！？）》` 不落行首，开括号不落行尾）；超宽 token 强制按字符切 |
+
+缩字下限 0.85 是工程取舍：再小影响可读性，不如续页（续页是空白页模板，只排文字，不伪造图）。
+
+### 3.2 排版细节
+
+- 行高 = `1.32 × font_size`；段后间距 = `0.28 × font_size`；
+- 基线 = 行盒顶部 `(line_h - fs)/2 + 0.85 × fs`，与 ReportLab 嵌入字体度量一致；
+- 每行输出 `rect`（页、x0/y0/x1/y1、字号），写入 `translation.json`，供 PaperForge 做双语定位/hover。
+
+## 4. PDF 合成路线（不使用 PyMuPDF）
+
+用户约束：**不用 PyMuPDF，用 PaperForge 现有 PDF 工具（`paperforge_ocr.pdf.PdfiumBackend` / pypdfium2），性能要好**。
+
+### 4.1 选型
+
+| 方案 | 许可 | 性能 | 保真 | 结论 |
+|---|---|---|---|---|
+| PyMuPDF redaction + 写回 | AGPL，且核心仓库本来就在防 `fitz` 依赖 | 快 | 高 | **弃用**（用户要求 + 许可边界） |
+| pypdfium2 逐页栅格化成图再重排 | Apache/BSD | 慢、文件大、图变糊 | 低 | 弃用 |
+| 新建页重新画图/文字 | BSD | 中 | 需重建矢量 | 后续可选 |
+| **ReportLab 透明 overlay + pypdf 合并** | BSD（ReportLab、pypdf） | **最快**：不重渲染原页，只生成覆盖层 | 原页矢量图/表/公式 100% 保留 | **采用** |
+
+流程：
+
+1. **阅读/版式/预览** 全部走 `paperforge_ocr.pdf.get_pdf_backend("pdfium")`（pypdfium2 C 绘图，只在需要预览时栅格化 1–2 页）。
+2. `compose.py` 用 ReportLab 生成与页等尺寸的**透明 overlay**：
+   - 对翻译过的 block 原 bbox（外扩 0.8pt）画白色遮盖矩形；
+   - 用同一 CJK 字体绘制排好的译文行。
+3. 用 `pypdf` 把 overlay `merge_page` 到原 PDF 每页；溢出续页直接来自 overlay 页。
+4. 原文页面、图、表、公式、页眉页脚内容流完全不动，只在上层叠加。
+
+### 4.2 性能
+
+- 不栅格化正文页（9 页合成 + 2 页预览 + 翻译单元处理 < 1.1s，mock provider）；
+- 宽度测量按 `(text, font_size)` 缓存；
+- ReportLab 只生成 overlay（内容量小，字体子集化：含 CJK 的测试文件仅 ~20 KB/字体子集），原 PDF 大小基本不变；
+- `pypdf` 合并是纯 Python，但只处理增量 overlay；若未来超大页成为瓶颈，可换 `pikepdf`（MPL）或 Rust `lopdf`，`compose_pdf` 契约不变。
+
+### 4.3 已知限制（明确的阶段 1 取舍）
+
+- **遮盖而非删除原文**：原英文仍在内容流里，可被 text extraction 搜到；视觉上被白块覆盖。阶段 2 可在合并前用 pypdf 内容流过滤移除被遮盖区域的 `Tj/TJ` 文本操作（保留图/线），契约与性能模型无需改变。
+- 遮盖色默认白色；彩色 callout 背景若被翻译需要采样底色（可扩展 `cover_color` / 按块底色）。
+- 旋转页、扫描件（无 L2 文本）暂按 bbox 回退；扫描件翻译需要上游 OCR 文本而非 PDF span。
+
+## 5. 上游 PaperForge-ocr 需要补的洞
+
+以下修复后，`bundle.py` 的对应 warning 恢复逻辑可以删除：
+
+1. provider 文本跨栏合并（`p1_b12`、`p2_b6`、`p3_b8`）：L4 block text 应与对应 L2 span 对齐；
+2. L2 有完整 span 但 L4 role=unknown/text 为空（`p2_b7`、`p3_b9`）：应进入正文 role；
+3. 首页大字号标题被标成 `frontmatter_noise`、徽章被标成 `body_paragraph`；
+4. `figure_asset` 中出现 3–5pt 的碎片块（如 `p3_b2`）。
+
+## 6. GUI 与 PaperForge 接入
+
+- **GUI**：Rust 原生壳（`gui/`，egui/eframe），不直接嵌 Python；通过子进程调用 `python -m paperforge_trans.cli translate ... --events`，读取 JSONL 事件显示进度/日志。引擎与 UI 用稳定 JSON 契约解耦。
+  - 为什么先不用 Rune：`anomalyco/rune` 是 pre-release，只能 git pin rev，没有 crates.io 稳定版；UI 层已隔离在 JSONL 契约之后，后续可替换壳而不动引擎。
+- **PaperForge 接入**：见 `docs/INTEGRATION.md`。核心产物 `translation.json` 提供 source/target 对齐与每行落点，PaperForge 可直接做原文/译文 hover、定位、bilingual 视图。
