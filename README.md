@@ -23,41 +23,32 @@
 
 ## 安装与独立桌面版
 
-普通用户无需安装 Python：从 GitHub Releases 下载对应系统/架构的 `PaperForge-trans-v<version>-<os>-<arch>.zip`，解压后运行 `paperforge-trans(.exe)`；macOS 解压后打开 `PaperForge-trans.app`。桌面包自带 GUI、独立 CLI 和 Noto/DejaVu 字体。当前发布包未做商业代码签名：Windows 可能提示 SmartScreen，macOS 首次需右键「打开」（CI 会做 ad-hoc 签名，但没有 Apple Developer 公证）。
+普通用户无需安装 Python：从 GitHub Releases 下载对应系统/架构的 `PaperForge-trans-v<version>-<os>-<arch>.zip`，解压后运行 `paperforge-trans(.exe)`；macOS 解压后打开 `PaperForge-trans.app`。桌面包自带 GUI、独立 CLI 和 Noto/DejaVu 字体。当前发布包未做商业代码签名：Windows 可能提示 SmartScreen，macOS 首次需右键「打开」（CI 会做 ad-hoc 签名，但没有 Apple Developer 公证）。目前只发布桌面便携包，不发布 PyPI。
 
 首次运行默认 OCR 使用 PaddleOCR API（需配置 PaddleOCR token，或提供已有 OCR bundle），翻译默认使用 `http://127.0.0.1:11434/v1` 和 `hy-mt2-translate:latest`。可在设置中换成云端 OpenAI 兼容服务并填写密钥。桌面包不要求系统 Python。OCR 服务会接收上传的 PDF；具体服务条款及配额由服务提供方决定。
 
-### Python CLI 安装
+### 源码 / CLI 开发
 
-CLI 适用于开发和命令行使用，要求 Python 3.11+。在可从 PyPI 安装 `paperforge-ocr` 时：
-
-```powershell
-pip install paperforge-trans
-```
-
-从源码安装时，先安装 PaperForge-ocr（已发布的 PyPI 包，或本地源码/构建 wheel），然后：
+CLI 适用于开发和命令行使用，要求 Python 3.11+。目前不发布 PyPI；先安装同级的 PaperForge-ocr 源码，再以 editable 方式安装本仓库：
 
 ```powershell
-pip install .
+pip install -e ../PaperForge-ocr
+pip install -e ".[dev]"
 ```
 
-GitHub Release 同时附带 `paperforge_ocr-*.whl` 与 `paperforge_trans-*.whl`，离线/本地安装可用：
+核心依赖包括 `paperforge-ocr`、`requests`、`reportlab`（BSD）和 `pypdf`（BSD）；不需要 PyMuPDF。
+
+### 构建桌面包（Rust packager）
+
+桌面包由 `packager/` 下的 Rust 工具统一构建：构建 GUI、调用 PyInstaller 冻结 CLI、收集字体/许可、生成 macOS `.app`（ad-hoc 签名）并打 zip，最后冒烟运行 CLI。需要 Rust、Python 3.11+ 和 PyInstaller：
 
 ```powershell
-pip install paperforge_ocr-*.whl paperforge_trans-*.whl
+python -m pip install -e ../PaperForge-ocr pyinstaller setuptools
+cargo run --manifest-path packager/Cargo.toml --release --locked -- `
+  --ocr-src ../PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
 ```
 
-开发可使用 `pip install -e ".[dev]"`。核心依赖包括 `paperforge-ocr`、`requests`、`reportlab`（BSD）和 `pypdf`（BSD）；不需要 PyMuPDF。
-
-### 构建桌面包
-
-```powershell
-python -m pip install pyinstaller build
-python scripts/fetch_fonts.py --outdir build/fonts
-python scripts/build_desktop.py --ocr-src ../PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
-```
-
-生成的 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含 GUI、独立 CLI、字体及第三方许可；`--skip-cargo` 可复用已构建的 GUI 二进制（开发用）。发行流程见 `.github/workflows/release.yml`。
+字体缺失时会自动调用 `scripts/fetch_fonts.py` 下载。生成的 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含 GUI、独立 CLI、字体及第三方许可；`--skip-cargo` 可复用已构建的 GUI，`--skip-cli-build` 可复用已有 PyInstaller 输出（开发用）。发行流程见 `.github/workflows/release.yml`，推送 `v*.*.*` tag 即可在四平台构建并创建 GitHub Release。
 
 ## 快速开始
 

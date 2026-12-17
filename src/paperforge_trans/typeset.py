@@ -386,12 +386,13 @@ def _resolve_fallback() -> Path | None:
 
 
 def _latin_candidates() -> tuple[Path | None, Path | None]:
-    """Times-style regular/bold Latin fonts when available."""
-    bundled = _bundled_fonts("DejaVuSans.ttf")
+    """Bundled DejaVu wins; otherwise Times-style system fonts when available."""
+    bundled_path = next((p for p in _bundled_fonts("DejaVuSans.ttf") if p.is_file()), None)
+    if bundled_path is not None:
+        return bundled_path, bundled_path
     if os.name == "nt":
         fonts = _windows_fonts()
-        bundled_font = next((p for p in bundled if p.is_file()), None)
-        regular = bundled_font or fonts / "times.ttf"
+        regular = fonts / "times.ttf"
         bold = fonts / "timesbd.ttf"
     else:
         regular = next((p for p in (
@@ -404,11 +405,7 @@ def _latin_candidates() -> tuple[Path | None, Path | None]:
             Path("/Library/Fonts/Arial Bold.ttf"),
             Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
         ) if p.is_file()), None)
-        return regular or next((p for p in bundled if p.is_file()), None), bold
-    return (
-        regular or next((p for p in bundled if p.is_file()), None),
-        bold or next((p for p in bundled if p.is_file()), None),
-    )
+    return regular, bold
 
 
 def font_source(path: Path | None) -> str | None:

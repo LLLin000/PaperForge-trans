@@ -2540,7 +2540,11 @@ mod tests {
         scene_welcome(&mut s);
         assert_eq!(s.status, RunStatus::Idle);
         scene_ready(&mut s);
+        let pdf = std::env::temp_dir().join("paperforge-trans-scene-ready.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        s.settings.pdf = pdf.to_string_lossy().into_owned();
         assert!(s.valid());
+        let _ = std::fs::remove_file(&pdf);
         scene_running(&mut s);
         assert_eq!(s.status, RunStatus::Running);
         scene_result(&mut s);

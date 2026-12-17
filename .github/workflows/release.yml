@@ -4,44 +4,11 @@ on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
-    inputs:
-      publish_pypi:
-        description: Publish both Python wheels to PyPI
-        type: boolean
-        default: false
-        required: true
 
 permissions:
   contents: read
 
 jobs:
-  wheels:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: LLLin000/PaperForge-ocr
-          ref: main
-          path: vendor/PaperForge-ocr
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade build setuptools
-      - run: python -m pip install -e vendor/PaperForge-ocr
-      - run: python -m pip install -e .
-      - run: python scripts/build_wheel.py --ocr-src vendor/PaperForge-ocr --outdir dist/wheels
-      - run: python -m venv /tmp/wheel-smoke
-      - run: /tmp/wheel-smoke/bin/python -m pip install dist/wheels/*.whl
-      - run: python scripts/fetch_fonts.py --outdir build/fonts
-      - run: /tmp/wheel-smoke/bin/paperforge-trans --version && /tmp/wheel-smoke/bin/paperforge-trans doctor --json
-        env:
-          PAPERFORGE_TRANS_FONT_DIR: ${{ github.workspace }}/build/fonts
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels
-          path: dist/wheels/*.whl
-
   desktop:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -76,7 +43,7 @@ jobs:
       - run: python -m pip install --upgrade pyinstaller setuptools
       - run: python -m pip install -e vendor/PaperForge-ocr && python -m pip install -e .
       - run: python scripts/fetch_fonts.py --outdir build/fonts
-      - run: python scripts/build_desktop.py --ocr-src vendor/PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
+      - run: cargo run --manifest-path packager/Cargo.toml --release --locked -- --ocr-src vendor/PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
@@ -84,7 +51,7 @@ jobs:
 
   github-release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [wheels, desktop]
+    needs: desktop
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -100,21 +67,3 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
-
-  publish-pypi:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
-    needs: wheels
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/paperforge-trans
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: wheels
-          path: dist/wheels
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist/wheels
