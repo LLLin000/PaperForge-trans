@@ -22,6 +22,7 @@ classifiers = [
 ]
 dependencies = [
     "paperforge-ocr>=0.1.5",
+    "requests>=2.31",
     "reportlab>=4.0",
     "pypdf>=5.0",
 ]

@@ -41,7 +41,7 @@ paperforge-trans doctor [--json]
 | MinerU 云端 OCR | `MINERU_API_PROTOCOL` | `auto`（默认）/ `v1` / `v4`；运行时可被 `api_protocol` 覆盖 |
 | 翻译切块 | `PAPERFORGE_TRANS_MAX_UNIT_CHARS` | 超长单块切分上限，默认 6000 |
 
-OCR provider 配置、认证与适配均由 PaperForge-ocr 负责；trans 只传 provider 名称和可选配置。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 本地/云端文件与页数限制依其版本/API 配额。细节见 [PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR provider 配置、认证与适配均由 PaperForge-ocr 负责；trans 只传 provider 名称和可选配置。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 本地/云端文件与页数限制依其版本/API 配额。细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
 - `--events` 时 stdout 每行一个 JSON 事件（GUI/宿主消费）。如 OCR 阶段实际运行，会先发 OCR 事件；复用 bundle 时跳过这些事件：
 
 ```json

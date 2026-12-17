@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -11,8 +13,23 @@ class OcrError(RuntimeError):
     """Raised when PaperForge-ocr cannot produce a usable bundle."""
 
 
-def bundle_is_ready(bundle_dir: Path | str) -> bool:
-    return (Path(bundle_dir) / "derived" / "resolved_document.json").is_file()
+def source_fingerprint(pdf_path: Path | str) -> dict[str, object]:
+    path = Path(pdf_path)
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"sha256": digest.hexdigest(), "size": path.stat().st_size}
+
+
+def bundle_is_ready(bundle_dir: Path | str, pdf_path: Path | str | None = None) -> bool:
+    directory = Path(bundle_dir)
+    if not (directory / "derived" / "resolved_document.json").is_file():
+        return False
+    metadata = directory / "trans_source.json"
+    if pdf_path is None or not metadata.is_file():
+        return True
+    return json.loads(metadata.read_text(encoding="utf-8")) == source_fingerprint(pdf_path)
 
 
 def ensure_bundle(
@@ -27,6 +44,7 @@ def ensure_bundle(
     from paperforge_ocr import EngineOptions, parse_document
     from paperforge_ocr.providers.base import ProviderCancelled
 
+    bundle_dir.mkdir(parents=True, exist_ok=True)
     try:
         result = parse_document(
             pdf_path,
@@ -50,6 +68,9 @@ def ensure_bundle(
     except Exception as exc:
         raise OcrError(f"PaperForge-ocr failed to parse {pdf_path}: {exc}") from exc
 
+    (Path(bundle_dir) / "trans_source.json").write_text(
+        json.dumps(source_fingerprint(pdf_path), indent=2), encoding="utf-8"
+    )
     consistency = getattr(result, "consistency", None)
     if consistency is not None and getattr(consistency, "passed", True) is False:
         errors = getattr(consistency, "errors", [])

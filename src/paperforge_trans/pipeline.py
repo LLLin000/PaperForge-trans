@@ -54,6 +54,7 @@ class TransformRequest:
     preview_pages: Sequence[int] | None = None
     ocr_provider: str | None = None
     ocr_provider_config: dict[str, object] | None = None
+    bundle_explicit: bool = False
     cancel_event: threading.Event | None = None
 
 
@@ -143,9 +144,21 @@ def transform(
             raise WorkflowCancelled("translation cancelled")
 
     check_cancel()
-    pdf_path = Path(request.pdf_path)
-    bundle_dir = Path(request.bundle_dir)
-    output_dir = Path(request.output_dir)
+    pdf_path = Path(request.pdf_path).expanduser()
+    bundle_dir = Path(request.bundle_dir).expanduser()
+    output_dir = Path(request.output_dir).expanduser()
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF file not found: {pdf_path}")
+    with pdf_path.open("rb") as source:
+        if not source.read(5).startswith(b"%PDF-"):
+            raise ValueError(f"Input is not a readable PDF: {pdf_path}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    probe = output_dir / ".paperforge-trans-write-test"
+    try:
+        probe.touch(exist_ok=True)
+        probe.unlink()
+    except OSError as exc:
+        raise OSError(f"Output directory is not writable: {output_dir}") from exc
 
     stages: list[dict[str, object]] = []
     total_start = time.perf_counter()
@@ -158,6 +171,14 @@ def transform(
     def emit_stage(event: str, duration_ms: int, effect: dict[str, object], **extra: object) -> None:
         emit(event, {**extra, "duration_ms": duration_ms, "effect": effect})
 
+    if bundle_is_ready(bundle_dir, pdf_path) is False and bundle_is_ready(bundle_dir):
+        if request.bundle_explicit:
+            raise ValueError(f"OCR bundle {bundle_dir} belongs to a different PDF")
+        from .ocr import source_fingerprint
+
+        bundle_dir = bundle_dir.with_name(
+            f"{bundle_dir.name}_{source_fingerprint(pdf_path)['sha256'][:8]}"
+        )
     if not bundle_is_ready(bundle_dir):
         provider_name = request.ocr_provider
         if provider_name is None:
@@ -289,11 +310,18 @@ def transform(
     measurer: Measurer = request.measurer or ApproxMeasurer()
     if request.measurer is None:
         typography = resolve_typography(request.target_lang, request.font_path)
+        if typography is None and request.target_lang.lower().split("-")[0] not in {"zh", "ja", "ko"}:
+            from .typeset import Typography, _latin_candidates
+
+            regular, bold = _latin_candidates()
+            if regular:
+                typography = Typography(regular, bold or regular, regular, bold or regular, None)
         if typography is not None:
             measurer = ReportLabMeasurer(typography.body_cjk, typography=typography)
         elif not request.layout_only:
             raise RuntimeError(
-                "No CJK-capable font found. Pass --font <path> or set PAPERFORGE_TRANS_FONT."
+                "No suitable font found. Install a CJK font for Chinese/Japanese/Korean output, "
+                "or pass --font <path>."
             )
     elif request.font_path is not None:
         typography = resolve_typography(request.target_lang, request.font_path)
@@ -426,7 +454,7 @@ def transform(
 def load_glossary(path: Path | str | None) -> dict[str, str]:
     if not path:
         return {}
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(Path(path).expanduser().read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError("Glossary JSON must be an object mapping source -> target")
     return {str(k): str(v) for k, v in data.items()}

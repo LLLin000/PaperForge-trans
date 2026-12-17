@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -313,8 +314,21 @@ def _windows_fonts() -> Path:
     return Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 
+def _bundled_font_dirs() -> list[Path]:
+    dirs = [Path(p) for p in os.environ.get("PAPERFORGE_TRANS_FONT_DIR", "").split(os.pathsep) if p]
+    for base in (Path(sys.executable).parent, Path(getattr(sys, "_MEIPASS", ""))):
+        if str(base) != ".":
+            dirs.append(base / "fonts")
+    return list(dict.fromkeys(p for p in dirs if p.is_dir()))
+
+
+def _bundled_fonts(name: str) -> list[Path]:
+    return [directory / name for directory in _bundled_font_dirs()]
+
+
 def _font_candidates() -> list[Path]:
     """Body font candidates in preference order (Songti/serif first for zh)."""
+    bundled = _bundled_fonts("NotoSerifSC-VF.ttf") + _bundled_fonts("NotoSansSC-VF.ttf")
     if os.name == "nt":
         fonts = _windows_fonts()
         names = [
@@ -326,8 +340,8 @@ def _font_candidates() -> list[Path]:
             "simhei.ttf",
             "NotoSansSC-VF.ttf",
         ]
-        return [fonts / n for n in names]
-    return [
+        return bundled + [fonts / n for n in names]
+    return bundled + [
         Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
         Path("/System/Library/Fonts/PingFang.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
@@ -339,10 +353,11 @@ def _font_candidates() -> list[Path]:
 
 def _heading_candidates() -> list[Path]:
     """Heading font candidates (bold Heiti/sans for Chinese academic style)."""
+    bundled = _bundled_fonts("NotoSansSC-VF.ttf")
     if os.name == "nt":
         fonts = _windows_fonts()
-        return [fonts / n for n in ("msyhbd.ttc", "simhei.ttf", "msyh.ttc", "NotoSansSC-VF.ttf")]
-    return [
+        return bundled + [fonts / n for n in ("msyhbd.ttc", "simhei.ttf", "msyh.ttc", "NotoSansSC-VF.ttf")]
+    return bundled + [
         Path("/System/Library/Fonts/STHeiti Medium.ttc"),
         Path("/System/Library/Fonts/PingFang.ttc"),
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
@@ -352,10 +367,11 @@ def _heading_candidates() -> list[Path]:
 
 def _fallback_candidates() -> list[Path]:
     """Math/symbol fallback faces (covers ∈ ℝ ⌊⌋ etc. missing in Times/宋体)."""
+    bundled = _bundled_fonts("DejaVuSans.ttf")
     if os.name == "nt":
         fonts = _windows_fonts()
-        return [fonts / n for n in ("cambria.ttc", "seguisym.ttf", "segoeui.ttf")]
-    return [
+        return bundled + [fonts / n for n in ("cambria.ttc", "seguisym.ttf", "segoeui.ttf")]
+    return bundled + [
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
         Path("/Library/Fonts/Arial Unicode.ttf"),
@@ -371,14 +387,38 @@ def _resolve_fallback() -> Path | None:
 
 def _latin_candidates() -> tuple[Path | None, Path | None]:
     """Times-style regular/bold Latin fonts when available."""
+    bundled = _bundled_fonts("DejaVuSans.ttf")
     if os.name == "nt":
         fonts = _windows_fonts()
-        regular = fonts / "times.ttf"
+        bundled_font = next((p for p in bundled if p.is_file()), None)
+        regular = bundled_font or fonts / "times.ttf"
         bold = fonts / "timesbd.ttf"
     else:
-        regular = Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf")
-        bold = Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf")
-    return (regular if regular.is_file() else None, bold if bold.is_file() else None)
+        regular = next((p for p in (
+            Path("/System/Library/Fonts/Supplemental/Times New Roman.ttf"),
+            Path("/Library/Fonts/Arial.ttf"),
+            Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+        ) if p.is_file()), None)
+        bold = next((p for p in (
+            Path("/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf"),
+            Path("/Library/Fonts/Arial Bold.ttf"),
+            Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
+        ) if p.is_file()), None)
+        return regular or next((p for p in bundled if p.is_file()), None), bold
+    return (
+        regular or next((p for p in bundled if p.is_file()), None),
+        bold or next((p for p in bundled if p.is_file()), None),
+    )
+
+
+def font_source(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    if os.environ.get("PAPERFORGE_TRANS_FONT") and path == Path(os.environ["PAPERFORGE_TRANS_FONT"]):
+        return "PAPERFORGE_TRANS_FONT"
+    if any(path.parent == directory for directory in _bundled_font_dirs()):
+        return "bundled"
+    return "system"
 
 
 def resolve_font_path(
@@ -387,13 +427,13 @@ def resolve_font_path(
     """Resolve a CJK-capable body font. Explicit path wins; env var next."""
     del target_lang
     if explicit:
-        path = Path(explicit)
+        path = Path(explicit).expanduser()
         if not path.is_file():
             raise FileNotFoundError(f"Font file not found: {path}")
         return path
     env = os.environ.get("PAPERFORGE_TRANS_FONT")
-    if env and Path(env).is_file():
-        return Path(env)
+    if env and Path(env).expanduser().is_file():
+        return Path(env).expanduser()
     for candidate in _font_candidates():
         if candidate.is_file():
             return candidate

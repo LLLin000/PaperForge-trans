@@ -1,6 +1,6 @@
 # PaperForge-trans
 
-基于 [PaperForge-ocr](../PaperForge-ocr) 的**版式保持学术论文翻译引擎**：不复制 OCR/版面引擎；选择 PDF 后可自动调用 PaperForge-ocr 解析并生成 `DocumentBundle`，再用“版式骨架 + 双流重排”处理中英长度差，保持图/表原位、双栏顺排；也可复用已有 bundle。提供 Python 引擎、CLI、JSON 契约与 Rust 原生 GUI 壳。
+基于 [PaperForge-ocr](https://github.com/LLLin000/PaperForge-ocr) 的**版式保持学术论文翻译引擎**：不复制 OCR/版面引擎；选择 PDF 后可自动调用 PaperForge-ocr 解析并生成 `DocumentBundle`，再用“版式骨架 + 双流重排”处理中英长度差，保持图/表原位、双栏顺排；也可复用已有 bundle。提供 Python 引擎、CLI、JSON 契约与 Rust 原生 GUI 壳。
 
 ## 核心思路
 
@@ -21,19 +21,49 @@
 
 ![PaperForge-trans GUI](docs/assets/gui.png)
 
-## 安装
+## 安装与独立桌面版
+
+普通用户无需安装 Python：从 GitHub Releases 下载对应系统/架构的 `PaperForge-trans-v<version>-<os>-<arch>.zip`，解压后运行 `paperforge-trans(.exe)`；macOS 解压后打开 `PaperForge-trans.app`。桌面包自带 GUI、独立 CLI 和 Noto/DejaVu 字体。当前发布包未做商业代码签名：Windows 可能提示 SmartScreen，macOS 首次需右键「打开」（CI 会做 ad-hoc 签名，但没有 Apple Developer 公证）。
+
+首次运行默认 OCR 使用 PaddleOCR API（需配置 PaddleOCR token，或提供已有 OCR bundle），翻译默认使用 `http://127.0.0.1:11434/v1` 和 `hy-mt2-translate:latest`。可在设置中换成云端 OpenAI 兼容服务并填写密钥。桌面包不要求系统 Python。OCR 服务会接收上传的 PDF；具体服务条款及配额由服务提供方决定。
+
+### Python CLI 安装
+
+CLI 适用于开发和命令行使用，要求 Python 3.11+。在可从 PyPI 安装 `paperforge-ocr` 时：
 
 ```powershell
-pip install -e ../PaperForge-ocr     # 依赖 PaperForge-ocr（本地/源码安装）
-pip install -e .
+pip install paperforge-trans
 ```
 
-核心依赖：`paperforge-ocr`、`reportlab`（BSD）、`pypdf`（BSD）。不需要 PyMuPDF。
+从源码安装时，先安装 PaperForge-ocr（已发布的 PyPI 包，或本地源码/构建 wheel），然后：
+
+```powershell
+pip install .
+```
+
+GitHub Release 同时附带 `paperforge_ocr-*.whl` 与 `paperforge_trans-*.whl`，离线/本地安装可用：
+
+```powershell
+pip install paperforge_ocr-*.whl paperforge_trans-*.whl
+```
+
+开发可使用 `pip install -e ".[dev]"`。核心依赖包括 `paperforge-ocr`、`requests`、`reportlab`（BSD）和 `pypdf`（BSD）；不需要 PyMuPDF。
+
+### 构建桌面包
+
+```powershell
+python -m pip install pyinstaller build
+python scripts/fetch_fonts.py --outdir build/fonts
+python scripts/build_desktop.py --ocr-src ../PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
+```
+
+生成的 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含 GUI、独立 CLI、字体及第三方许可；`--skip-cargo` 可复用已构建的 GUI 二进制（开发用）。发行流程见 `.github/workflows/release.yml`。
 
 ## 快速开始
 
 ```powershell
-# 选择 PDF，自动由 PaperForge-ocr 生成 out/ocr_bundle；mock 翻译
+# mock 仅跳过翻译 API；首次 OCR 仍需 PaddleOCR API 凭据。
+# 或传入已有解析 bundle（--bundle）以完全跳过 OCR。
 python -m paperforge_trans translate paper.pdf --output out `
   --from en --to zh --provider mock --events
 
@@ -65,21 +95,21 @@ python -m paperforge_trans doctor
 
 ## 原生 GUI（Rune）
 
-`gui/` 使用 [Rune](https://github.com/anomalyco/rune)（`anomalyco/rune`，pin `dev` revision）原生 GPU UI 框架；用户只选择 PDF，CLI 自动调用 PaperForge-ocr 生成 `<output>/ocr_bundle`（已有 bundle 可复用）；通过 CLI `--events`（JSONL）驱动 Python 引擎，不直接嵌入 Python，也不修改引擎契约：
+`gui/` 使用 [Rune](https://github.com/anomalyco/rune)（`anomalyco/rune`，pin `dev` revision）原生 UI 框架。普通用户下载独立桌面包即可运行，无需配置 Python；GUI 使用包内 CLI，并默认附带 Noto CJK 与 DejaVu 字体。用户只选择 PDF，CLI 自动调用 PaperForge-ocr 生成 `<output>/ocr_bundle`（已有 bundle 可复用）；通过 CLI `--events`（JSONL）驱动 Python 引擎：
 
 - **只暴露用户需要的东西**：拖入/选择 PDF → 选择「译为中文 / English」和翻译服务 → 开始；自动 OCR 生成 `<output>/ocr_bundle`，已有解析 bundle 可复用，不要求用户挑选 bundle；路径、密钥、模型、字体等收进设置弹窗。
 - **运行状态**：OCR 运行时显示 OCR 进度，随后为版式分析 → 翻译 → 重排 → 合成 → 预览；引擎每完成一批翻译就发 `translate_progress`，界面实时显示批次进度、预计剩余时间和已用时，可随时停止；失败时给出可操作的中文错误说明。
 - **结果页**：页面预览、缩略图、键盘翻页（←/→）、缩放（`+`/`-`/`0`）、打开译文 PDF/输出文件夹、结果概览；各阶段耗时与原始日志收进「运行详情」弹窗。
 - **主题**：暖纸张/深青编辑风格，浅色与深色主题；全部控件为 Rune + `rune-kit` 官方组件，无 WebView。
 
+Release archives and source-build instructions are in [`gui/README.md`](gui/README.md). For local GUI development:
+
 ```powershell
 cd gui
 cargo run -- --pdf ..\paper.pdf --out ..\out
-# 也支持不带参数启动后拖入 PDF；或 headless 渲染场景截图：
-cargo run -- --scene result --snap gui.png --size 1280x820 --at 1.5 --settle
 ```
 
-> 背景：最初误把 Rune 当成 rune-rs 脚本语言；实际选型见 `docs/GUI_RUNE_EVAL.md`（`anomalyco/rune` 是可用的原生 UI 框架，附带官方示例与 headless 渲染工具）。Rune 目前仍是 pre-release，因此固定 revision；UI 与引擎之间保持 JSONL/产物契约，换壳不动引擎。
+For source development, the GUI can use `PAPERFORGE_TRANS_CLI` or `PAPERFORGE_TRANS_PYTHON`; release builds locate their bundled CLI automatically. More about the Rune selection: `docs/GUI_RUNE_EVAL.md`.
 
 ## 测试
 
@@ -89,13 +119,12 @@ python -m pytest -q
 
 测试覆盖：分栏推断（含杂散窄块）、图障碍切帧、CJK 避头尾断行、双流隔离（正文溢出不吃图注帧）、缩字适配、续页、L2 span 上标/ligature/软连字符拼接、端到端合成。
 
-OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.6`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 3.x legacy payload / 4.x Python SDK 或 legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1 API，端点不可用时回退 v4；读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；托管处理会将 PDF 上传到服务端。MinerU 本地/云端限制取决于安装版本/API 配额。GUI 密钥仅在当前会话中传给子进程；环境变量也可预先设置。配置细节见 [PaperForge-ocr provider research](../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.6`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 3.x legacy payload / 4.x Python SDK 或 legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1 API，端点不可用时回退 v4；读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；托管处理会将 PDF 上传到服务端。MinerU 本地/云端限制取决于安装版本/API 配额。GUI 密钥仅在当前会话中传给子进程；环境变量也可预先设置。配置细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
 ## 已知限制
 
 - 阶段 1 用白色遮罩覆盖原文字而非删除内容流，原英文仍可能被文本抽取搜到；阶段 2 可在合并前做 pypdf 内容流文本移除。
 - 彩色底纹区域的遮罩色可后续采样；两端对齐尚未实现（当前左对齐）。
 - 上游 PaperForge-ocr 的跨栏文本合并、unknown 正文块、标题误标等缺口在本仓有带 warning 的恢复逻辑，根修应回到 PaperForge-ocr。
-- 演示 bundle（`build/promo_cache/medsam_bundle`）只覆盖 PDF 前 4 页，所以 9 页样例的第 5–9 页保持原英文；需完整 bundle 才能整篇翻译。
 
 ## License
 

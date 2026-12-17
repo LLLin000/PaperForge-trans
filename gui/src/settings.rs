@@ -72,11 +72,14 @@ impl Default for AppSettings {
 }
 impl AppSettings {
     pub fn config_path() -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
+        #[cfg(not(target_os = "macos"))]
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("paperforge-trans").join("gui_settings.json"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        Some(base?.join("paperforge-trans").join("gui_settings.json"))
     }
     pub fn load() -> Self {
         let mut s: Self = Self::config_path()
@@ -133,7 +136,10 @@ impl AppSettings {
         }
     }
     pub fn set_ocr_provider(&mut self, provider: &str) {
-        if matches!(provider, "paddleocr" | "mineru" | "mineru-api") {
+        if matches!(provider, "paddleocr" | "mineru" | "mineru-api")
+            && self.ocr_provider != provider
+        {
+            self.ocr_token.clear();
             self.ocr_provider = provider.into();
             self.prefill_ocr_token();
         }
@@ -154,20 +160,20 @@ impl AppSettings {
             std::fs::create_dir_all(parent)?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(path, bytes)
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, bytes)?;
+        std::fs::rename(temp, path)
     }
     pub fn apply_host_args(&mut self, args: &mut Vec<String>) {
         let mut kept = Vec::new();
-        let mut it = std::mem::take(args).into_iter();
-        while let Some(flag) = it.next() {
-            let next = it.next();
+        let mut it: std::collections::VecDeque<_> = std::mem::take(args).into();
+        while let Some(flag) = it.pop_front() {
             let known = matches!(
                 flag.as_str(),
                 "--pdf"
                     | "--out"
                     | "--output"
                     | "--provider"
-                    | "--api-key"
                     | "--base-url"
                     | "--model"
                     | "--ollama-url"
@@ -182,8 +188,8 @@ impl AppSettings {
             );
             if !known {
                 kept.push(flag);
-                if let Some(v) = next {
-                    kept.push(v);
+                if it.front().is_some_and(|next| !next.starts_with('-')) {
+                    kept.push(it.pop_front().unwrap());
                 }
                 continue;
             }
@@ -191,7 +197,7 @@ impl AppSettings {
                 self.theme_dark = true;
                 continue;
             }
-            let Some(value) = next else { break };
+            let Some(value) = it.pop_front() else { break };
             match flag.as_str() {
                 "--pdf" => {
                     self.pdf = value;
@@ -213,7 +219,6 @@ impl AppSettings {
                         _ => Provider::Openai,
                     }
                 }
-                "--api-key" => self.api_key = value,
                 "--base-url" => self.base_url = value,
                 "--model" => self.model = value,
                 "--ollama-url" => self.base_url = format!("{}/v1", value.trim_end_matches('/')),
@@ -253,6 +258,23 @@ impl AppSettings {
     }
 }
 
+fn writable_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".pft-write-{}", std::process::id()));
+    let writable = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if writable {
+        let _ = std::fs::remove_file(probe);
+    }
+    writable
+}
+
+
 pub fn is_pdf(path: &Path) -> bool {
     path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
@@ -269,9 +291,17 @@ pub fn auto_output(pdf: &Path) -> PathBuf {
         .trim_end_matches("_sub")
         .trim_end_matches("-full")
         .trim_end_matches("-sub");
-    pdf.parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!("{stem}_translated"))
+    let source_dir = pdf.parent().unwrap_or_else(|| Path::new("."));
+    let output_dir = if !source_dir.exists() || writable_dir(source_dir) {
+        source_dir.to_owned()
+    } else {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("PaperForge-trans")
+    };
+    output_dir.join(format!("{stem}_translated"))
 }
 
 pub fn ocr_bundle_path(settings: &AppSettings) -> PathBuf {
@@ -350,6 +380,23 @@ pub fn provider_detail(settings: &AppSettings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_ocr_provider_drops_previous_provider_token() {
+        let mut settings = AppSettings::default();
+        settings.ocr_token = "paddle-secret".into();
+        settings.set_ocr_provider("mineru-api");
+        assert_ne!(settings.ocr_token, "paddle-secret");
+    }
+
+    #[test]
+    fn unknown_boolean_flag_does_not_consume_next_host_flag() {
+        let mut settings = AppSettings::default();
+        let mut args = vec!["--settle".into(), "--pdf".into(), "paper.pdf".into()];
+        settings.apply_host_args(&mut args);
+        assert_eq!(settings.pdf, "paper.pdf");
+        assert_eq!(args, vec!["--settle"]);
+    }
 
     #[test]
     fn settings_roundtrip_and_secrets_are_omitted() {

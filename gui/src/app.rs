@@ -398,8 +398,9 @@ impl State {
             }
             Err(e) => {
                 self.status = RunStatus::Failed;
-                self.error = Some(format!("无法启动翻译引擎：{e}"));
-                self.log_text(format!("无法启动翻译引擎：{e}"), true);
+                let message = format!("无法启动 CLI/Python：{e}。请检查桌面包是否完整，或在开发环境确认 PAPERFORGE_TRANS_CLI / PAPERFORGE_TRANS_PYTHON。");
+                self.error = Some(message.clone());
+                self.log_text(message, true);
             }
         }
     }
@@ -684,13 +685,16 @@ impl State {
                 "mineru-api" => "MinerU 云端 OCR 未能启动。请在设置中填写 MINERU_API_KEY。".into(),
                 _ => "PaddleOCR 未能启动。请在设置中填写 Token，或设置 PADDLEOCR_API_TOKEN / PADDLEOCR_ACCESS_TOKEN。".into(),
             }
+        } else if lower.contains("output directory is not writable") {
+            "输出目录不可写。请在设置中选择一个有写入权限的位置。".into()
+        } else if lower.contains("local mineru") || lower.contains("mineru executable") || lower.contains("magic-pdf") {
+            "未找到本机 MinerU。请安装并将 MinerU CLI 加入 PATH，或改用 MinerU 云端 API / PaddleOCR。".into()
         } else if lower.contains("no cjk") || lower.contains("font") {
             "找不到可用的中文字体。请确认系统已安装中文字体，或在高级选项中指定字体文件。".into()
         } else if last.trim().is_empty() {
             format!("翻译没有完成（退出码 {code}）。可以重试，或查看运行日志了解详情。")
         } else {
-            let msg: String = last.chars().take(180).collect();
-            format!("翻译没有完成：{msg}")
+            format!("翻译没有完成：{last}")
         }
     }
 }
@@ -2327,7 +2331,7 @@ fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                 ui,
                 "预览页",
                 TextInput::new(&s.edit_preview_pages)
-                    .placeholder("留空自动生成前 5 页，例如 1,2,3")
+                    .placeholder("留空自动生成前 2 页，例如 1,2")
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.edit_preview_pages)
                     .build(&ui.k),

@@ -1,18 +1,29 @@
 # PaperForge-trans GUI
 
-Native eframe front end for the PaperForge-trans CLI. The engine remains a subprocess so the same JSONL interface can be used by PaperForge or a future Rune host.
+Native Rune desktop front end for the PaperForge-trans CLI. The release bundles include the GUI, a self-contained CLI, and bundled CJK fonts; using the desktop build does not require a system Python installation.
 
-## Build and run
+## Download and run
+
+Download the archive for your operating system and architecture from the project's Releases page:
+
+- Windows/Linux: `PaperForge-trans-v<version>-<os>-<arch>.zip`; extract it and run `paperforge-trans(.exe)`.
+- macOS: `PaperForge-trans-v<version>-macos-<arch>.zip`; extract it and open `PaperForge-trans.app` (right-click → Open on first launch; builds are ad-hoc signed, not notarized).
+
+The bundled CLI and `fonts/` are resolved automatically. First-run defaults use PaddleOCR API for OCR and the OpenAI-compatible endpoint `http://127.0.0.1:11434/v1` with model `hy-mt2-translate:latest` for translation. Configure a cloud-compatible endpoint, model, and API key in settings when desired. OCR provider keys are supplied through settings for the session and are not saved.
+
+## Build from source
+
+The GUI requires Rust/Cargo and Rune's native build dependencies. The CLI requires Python 3.11+ and the PaperForge-trans Python package plus its dependencies.
 
 ```sh
 cd gui
-cargo run -- --pdf paper.pdf --bundle DocumentBundle --out translated
+cargo run -- --pdf paper.pdf --out translated
 ```
 
-Without flags, enter the PDF, OCR bundle, and output paths in the UI (native file dialogs are intentionally not included; paths may be typed or files/directories dragged in). Supported startup flags are `--pdf`, `--bundle`, `--out`/`--output`, `--provider openai|ollama|mock`, `--from`, and `--to`.
+Without flags, enter the PDF and output paths in the UI (paths may be typed or files/directories dragged in). Startup flags include `--pdf`, `--out`/`--output`, `--provider openai|ollama|mock`, `--from`, and `--to`.
 
-Settings are stored in the user's config directory at `paperforge-trans/gui_settings.json`; the API key is session-only and never serialized. The engine executable can be selected with `PAPERFORGE_TRANS_PYTHON` (defaults to `python`). Provider configuration is passed through `PAPERFORGE_TRANS_API_KEY` / `OPENAI_API_KEY`, `PAPERFORGE_TRANS_BASE_URL`, `PAPERFORGE_TRANS_MODEL`, `PAPERFORGE_TRANS_OLLAMA_URL`, `PAPERFORGE_TRANS_OLLAMA_MODEL`, and `PAPERFORGE_TRANS_WORKERS`.
+When running from source, the GUI starts `python -m paperforge_trans.cli translate … --events`. Set `PAPERFORGE_TRANS_CLI` to use a specific CLI executable, or `PAPERFORGE_TRANS_PYTHON` to select Python. These overrides are for development; release bundles discover their adjacent CLI automatically (and set `PYTHONUTF8=1`; Windows console windows are hidden). The GUI also reads stdout JSONL events for progress, logs stderr, and loads previews/performance from output artifacts. Cancel requests graceful cancellation over stdin.
 
-The GUI invokes `python -m paperforge_trans.cli translate … --events`. Stdout JSONL events update progress and stage performance; `translation.json` supplies final `performance`, and `previews/page_*.png` populate the gallery. Stderr and non-JSON stdout are shown as logs. Cancel terminates the child process.
+Settings are stored in the user's config directory at `paperforge-trans/gui_settings.json` (`%APPDATA%` on Windows, `~/.config` on Linux, `~/Library/Application Support` on macOS); the translation API key and OCR token are session-only. Provider settings are passed through `PAPERFORGE_TRANS_API_KEY`, `PAPERFORGE_TRANS_BASE_URL`, `PAPERFORGE_TRANS_MODEL`, `PAPERFORGE_TRANS_OLLAMA_URL`, `PAPERFORGE_TRANS_OLLAMA_MODEL`, and `PAPERFORGE_TRANS_WORKERS`.
 
-If `--out` points at an existing output directory, its previews and performance metrics load at startup. Rune/egui/PaperForge frontend evaluation is in [`../docs/GUI_RUNE_EVAL.md`](../docs/GUI_RUNE_EVAL.md). A screenshot is at [`../docs/assets/gui.png`](../docs/assets/gui.png).
+If `--out` points at an existing output directory, previews and performance metrics load at startup. See [`../docs/GUI_RUNE_EVAL.md`](../docs/GUI_RUNE_EVAL.md) for the Rune evaluation and [`../docs/assets/gui.png`](../docs/assets/gui.png) for a screenshot.

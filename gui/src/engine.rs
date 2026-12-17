@@ -3,7 +3,9 @@ use crate::{
     settings::{AppSettings, Provider},
 };
 use std::{
+    ffi::{OsStr, OsString},
     io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -16,14 +18,28 @@ pub struct Runner {
 }
 impl Runner {
     pub fn start(settings: &AppSettings) -> std::io::Result<Self> {
-        let python = std::env::var_os("PAPERFORGE_TRANS_PYTHON").unwrap_or_else(|| "python".into());
-        let mut command = Command::new(python);
-        command.args(build_args(settings));
+        let executable = std::env::current_exe()?;
+        let (program, args) = cli_invocation(
+            &executable,
+            settings,
+            std::env::var_os("PAPERFORGE_TRANS_CLI").as_deref(),
+            std::env::var_os("PAPERFORGE_TRANS_PYTHON").as_deref(),
+        );
+        let mut command = Command::new(program);
+        command.args(args).env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUNBUFFERED", "1");
+        set_font_dir(&mut command, &executable);
         apply_env(&mut command, settings);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -62,6 +78,55 @@ impl Runner {
         self.cancel.clone()
     }
 }
+
+fn cli_invocation(
+    current_exe: &Path,
+    settings: &AppSettings,
+    cli_override: Option<&OsStr>,
+    python_override: Option<&OsStr>,
+) -> (OsString, Vec<String>) {
+    let mut args = build_args(settings);
+    args.drain(..2);
+    if let Some(cli) = cli_override.filter(|value| !value.is_empty()) {
+        return (cli.to_owned(), args);
+    }
+    let name = if cfg!(windows) {
+        "paperforge-trans-cli.exe"
+    } else {
+        "paperforge-trans-cli"
+    };
+    let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
+    for candidate in [parent.join(name), parent.join("paperforge-trans-cli").join(name)] {
+        if candidate.is_file() {
+            return (candidate.into_os_string(), args);
+        }
+    }
+    let python = python_override.unwrap_or_else(|| OsStr::new("python"));
+    args.splice(0..0, ["-m".to_owned(), "paperforge_trans.cli".to_owned()]);
+    (python.to_owned(), args)
+}
+
+fn set_font_dir(command: &mut Command, current_exe: &Path) {
+    if std::env::var_os("PAPERFORGE_TRANS_FONT_DIR").is_some() {
+        return;
+    }
+    let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
+    let adjacent = parent.join("fonts");
+    let app_resources = parent.parent().unwrap_or(parent).join("Resources").join("fonts");
+    let cli_name = if cfg!(windows) {
+        "paperforge-trans-cli.exe"
+    } else {
+        "paperforge-trans-cli"
+    };
+    let bundled_cli_fonts = parent.join(cli_name).join("fonts");
+    let path = [adjacent, app_resources, bundled_cli_fonts]
+        .into_iter()
+        .find(|path| path.is_dir());
+    if let Some(path) = path {
+        command.env("PAPERFORGE_TRANS_FONT_DIR", path);
+    }
+}
+
 
 pub fn build_args(s: &AppSettings) -> Vec<String> {
     let mut a = vec![
@@ -200,6 +265,34 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cli_override_is_used_directly_and_bundle_is_found() {
+        let dir = std::env::temp_dir().join(format!("pft-cli-{}", std::process::id()));
+        let bundle = dir.join("paperforge-trans-cli");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let bundled_cli = bundle.join(if cfg!(windows) { "paperforge-trans-cli.exe" } else { "paperforge-trans-cli" });
+        std::fs::write(&bundled_cli, []).unwrap();
+        let executable = dir.join("paperforge-trans");
+        let mut settings = AppSettings::default();
+        settings.pdf = "paper.pdf".into();
+        let (program, args) = cli_invocation(&executable, &settings, None, None);
+        assert_eq!(PathBuf::from(program), bundled_cli);
+        assert!(args.contains(&"paper.pdf".to_owned()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_cli_override_wins() {
+        let (program, args) = cli_invocation(
+            Path::new("unused"),
+            &AppSettings::default(),
+            Some(OsStr::new("custom-cli")),
+            None,
+        );
+        assert_eq!(program, OsStr::new("custom-cli"));
+        assert!(!args.starts_with(&["-m".into(), "paperforge_trans.cli".into()]));
+    }
+
     #[test]
     fn translation_api_is_passed_without_requiring_a_key() {
         let mut s = AppSettings::default();

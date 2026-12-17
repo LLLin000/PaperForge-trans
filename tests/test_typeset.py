@@ -4,9 +4,37 @@ from paperforge_trans.models import Frame, LayoutSkeleton, Rect, TranslationUnit
 from paperforge_trans.typeset import (
     ApproxMeasurer,
     fit_typeset,
+    resolve_font_path,
     typeset_units,
     wrap_text,
 )
+
+
+def test_bundled_font_directory_precedes_system_candidates(tmp_path, monkeypatch):
+    fonts = tmp_path / "fonts"
+    fonts.mkdir()
+    serif = fonts / "NotoSerifSC-VF.ttf"
+    serif.touch()
+    monkeypatch.setenv("PAPERFORGE_TRANS_FONT_DIR", str(fonts))
+    assert resolve_font_path() == serif
+
+
+def test_missing_bundled_font_directory_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPERFORGE_TRANS_FONT_DIR", str(tmp_path / "missing"))
+    from paperforge_trans.typeset import _bundled_font_dirs
+
+    assert tmp_path / "missing" not in _bundled_font_dirs()
+
+
+def test_latin_bundled_font_fallback(tmp_path, monkeypatch):
+    fonts = tmp_path / "fonts"
+    fonts.mkdir()
+    font = fonts / "DejaVuSans.ttf"
+    font.touch()
+    monkeypatch.setenv("PAPERFORGE_TRANS_FONT_DIR", str(fonts))
+    from paperforge_trans.typeset import _latin_candidates
+
+    assert _latin_candidates()[0] == font
 
 
 def _layout(frames: list[Frame], *, page_count: int = 1) -> LayoutSkeleton:

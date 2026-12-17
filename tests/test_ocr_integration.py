@@ -27,6 +27,7 @@ def test_ensure_bundle_delegates_to_paperforge_ocr(monkeypatch, tmp_path: Path) 
     def progress(event, payload):
         pass
     pdf, bundle = tmp_path / "source.pdf", tmp_path / "bundle"
+    pdf.write_bytes(b"%PDF- test")
     assert ocr.ensure_bundle(pdf, bundle, provider="mineru-api", provider_config={"x": 1}, progress=progress) is result
     assert calls["source"] == pdf and calls["bundle"] == bundle
     assert calls["provider"] == "mineru-api"
@@ -40,16 +41,18 @@ def test_ensure_bundle_delegates_to_paperforge_ocr(monkeypatch, tmp_path: Path) 
 
 
 def test_ensure_bundle_wraps_parse_errors_and_rejects_inconsistent_results(monkeypatch, tmp_path: Path) -> None:
+    pdf = tmp_path / "source.pdf"
+    pdf.write_bytes(b"%PDF- test")
     monkeypatch.setattr("paperforge_ocr.parse_document", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad PDF")))
     with pytest.raises(ocr.OcrError, match="bad PDF"):
-        ocr.ensure_bundle(tmp_path / "source.pdf", tmp_path / "bundle")
+        ocr.ensure_bundle(pdf, tmp_path / "bundle")
 
     monkeypatch.setattr(
         "paperforge_ocr.parse_document",
         lambda *args, **kwargs: SimpleNamespace(consistency=SimpleNamespace(passed=False, errors=["invalid page"])),
     )
     with pytest.raises(ocr.OcrError, match="invalid page"):
-        ocr.ensure_bundle(tmp_path / "source.pdf", tmp_path / "bundle")
+        ocr.ensure_bundle(pdf, tmp_path / "bundle")
 
 
 def test_transform_runs_ocr_and_records_first_stage(monkeypatch, tmp_path: Path) -> None:
@@ -66,6 +69,7 @@ def test_transform_runs_ocr_and_records_first_stage(monkeypatch, tmp_path: Path)
 
     monkeypatch.setattr("paperforge_trans.pipeline.ensure_bundle", ensure)
     events = []
+    (tmp_path / "source.pdf").write_bytes(b"%PDF- test")
     transformed = transform(
         TransformRequest(
             pdf_path=tmp_path / "source.pdf",

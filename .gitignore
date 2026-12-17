@@ -7,6 +7,7 @@ __pycache__/
 venv/
 build/
 dist/
+dist-desktop/
 .tmp_*/
 gui/target/
 **/target/

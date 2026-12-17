@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 from collections.abc import Sequence
@@ -13,7 +14,7 @@ from .bundle import load_bundle
 from .layout import build_layout
 from .pipeline import TransformRequest, load_glossary, transform
 from .translate import MockProvider, OllamaProvider, OpenAICompatProvider, WorkflowCancelled
-from .typeset import resolve_font_path
+from .typeset import font_source, resolve_font_path
 
 __version__ = "0.1.0"
 
@@ -72,6 +73,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_doctor = sub.add_parser("doctor", help="Check runtime prerequisites.")
     p_doctor.add_argument("--json", action="store_true")
+    p_doctor.add_argument(
+        "--ocr-provider", choices=("paddleocr", "mineru", "mineru-api"), default="paddleocr"
+    )
     p_doctor.set_defaults(func=_cmd_doctor)
     return parser
 
@@ -93,6 +97,12 @@ def _cmd_translate(args: argparse.Namespace) -> int:
 
         threading.Thread(target=read_cancel, daemon=True).start()
     glossary = load_glossary(args.glossary)
+    try:
+        workers = int(os.environ.get("PAPERFORGE_TRANS_WORKERS", "4"))
+    except ValueError as exc:
+        raise ValueError("PAPERFORGE_TRANS_WORKERS must be a positive integer") from exc
+    if workers < 1:
+        raise ValueError("PAPERFORGE_TRANS_WORKERS must be a positive integer")
     if args.provider == "mock":
         provider = MockProvider()
     elif args.provider == "ollama":
@@ -101,22 +111,28 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         provider = OpenAICompatProvider.from_env()
     preview_pages = None
     if args.preview_pages:
-        preview_pages = [int(x) for x in args.preview_pages.split(",") if x.strip()]
-    output_dir = Path(args.output)
+        try:
+            preview_pages = [int(x) for x in args.preview_pages.split(",")]
+            if not preview_pages or any(page < 1 for page in preview_pages):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("--preview-pages must be comma-separated positive page numbers") from exc
+    output_dir = Path(args.output).expanduser()
     request = TransformRequest(
-        pdf_path=Path(args.pdf),
-        bundle_dir=Path(args.bundle) if args.bundle else output_dir / "ocr_bundle",
+        pdf_path=Path(args.pdf).expanduser(),
+        bundle_dir=Path(args.bundle).expanduser() if args.bundle else output_dir / "ocr_bundle",
         output_dir=output_dir,
         source_lang=args.source_lang,
         target_lang=args.target_lang,
         provider=provider,
         glossary=glossary,
-        font_path=Path(args.font) if args.font else None,
+        font_path=Path(args.font).expanduser() if args.font else None,
         layout_only=bool(args.layout_only),
         preview=not args.no_preview,
         preview_pages=preview_pages,
         ocr_provider=args.ocr_provider,
         ocr_provider_config=args.ocr_config,
+        bundle_explicit=args.bundle is not None,
         cancel_event=cancel_event,
     )
     try:
@@ -197,21 +213,47 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     checks["pypdfium2"] = _probe_import("pypdfium2")
     checks["reportlab"] = _probe_import("reportlab")
     checks["pypdf"] = _probe_import("pypdf")
+    checks["requests"] = _probe_import("requests")
     font = resolve_font_path("zh")
     checks["font_zh"] = str(font) if font else None
+    checks["font_dir"] = str(font.parent) if font else None
+    checks["font_source"] = font_source(font)
+    ocr_provider = args.ocr_provider
+    ocr_token = (
+        os.environ.get("MINERU_API_KEY", "")
+        if ocr_provider == "mineru-api"
+        else os.environ.get("PADDLEOCR_ACCESS_TOKEN", os.environ.get("PADDLEOCR_API_TOKEN", ""))
+    )
+    base_url = os.environ.get("PAPERFORGE_TRANS_BASE_URL", "https://api.openai.com/v1")
+    local_endpoint = "127.0.0.1" in base_url or "localhost" in base_url
+    checks["ocr_provider"] = ocr_provider
+    checks["ocr_provider_ready"] = bool(ocr_provider == "mineru" or ocr_token)
+    checks["translation_endpoint"] = base_url
+    checks["translation_key_ready"] = bool(local_endpoint or os.environ.get("PAPERFORGE_TRANS_API_KEY") or os.environ.get("OPENAI_API_KEY"))
+    checks["output_writable"] = os.access(Path.cwd(), os.W_OK)
+    warnings = []
+    if not checks["ocr_provider_ready"]:
+        warnings.append(f"Set credentials/configuration for OCR provider {ocr_provider}.")
+    if not checks["translation_key_ready"]:
+        warnings.append("Set PAPERFORGE_TRANS_API_KEY for the configured remote translation endpoint.")
+    ready = bool(checks["ocr_provider_ready"] and checks["translation_key_ready"] and checks["output_writable"])
     ok = (
         bool(checks["paperforge_ocr"])
         and bool(checks["pypdfium2"])
         and bool(checks["reportlab"])
         and bool(checks["pypdf"])
+        and bool(checks["requests"])
         and bool(font)
     )
-    payload = {"ok": ok, "checks": checks}
+    payload = {"ok": ok, "ready_to_translate": ready, "warnings": warnings, "checks": checks}
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         for key, value in checks.items():
             print(f"{key}: {value}")
+        print(f"ready_to_translate: {ready}")
+        for warning in warnings:
+            print(f"warning: {warning}")
         print(f"ok: {ok}")
     return 0 if ok else 1
 
