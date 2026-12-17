@@ -14,6 +14,7 @@ from collections import Counter
 from .bundle import LoadedBundle
 from .models import (
     BODY_ROLES,
+    CAPTION_ROLES,
     Block,
     Frame,
     LayoutSkeleton,
@@ -154,7 +155,16 @@ def _split_runs(blocks: list[Block], gap_threshold: float) -> list[list[Block]]:
             runs.append([block])
             continue
         prev = runs[-1][-1]
-        if block.rect.y0 - prev.rect.y1 > gap_threshold:
+        prev_caption = prev.role in CAPTION_ROLES
+        block_caption = block.role in CAPTION_ROLES
+        caption_boundary = prev_caption != block_caption or (
+            prev_caption
+            and block_caption
+            and bool(prev.owner_id)
+            and bool(block.owner_id)
+            and prev.owner_id != block.owner_id
+        )
+        if block.rect.y0 - prev.rect.y1 > gap_threshold or caption_boundary:
             runs.append([block])
         else:
             runs[-1].append(block)

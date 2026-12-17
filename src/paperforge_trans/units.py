@@ -84,7 +84,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
         floats_by_page.setdefault(flt.page, []).append(flt.rect)
 
     units: list[TranslationUnit] = []
-    caption_owner_index: dict[tuple[int, str], int] = {}
+    caption_owner_index: dict[str, int] = {}
     open_footnote: dict[int, int] = {}
     for block in translated:
         kind = _unit_kind(block.role)
@@ -121,7 +121,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                     prev_unit.block_ids.append(block.block_id)
                     continue
         if kind == "caption" and block.owner_id:
-            owner_key = (block.page, block.owner_id)
+            owner_key = block.owner_id
             existing_idx = caption_owner_index.get(owner_key)
             if existing_idx is not None:
                 target = units[existing_idx]
@@ -178,7 +178,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
             )
         )
         if kind == "caption" and block.owner_id:
-            caption_owner_index[(block.page, block.owner_id)] = len(units) - 1
+            caption_owner_index[block.owner_id] = len(units) - 1
         if kind == "footnote":
             open_footnote[block.page] = len(units) - 1
     return units

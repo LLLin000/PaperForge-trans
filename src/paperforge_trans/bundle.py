@@ -20,7 +20,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .models import BODY_ROLES, FLOAT_ROLES, TRANSLATE_ROLES, Block, FloatRegion, Rect
+from .models import (
+    BODY_ROLES,
+    FLOAT_ROLES,
+    TRANSLATE_ROLES,
+    Block,
+    FloatRegion,
+    Rect,
+)
 
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _LIGATURES = {
@@ -329,6 +336,97 @@ def _median_span_size(row: dict[str, Any] | None) -> float | None:
     return float(statistics.median(sizes))
 
 
+def _read_json_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _float_metadata(
+    root: Path, resolved: dict[str, Any]
+) -> tuple[dict[str, tuple[str, int, str]], dict[str, str], set[str]]:
+    """Collect figure/table ownership metadata from resolved doc + inventories."""
+    float_assets: dict[str, tuple[str, int, str]] = {}
+    caption_owners: dict[str, str] = {}
+    inner_ids: set[str] = set()
+
+    def add_item(kind: str, item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        ident = str(item.get("figure_id") or item.get("table_id") or item.get("id") or "")
+        page = int(item.get("page") or 0)
+        label = str(item.get("caption_text") or item.get("caption") or "")[:80]
+        assets = list(item.get("asset_block_ids") or [])
+        captions = list(item.get("caption_block_ids") or [])
+        legend = item.get("legend_block_id")
+        if legend and legend not in captions:
+            captions.append(legend)
+        for bid in assets:
+            float_assets.setdefault(str(bid), (kind, page, label))
+        for bid in captions:
+            if ident:
+                caption_owners.setdefault(str(bid), ident)
+        for bid in item.get("inner_text_block_ids") or []:
+            inner_ids.add(str(bid))
+
+    for item in resolved.get("figures") or []:
+        add_item("figure", item)
+    for item in resolved.get("tables") or []:
+        add_item("table", item)
+
+    fig_inv = _read_json_file(root / "derived" / "figure_inventory.json")
+    for item in fig_inv.get("matched_figures") or []:
+        add_item("figure", item)
+    tbl_inv = _read_json_file(root / "derived" / "table_inventory.json")
+    for item in tbl_inv.get("tables") or []:
+        add_item("table", item)
+    return float_assets, caption_owners, inner_ids
+
+
+def _structure_levels(root: Path) -> dict[str, int]:
+    data = _read_json_file(root / "exports" / "structure-tree.json")
+    levels: dict[str, int] = {}
+
+    def walk(nodes: Any) -> None:
+        if not isinstance(nodes, list):
+            return
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            bid = str(node.get("block_id") or "")
+            if ":" in bid:
+                bid = bid.rsplit(":", 1)[-1]
+            level = node.get("level")
+            if bid and isinstance(level, int) and level > 0:
+                levels.setdefault(bid, level)
+            walk(node.get("children"))
+
+    walk(data.get("nodes"))
+    return levels
+
+
+def _quality_warnings(root: Path) -> list[str]:
+    readiness = _read_json_file(root / "quality" / "readiness.json")
+    warnings: list[str] = []
+    user = readiness.get("user_readiness")
+    if isinstance(user, dict):
+        status = str(user.get("status") or "")
+        if status and status.lower() not in ("green", "ok"):
+            score = user.get("score")
+            warnings.append(f"OCR readiness status is {status}" + (f" (score {score})" if score is not None else ""))
+    recommended = readiness.get("recommended_use")
+    if isinstance(recommended, dict):
+        for use, gate in recommended.items():
+            if isinstance(gate, dict) and str(gate.get("status") or "ok").lower() not in ("ok", "green"):
+                reasons = ", ".join(str(r) for r in (gate.get("reasons") or []))
+                warnings.append(f"OCR readiness gate '{use}' is {gate.get('status')}" + (f": {reasons}" if reasons else ""))
+    return warnings
+
+
 def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -> LoadedBundle:
     """Load a PaperForge-ocr DocumentBundle into typed blocks + float regions."""
     root = Path(bundle_dir)
@@ -396,6 +494,9 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         ]
 
     doc_id = str(resolved.get("doc_id") or _manifest_doc_id(root) or root.name)
+    float_assets, caption_owners, inner_text_ids = _float_metadata(root, resolved)
+    structure_levels = _structure_levels(root)
+    warnings.extend(_quality_warnings(root))
 
     # Ensure page sizes for every referenced page.
     max_page = max(
@@ -482,6 +583,8 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         heading_level = raw.get("heading_level")
         if heading_level is None and row:
             heading_level = row.get("heading_level")
+        if heading_level is None and block_id in structure_levels:
+            heading_level = structure_levels[block_id]
         zone = str(raw.get("zone") or (row or {}).get("zone") or "")
         reading_order = raw.get("reading_order")
         if reading_order is None and row:
@@ -538,9 +641,18 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                     f"from L2 evidence ({len(text)} chars, {span_lines} spans)"
                 )
 
+        if block_id in inner_text_ids and role not in FLOAT_ROLES and role not in ("figure_caption", "table_caption"):
+            role = "figure_inner_text"
+            warnings.append(f"block {block_id}: protected as figure_inner_text by OCR metadata")
+        owner_id = str(
+            raw.get("owner_id")
+            or (row or {}).get("owner_id")
+            or caption_owners.get(block_id)
+            or ""
+        )
         blocks.append(
             Block(
-                owner_id=str(raw.get("owner_id") or (row or {}).get("owner_id") or ""),
+                owner_id=owner_id,
                 block_id=block_id,
                 page=page,
                 role=role,
@@ -628,6 +740,27 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                         label=str(fig.get("caption_text") or "")[:80],
                     )
                 )
+
+    existing_float_ids = {f.float_id for f in floats}
+    by_id = {b.block_id: b for b in blocks}
+    for bid, (kind, page, label) in float_assets.items():
+        if bid in existing_float_ids:
+            continue
+        match = by_id.get(bid)
+        if match is None:
+            continue
+        if any(f.kind == kind and f.rect.intersection(match.rect) for f in floats):
+            continue
+        floats.append(
+            FloatRegion(
+                float_id=bid,
+                kind=kind,
+                page=page or match.page,
+                rect=match.rect,
+                label=label,
+            )
+        )
+        existing_float_ids.add(bid)
 
     return LoadedBundle(
         doc_id=doc_id,
