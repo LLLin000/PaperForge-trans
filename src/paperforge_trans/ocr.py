@@ -22,8 +22,10 @@ def ensure_bundle(
     provider: str = "paddleocr",
     provider_config: dict[str, object] | None = None,
     progress: Callable[[str, dict[str, object]], None] | None = None,
+    cancel_event: Any = None,
 ) -> Any:
     from paperforge_ocr import EngineOptions, parse_document
+    from paperforge_ocr.providers.base import ProviderCancelled
 
     try:
         result = parse_document(
@@ -39,7 +41,12 @@ def ensure_bundle(
                 export_markdown=True,
             ),
             progress=progress,
+            cancel_event=cancel_event,
         )
+    except ProviderCancelled as exc:
+        from .translate import WorkflowCancelled
+
+        raise WorkflowCancelled("OCR cancelled") from exc
     except Exception as exc:
         raise OcrError(f"PaperForge-ocr failed to parse {pdf_path}: {exc}") from exc
 

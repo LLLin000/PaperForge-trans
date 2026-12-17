@@ -3,8 +3,8 @@ use crate::{
     settings::{AppSettings, Provider},
 };
 use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::Duration,
@@ -20,8 +20,12 @@ impl Runner {
         let mut command = Command::new(python);
         command.args(build_args(settings));
         apply_env(&mut command, settings);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = command.spawn()?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (tx, events) = mpsc::channel();
@@ -48,7 +52,7 @@ impl Runner {
                 }
             });
         }
-        thread::spawn(move || supervise(&mut child, cancel_rx, tx));
+        thread::spawn(move || supervise(&mut child, stdin, cancel_rx, tx));
         Ok(Self {
             events,
             cancel: cancel_tx,
@@ -76,6 +80,7 @@ pub fn build_args(s: &AppSettings) -> Vec<String> {
         "--ocr-provider".into(),
         s.ocr_provider.clone(),
         "--events".into(),
+        "--cancel-stdin".into(),
     ];
     for (flag, value) in [
         ("--font", &s.font),
@@ -125,6 +130,9 @@ fn apply_env(command: &mut Command, s: &AppSettings) {
 }
 pub fn parse_stdout_line(line: &str) -> UiEvent {
     match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(value) if value.get("event").and_then(|e| e.as_str()) == Some("cancelled") => {
+            UiEvent::Cancelled
+        }
         Ok(value) if value.get("event").and_then(|e| e.as_str()).is_some() => {
             UiEvent::Progress(value)
         }
@@ -138,13 +146,35 @@ pub fn parse_stdout_line(line: &str) -> UiEvent {
         }
     }
 }
-fn supervise(child: &mut Child, cancel: Receiver<()>, tx: Sender<UiEvent>) {
+fn supervise(
+    child: &mut Child,
+    mut stdin: Option<ChildStdin>,
+    cancel: Receiver<()>,
+    tx: Sender<UiEvent>,
+) {
     loop {
         if cancel.recv_timeout(Duration::from_millis(80)).is_ok() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = tx.send(UiEvent::Cancelled);
-            return;
+            if let Some(input) = stdin.as_mut() {
+                let _ = input.write_all(b"cancel\n").and_then(|_| input.flush());
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        let _ = tx.send(UiEvent::Cancelled);
+                        return;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = tx.send(UiEvent::Cancelled);
+                        return;
+                    }
+                }
+            }
         }
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -193,6 +223,7 @@ mod tests {
         let a = build_args(&s);
         assert!(a.windows(2).any(|x| x == ["--preview-pages", "1,2"]));
         assert!(a.contains(&"--events".into()));
+        assert!(a.contains(&"--cancel-stdin".into()));
         assert!(a.windows(2).any(|x| x == ["--ocr-provider", "paddleocr"]));
         assert!(!a.contains(&"--bundle".into()));
         assert!(a.contains(&"--layout-only".into()));
@@ -201,10 +232,39 @@ mod tests {
             UiEvent::Progress(_)
         ));
         assert!(matches!(
+            parse_stdout_line(r#"{"event":"cancelled"}"#),
+            UiEvent::Cancelled
+        ));
+        assert!(matches!(
             parse_stdout_line("ordinary output"),
             UiEvent::Log(_)
         ));
     }
+    #[test]
+    fn cancellation_is_written_to_child_stdin() {
+        let python =
+            std::env::var_os("PAPERFORGE_TRANS_PYTHON").unwrap_or_else(|| "python".into());
+        let mut child = Command::new(python)
+            .args([
+                "-c",
+                "import sys; sys.exit(0 if sys.stdin.readline().strip() == 'cancel' else 2)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        cancel_tx.send(()).unwrap();
+
+        supervise(&mut child, stdin, cancel_rx, events_tx);
+
+        assert!(matches!(events_rx.try_recv(), Ok(UiEvent::Cancelled)));
+        assert!(child.try_wait().unwrap().unwrap().success());
+    }
+
     #[test]
     fn effect_summary_is_selected_by_stage() {
         let value = serde_json::json!({"tasks":2,"provider_calls":1,"math_tokens":3,"noise":99});

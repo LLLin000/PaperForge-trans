@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -33,6 +34,15 @@ LANG_NAMES = {
 
 class TranslationError(RuntimeError):
     """Raised when a provider cannot return a translation."""
+
+class WorkflowCancelled(RuntimeError):
+    """Raised when the translation workflow is cancelled."""
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise WorkflowCancelled("translation cancelled")
+
 
 
 class TranslationProvider(ABC):
@@ -338,7 +348,12 @@ class OpenAICompatProvider(TranslationProvider):
             headers=headers,
             method="POST",
         )
-        data = _request_json(req, timeout=self.timeout, provider="provider")
+        data = _request_json(
+            req,
+            timeout=self.timeout,
+            provider="provider",
+            cancel_event=getattr(self, "cancel_event", None),
+        )
         try:
             choice = data["choices"][0]
             message = choice["message"]
@@ -391,7 +406,11 @@ def _retry_after(value: str | None) -> float | None:
 
 
 def _request_json(
-    req: urllib.request.Request, *, timeout: float, provider: str
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    provider: str,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, object]:
     import random
     import time
@@ -399,6 +418,7 @@ def _request_json(
     retries = max(0, int(os.environ.get("PAPERFORGE_TRANS_MAX_RETRIES", "4")))
     backoff = max(0.0, float(os.environ.get("PAPERFORGE_TRANS_RETRY_BACKOFF", "1.0")))
     for attempt in range(retries + 1):
+        _check_cancel(cancel_event)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 result = json.loads(resp.read().decode("utf-8"))
@@ -416,7 +436,11 @@ def _request_json(
             delay = None
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise TranslationError(f"unexpected {provider} response: {exc}") from exc
-        time.sleep(delay if delay is not None else backoff * (2**attempt) + random.uniform(0, backoff))
+        wait = delay if delay is not None else backoff * (2**attempt) + random.uniform(0, backoff)
+        if cancel_event is None:
+            time.sleep(wait)
+        elif cancel_event.wait(wait):
+            raise WorkflowCancelled("translation cancelled")
     raise AssertionError("unreachable")
 
 
@@ -604,6 +628,49 @@ def _parse_batch(raw: str, expected: int) -> list[str] | None:
     return None
 
 
+def _split_long_text(text: str, limit: int) -> list[str]:
+    """Split at paragraph/sentence boundaries when possible, never inside math tokens."""
+    math_spans = list(re.finditer(r"⟦MATH\d+⟧", text))
+    chunks: list[str] = []
+    start = 0
+    token_index = 0
+    while start < len(text):
+        while token_index < len(math_spans) and math_spans[token_index].end() <= start:
+            token_index += 1
+        end = min(len(text), start + limit)
+        if end == len(text):
+            chunks.append(text[start:])
+            break
+        if token_index < len(math_spans):
+            token = math_spans[token_index]
+            if token.start() < end < token.end():
+                end = token.start() if token.start() > start else token.end()
+        segment = text[start:end]
+        paragraph = max(segment.rfind("\n"), segment.rfind("\r"))
+        sentence = max(segment.rfind(mark) for mark in ".!?。！？；;")
+        whitespace = max(segment.rfind(" "), segment.rfind("\t"))
+        boundary = paragraph if paragraph >= 0 else sentence if sentence >= 0 else whitespace
+        if boundary >= 0:
+            end = start + boundary + 1
+        chunks.append(text[start:end])
+        start = end
+    return chunks
+
+
+def _join_translations(
+    parts: Sequence[str], source_chunks: Sequence[str], target_lang: str
+) -> str:
+    joined: list[str] = []
+    for index, part in enumerate(parts):
+        joined.append(part)
+        if index + 1 < len(parts):
+            if source_chunks[index].endswith(("\n", "\r")):
+                joined.append("\n")
+            elif not _is_zh_target(target_lang):
+                joined.append(" ")
+    return "".join(joined)
+
+
 def _needs_retranslate(source: str, target: str, target_lang: str) -> bool:
     """Detect outputs the model left in English when the target is Chinese."""
     if not _is_zh_target(target_lang):
@@ -627,13 +694,18 @@ def translate_units(
     cache: TranslationCache | None = None,
     progress: Callable[[str, dict[str, object]], None] | None = None,
     stats: dict[str, object] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[TranslationUnit]:
     """Translate units with role prompts, paragraph chunks, math protection, retries."""
+    _check_cancel(cancel_event)
+    if cancel_event is not None and isinstance(provider, OpenAICompatProvider):
+        provider.cancel_event = cancel_event
     glossary = glossary or {}
     originals = list(units)
     work_units: list[TranslationUnit] = []
     tokens_by_uid: dict[str, list[str]] = {}
     for unit in originals:
+        _check_cancel(cancel_event)
         protected, tokens = protect_math(unit.text)
         tokens_by_uid[unit.unit_id] = tokens
         work = replace(unit, text=protected, target_text="")
@@ -645,6 +717,7 @@ def translate_units(
     single_key_by_uid: dict[str, str] = {}
     batch_uids: set[str] = set()
     for task in tasks:
+        _check_cancel(cancel_event)
         if cache is not None:
             task.cache_key = cache.key(
                 provider.name, source_lang, target_lang, glossary, task.probe
@@ -685,6 +758,7 @@ def translate_units(
             )
 
         def run_task(task: _TranslationTask) -> tuple[list[str], str | None, bool]:
+            _check_cancel(cancel_event)
             if task.batch:
                 raw = provider.translate(
                     [task.probe],
@@ -692,6 +766,7 @@ def translate_units(
                     target_lang=target_lang,
                     glossary=glossary,
                 )[0]
+                _check_cancel(cancel_event)
                 parts = _parse_batch(raw, len(task.units))
                 if parts is not None:
                     cleaned = [
@@ -699,12 +774,14 @@ def translate_units(
                         for part, member in zip(parts, task.units, strict=True)
                     ]
                     return cleaned, raw, False
+                _check_cancel(cancel_event)
                 parts = provider.translate(
                     task.units,
                     source_lang=source_lang,
                     target_lang=target_lang,
                     glossary=glossary,
                 )
+                _check_cancel(cancel_event)
                 if len(parts) != len(task.units):
                     raise TranslationError(
                         f"provider returned {len(parts)} translations for "
@@ -715,12 +792,30 @@ def translate_units(
                     for part, member in zip(parts, task.units, strict=True)
                 ]
                 return cleaned, None, True
+            limit = max(1, int(os.environ.get("PAPERFORGE_TRANS_MAX_UNIT_CHARS", "6000")))
+            if len(task.probe.text) > limit:
+                chunks = _split_long_text(task.probe.text, limit)
+                translated: list[str] = []
+                for chunk in chunks:
+                    _check_cancel(cancel_event)
+                    chunk_unit = replace(task.probe, text=chunk)
+                    result = provider.translate(
+                        [chunk_unit],
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        glossary=glossary,
+                    )[0]
+                    _check_cancel(cancel_event)
+                    translated.append(_clean_unit_output(result, source_text=chunk))
+                joined = _join_translations(translated, chunks, target_lang)
+                return [joined], joined, False
             raw = provider.translate(
                 [task.probe],
                 source_lang=source_lang,
                 target_lang=target_lang,
                 glossary=glossary,
             )[0]
+            _check_cancel(cancel_event)
             cleaned = _clean_unit_output(raw, source_text=task.probe.text)
             return [cleaned], cleaned, False
 
@@ -764,6 +859,7 @@ def translate_units(
                     complete(futures[future], future.result())
         else:
             for task in pending:
+                _check_cancel(cancel_event)
                 complete(task, run_task(task))
         if progress:
             progress("translate_done", {"count": sum(len(t.units) for t in pending)})
@@ -771,9 +867,11 @@ def translate_units(
     retranslated = 0
 
     for work in work_units:
+        _check_cancel(cancel_event)
         target = work.target_text or ""
         if not _needs_retranslate(work.text, target, target_lang):
             continue
+        _check_cancel(cancel_event)
         generic = replace(work, kind="paragraph", role="body_paragraph", context="")
         raw = provider.translate(
             [generic],
@@ -781,6 +879,7 @@ def translate_units(
             target_lang=target_lang,
             glossary=glossary,
         )[0]
+        _check_cancel(cancel_event)
         cleaned = _clean_unit_output(raw, source_text=work.text)
         if not _needs_retranslate(work.text, cleaned, target_lang):
             work.target_text = cleaned

@@ -176,6 +176,7 @@ PDF → PaperForge-ocr OCR → <output>/ocr_bundle（L1/L2/L4）→ PaperForge-t
 | 图表/公式（`figure_asset`/`table_asset`/`formula`） | 永不送翻译、永不遮盖：公式和图表保持原 PDF 矢量和位置，作为版式障碍物；unknown 但含典型公式算子的短块提升为 `formula` |
 
 - **提示注入防护**：标题/小标题没有 `<sup>/<sub>` 时不提标签，避免模型幻觉出 `<sup>1</sup>`；有标签才追加保留指令；输出再按源文清理泄漏的 `<p>`、上下文回显与幻觉标签。
+- **超长单元与取消**：超过 `PAPERFORGE_TRANS_MAX_UNIT_CHARS`（默认 6000）的单元在段落/句读边界切分，保护公式占位符后拼回；CLI `--cancel-stdin` 触发取消事件，OCR 轮询与翻译重试会尽快中断，已完成任务缓存已落盘，退出码 130 并发 `cancelled` 事件。
 - **并行与容错**：批任务通过 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS`，默认 4）；单个请求对网络错误与 408/409/425/429/5xx 做指数退避（优先 `Retry-After`），401/403/400 等客户端错误直接报错；每完成一个任务立即原子保存缓存，失败或取消后已完成的段落可复用；输出被 `finish_reason=length` 截断时明确报错，不静默丢内容。
 - **统一翻译 API**：不区分“本地”和“云端”两套客户端；统一走 OpenAI 兼容 `/chat/completions`。本地 Ollama 使用 `http://127.0.0.1:11434/v1`、可留空 API Key；云端只填地址、模型和 Key。CLI 的 `--provider ollama` 是兼容别名（映射到同一客户端）；GUI 设置页只展示 API 地址 / 模型 / API Key（可选）。实测本机 Ollama `hy-mt2-translate:latest` 经 `/v1/chat/completions` 无 Key 可用。
 

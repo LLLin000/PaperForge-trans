@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 
 from .bundle import load_bundle
 from .layout import build_layout
 from .pipeline import TransformRequest, load_glossary, transform
-from .translate import MockProvider, OllamaProvider, OpenAICompatProvider
+from .translate import MockProvider, OllamaProvider, OpenAICompatProvider, WorkflowCancelled
 from .typeset import resolve_font_path
 
 __version__ = "0.1.0"
@@ -60,6 +61,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-preview", action="store_true", help="Skip PNG preview rendering.")
     p_run.add_argument("--preview-pages", default=None, help="Comma-separated preview page numbers (e.g. 1,2).")
     p_run.add_argument("--events", action="store_true", help="Emit JSONL progress events on stdout.")
+    p_run.add_argument("--cancel-stdin", action="store_true", help="Read cancel/stop/q from stdin.")
     p_run.set_defaults(func=_cmd_translate)
 
     p_inspect = sub.add_parser("inspect", help="Inspect bundle layout skeleton inference.")
@@ -81,6 +83,15 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         if events_enabled:
             print(json.dumps({"event": event, **payload}, ensure_ascii=False), flush=True)
 
+    cancel_event = threading.Event()
+    if args.cancel_stdin:
+        def read_cancel() -> None:
+            for line in sys.stdin:
+                if line.strip().lower() in {"cancel", "stop", "q"}:
+                    cancel_event.set()
+                    return
+
+        threading.Thread(target=read_cancel, daemon=True).start()
     glossary = load_glossary(args.glossary)
     if args.provider == "mock":
         provider = MockProvider()
@@ -106,8 +117,16 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         preview_pages=preview_pages,
         ocr_provider=args.ocr_provider,
         ocr_provider_config=args.ocr_config,
+        cancel_event=cancel_event,
     )
-    result = transform(request, progress=progress)
+    try:
+        result = transform(request, progress=progress)
+    except WorkflowCancelled:
+        if events_enabled:
+            print(json.dumps({"event": "cancelled"}), flush=True)
+        else:
+            print("cancelled", file=sys.stderr)
+        return 130
     if not events_enabled:
         pdf_info = str(result.translated_pdf) if result.translated_pdf else "(layout-only)"
         print(

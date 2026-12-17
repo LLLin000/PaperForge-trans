@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
@@ -18,6 +19,7 @@ from .translate import (
     OpenAICompatProvider,
     TranslationCache,
     TranslationProvider,
+    WorkflowCancelled,
     translate_units,
 )
 from .typeset import (
@@ -52,6 +54,7 @@ class TransformRequest:
     preview_pages: Sequence[int] | None = None
     ocr_provider: str | None = None
     ocr_provider_config: dict[str, object] | None = None
+    cancel_event: threading.Event | None = None
 
 
 @dataclass(slots=True)
@@ -135,6 +138,11 @@ def transform(
         if progress:
             progress(event, payload)
 
+    def check_cancel() -> None:
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            raise WorkflowCancelled("translation cancelled")
+
+    check_cancel()
     pdf_path = Path(request.pdf_path)
     bundle_dir = Path(request.bundle_dir)
     output_dir = Path(request.output_dir)
@@ -156,6 +164,7 @@ def transform(
             raise RuntimeError(
                 "OCR bundle is missing; set TransformRequest.ocr_provider to parse the PDF."
             )
+        check_cancel()
         emit("ocr_start", {"provider": provider_name, "bundle_dir": str(bundle_dir)})
         started = time.perf_counter()
 
@@ -169,6 +178,7 @@ def transform(
             provider=provider_name,
             provider_config=request.ocr_provider_config,
             progress=ocr_progress,
+            cancel_event=request.cancel_event,
         )
         effect = ocr_effect(result, provider=provider_name, bundle_dir=bundle_dir)
         duration = finish_stage("ocr", started, effect)
@@ -181,6 +191,7 @@ def transform(
             blocks=effect["blocks"],
         )
 
+    check_cancel()
     started = time.perf_counter()
     bundle = load_bundle(bundle_dir, pdf_path=pdf_path)
     finish_stage(
@@ -194,6 +205,7 @@ def transform(
         },
     )
 
+    check_cancel()
     started = time.perf_counter()
     layout = build_layout(bundle)
     duration = finish_stage(
@@ -220,6 +232,7 @@ def transform(
         warnings=len(layout.warnings),
     )
 
+    check_cancel()
     started = time.perf_counter()
     units = build_units(layout)
     finish_stage(
@@ -233,6 +246,7 @@ def transform(
         },
     )
 
+    check_cancel()
     started = time.perf_counter()
     provider = request.provider or OpenAICompatProvider.from_env()
     cache = TranslationCache(output_dir / ".translation_cache.json")
@@ -246,6 +260,7 @@ def transform(
         cache=cache,
         progress=progress,
         stats=translate_stats,
+        cancel_event=request.cancel_event,
     )
     source_chars = sum(len(u.text) for u in units)
     target_chars = sum(len(u.target_text) for u in units)
@@ -268,6 +283,7 @@ def transform(
     duration = finish_stage("translate", started, translate_effect)
     emit_stage("translated", duration, translate_effect, units=len(units), provider=provider.name)
 
+    check_cancel()
     started = time.perf_counter()
     typography: Typography | None = None
     measurer: Measurer = request.measurer or ApproxMeasurer()
@@ -295,6 +311,7 @@ def transform(
         },
     )
 
+    check_cancel()
     started = time.perf_counter()
     cjk_target = request.target_lang.lower().split("-")[0] in ("zh", "ja", "ko")
     typeset = fit_typeset(units, layout, measurer, cjk=cjk_target)
@@ -337,6 +354,7 @@ def transform(
     translated_pdf: Path | None = None
     preview_paths: list[Path] = []
     if not request.layout_only:
+        check_cancel()
         if typography is None:
             typography = resolve_typography(request.target_lang, request.font_path)
         if typography is None:
@@ -358,6 +376,7 @@ def transform(
         duration = finish_stage("compose", started, compose_effect)
         emit_stage("composed", duration, compose_effect, pdf=str(translated_pdf))
         if request.preview:
+            check_cancel()
             started = time.perf_counter()
             preview_dir = output_dir / "previews"
             pages = request.preview_pages
@@ -373,6 +392,7 @@ def transform(
             duration = finish_stage("preview", started, preview_effect)
             emit_stage("previews_done", duration, preview_effect)
 
+    check_cancel()
     total_ms = int(round((time.perf_counter() - total_start) * 1000))
     performance: dict[str, object] = {"total_ms": total_ms, "stages": stages}
     payload = _build_translation_payload(

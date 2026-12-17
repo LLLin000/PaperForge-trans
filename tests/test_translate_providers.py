@@ -12,6 +12,7 @@ from paperforge_trans.translate import (
     OpenAICompatProvider,
     TranslationCache,
     TranslationError,
+    WorkflowCancelled,
     translate_units,
 )
 
@@ -33,6 +34,84 @@ class Response(io.BytesIO):
 
     def __exit__(self, *args):
         return False
+
+
+def test_long_single_unit_splits_and_joins_translations(monkeypatch):
+    monkeypatch.setenv("PAPERFORGE_TRANS_MAX_UNIT_CHARS", "18")
+
+    class RecordingProvider:
+        name = "recording"
+
+        def __init__(self):
+            self.calls = []
+
+        def translate(self, units, **kwargs):
+            self.calls.append(units[0].text)
+            return ["中文"]
+
+    provider = RecordingProvider()
+    source = unit("First sentence. Second sentence. Third sentence.")
+    translate_units([source], provider, source_lang="en", target_lang="zh", glossary={})
+    assert len(provider.calls) > 1
+    assert all(len(part) <= 18 for part in provider.calls)
+    assert source.target_text == "中文" * len(provider.calls)
+
+
+def test_short_single_unit_is_not_split(monkeypatch):
+    monkeypatch.setenv("PAPERFORGE_TRANS_MAX_UNIT_CHARS", "100")
+
+    class RecordingProvider:
+        name = "recording"
+
+        def __init__(self):
+            self.calls = []
+
+        def translate(self, units, **kwargs):
+            self.calls.append(units[0].text)
+            return ["中文"]
+
+    provider = RecordingProvider()
+    source = unit("Short source.")
+    translate_units([source], provider, source_lang="en", target_lang="zh", glossary={})
+    assert provider.calls == ["Short source."]
+
+
+def test_translation_chunk_join_spacing_is_deterministic(monkeypatch):
+    monkeypatch.setenv("PAPERFORGE_TRANS_MAX_UNIT_CHARS", "10")
+
+    class RecordingProvider:
+        name = "recording"
+
+        def __init__(self):
+            self.calls = 0
+
+        def translate(self, units, **kwargs):
+            self.calls += 1
+            return [f"part{self.calls}"]
+
+    provider = RecordingProvider()
+    source = unit("First. Second.\nThird.")
+    translate_units([source], provider, source_lang="en", target_lang="en", glossary={})
+    assert source.target_text == "part1 part2\npart3"
+
+
+def test_cancelled_translation_does_not_call_provider():
+    class RecordingProvider:
+        name = "recording"
+
+        def translate(self, units, **kwargs):
+            raise AssertionError("cancelled work reached provider")
+
+    event = threading.Event()
+    event.set()
+    with pytest.raises(WorkflowCancelled):
+        translate_units(
+            [unit("source")],
+            RecordingProvider(),
+            source_lang="en",
+            target_lang="zh",
+            cancel_event=event,
+        )
 
 
 def test_openai_compat_allows_blank_key_and_parses_content_parts(monkeypatch):

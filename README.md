@@ -89,7 +89,7 @@ python -m pytest -q
 
 测试覆盖：分栏推断（含杂散窄块）、图障碍切帧、CJK 避头尾断行、双流隔离（正文溢出不吃图注帧）、缩字适配、续页、L2 span 上标/ligature/软连字符拼接、端到端合成。
 
-OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.6`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 3.x legacy payload / 4.x Python SDK 或 CLI 适配）和 `mineru-api`（MinerU 云端精准 API v4，读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；托管处理会将 PDF 上传到服务端。MinerU 本地/云端限制取决于安装版本/API 配额。GUI 密钥仅在当前会话中传给子进程；环境变量也可预先设置。配置细节见 [PaperForge-ocr provider research](../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.6`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 3.x legacy payload / 4.x Python SDK 或 legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1 API，端点不可用时回退 v4；读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；托管处理会将 PDF 上传到服务端。MinerU 本地/云端限制取决于安装版本/API 配额。GUI 密钥仅在当前会话中传给子进程；环境变量也可预先设置。配置细节见 [PaperForge-ocr provider research](../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
 ## 已知限制
 
 - 阶段 1 用白色遮罩覆盖原文字而非删除内容流，原英文仍可能被文本抽取搜到；阶段 2 可在合并前做 pypdf 内容流文本移除。
