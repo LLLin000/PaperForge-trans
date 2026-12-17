@@ -1,12 +1,13 @@
+use crate::model::RecentProject;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
-    #[default]
-    Openai,
     Ollama,
+    Openai,
+    #[default]
     Mock,
 }
 impl Provider {
@@ -23,8 +24,10 @@ impl Provider {
 #[serde(default)]
 pub struct AppSettings {
     pub pdf: String,
-    pub bundle: String,
     pub output: String,
+    pub ocr_provider: String,
+    #[serde(skip)]
+    pub ocr_token: String,
     pub source_lang: String,
     pub target_lang: String,
     pub provider: Provider,
@@ -41,17 +44,20 @@ pub struct AppSettings {
     pub no_preview: bool,
     pub workers: u32,
     pub theme_dark: bool,
-    pub recent: Vec<crate::model::RecentProject>,
+    pub recent: Vec<RecentProject>,
+    #[serde(skip)]
+    pub output_auto: bool,
 }
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             pdf: String::new(),
-            bundle: String::new(),
             output: String::new(),
+            ocr_provider: "paddleocr".into(),
+            ocr_token: String::new(),
             source_lang: "en".into(),
             target_lang: "zh".into(),
-            provider: Provider::Openai,
+            provider: Provider::Ollama,
             model: "gpt-4o-mini".into(),
             base_url: "https://api.openai.com/v1".into(),
             ollama_url: "http://127.0.0.1:11434".into(),
@@ -65,6 +71,7 @@ impl Default for AppSettings {
             workers: 4,
             theme_dark: false,
             recent: Vec::new(),
+            output_auto: true,
         }
     }
 }
@@ -77,12 +84,42 @@ impl AppSettings {
         Some(base.join("paperforge-trans").join("gui_settings.json"))
     }
     pub fn load() -> Self {
-        Self::config_path()
+        let mut s: Self = Self::config_path()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        s.output_auto = s.output.trim().is_empty();
+        if !matches!(s.ocr_provider.as_str(), "paddleocr" | "mineru" | "mineru-api") {
+            s.ocr_provider = "paddleocr".into();
+        }
+        s.prefill_ocr_token();
+        s
+    }
+    pub fn prefill_ocr_token(&mut self) {
+        if self.ocr_token.is_empty() {
+            self.ocr_token = match self.ocr_provider.as_str() {
+                "mineru-api" => std::env::var("MINERU_API_KEY").unwrap_or_default(),
+                _ => std::env::var("PADDLEOCR_ACCESS_TOKEN")
+                    .or_else(|_| std::env::var("PADDLEOCR_API_TOKEN"))
+                    .unwrap_or_default(),
+            };
+        }
+    }
+    pub fn set_ocr_provider(&mut self, provider: &str) {
+        if matches!(provider, "paddleocr" | "mineru" | "mineru-api") {
+            self.ocr_provider = provider.into();
+            self.prefill_ocr_token();
+        }
     }
     pub fn save(&self) -> std::io::Result<()> {
+        if std::env::args().any(|a| {
+            matches!(
+                a.as_str(),
+                "--snap" | "--tree" | "--script" | "--scene" | "--frames" | "--strip"
+            )
+        }) {
+            return Ok(());
+        }
         let Some(path) = Self::config_path() else {
             return Ok(());
         };
@@ -92,14 +129,47 @@ impl AppSettings {
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, bytes)
     }
-    pub fn apply_args(&mut self, args: impl IntoIterator<Item = String>) {
-        let mut it = args.into_iter();
+    pub fn apply_host_args(&mut self, args: &mut Vec<String>) {
+        let mut kept = Vec::new();
+        let mut it = std::mem::take(args).into_iter();
         while let Some(flag) = it.next() {
-            let Some(value) = it.next() else { break };
+            let next = it.next();
+            let known = matches!(
+                flag.as_str(),
+                "--pdf"
+                    | "--out"
+                    | "--output"
+                    | "--provider"
+                    | "--ocr-provider"
+                    | "--from"
+                    | "--to"
+                    | "--font"
+                    | "--glossary"
+                    | "--workers"
+                    | "--theme-dark"
+            );
+            if !known {
+                kept.push(flag);
+                if let Some(v) = next {
+                    kept.push(v);
+                }
+                continue;
+            }
+            if flag == "--theme-dark" {
+                self.theme_dark = true;
+                continue;
+            }
+            let Some(value) = next else { break };
             match flag.as_str() {
-                "--pdf" => self.pdf = value,
-                "--bundle" => self.bundle = value,
-                "--out" | "--output" => self.output = value,
+                "--pdf" => {
+                    self.pdf = value;
+                    self.output_auto = true;
+                }
+                "--ocr-provider" => self.set_ocr_provider(&value),
+                "--out" | "--output" => {
+                    self.output = value;
+                    self.output_auto = false;
+                }
                 "--provider" => {
                     self.provider = match value.as_str() {
                         "ollama" => Provider::Ollama,
@@ -109,50 +179,194 @@ impl AppSettings {
                 }
                 "--from" => self.source_lang = value,
                 "--to" => self.target_lang = value,
+                "--font" => self.font = value,
+                "--glossary" => self.glossary = value,
+                "--workers" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        self.workers = v.clamp(1, 64);
+                    }
+                }
                 _ => {}
             }
         }
+        *args = kept;
+        if self.pdf.trim().is_empty() {
+            return;
+        }
+        if self.output.trim().is_empty() || self.output_auto {
+            self.output = auto_output(Path::new(&self.pdf))
+                .to_string_lossy()
+                .into_owned();
+            self.output_auto = true;
+        }
     }
     pub fn remember(&mut self) {
-        let item = crate::model::RecentProject {
+        let item = RecentProject {
             pdf: Path::new(&self.pdf).to_owned(),
-            bundle: Path::new(&self.bundle).to_owned(),
             output: Path::new(&self.output).to_owned(),
         };
         self.recent
-            .retain(|p| p.pdf != item.pdf || p.bundle != item.bundle || p.output != item.output);
+            .retain(|p| p.pdf != item.pdf || p.output != item.output);
         self.recent.insert(0, item);
-        self.recent.truncate(8);
+        self.recent.truncate(6);
+    }
+    pub fn is_cloud(&self) -> bool {
+        self.provider == Provider::Openai
+    }
+    pub fn missing_api_key(&self) -> bool {
+        self.is_cloud() && self.api_key.trim().is_empty()
+    }
+}
+
+pub fn is_pdf(path: &Path) -> bool {
+    path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+
+pub fn auto_output(pdf: &Path) -> PathBuf {
+    let stem = pdf
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "paper".into());
+    let stem = stem
+        .trim_end_matches("_full")
+        .trim_end_matches("_sub")
+        .trim_end_matches("-full")
+        .trim_end_matches("-sub");
+    pdf.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}_translated"))
+}
+
+pub fn ocr_bundle_path(settings: &AppSettings) -> PathBuf {
+    Path::new(&settings.output).join("ocr_bundle")
+}
+
+pub fn ocr_bundle_ready(settings: &AppSettings) -> bool {
+    ocr_bundle_path(settings)
+        .join("derived")
+        .join("resolved_document.json")
+        .is_file()
+}
+
+pub fn ocr_provider_label(provider: &str) -> &'static str {
+    match provider {
+        "mineru" => "MinerU 本机",
+        "mineru-api" => "MinerU 云端 API",
+        _ => "PaddleOCR API",
+    }
+}
+
+pub fn ocr_ready(settings: &AppSettings) -> bool {
+    ocr_bundle_ready(settings) || settings.ocr_provider == "mineru" || !settings.ocr_token.trim().is_empty()
+}
+
+pub fn select_pdf_path(settings: &mut AppSettings, path: PathBuf) -> bool {
+    if !is_pdf(&path) {
+        return false;
+    }
+    let old_auto = auto_output(Path::new(&settings.pdf));
+    let old_is_auto = settings.output_auto
+        || settings.output.trim().is_empty()
+        || Path::new(&settings.output) == old_auto;
+    settings.pdf = path.to_string_lossy().into_owned();
+    if old_is_auto {
+        settings.output = auto_output(Path::new(&settings.pdf))
+            .to_string_lossy()
+            .into_owned();
+        settings.output_auto = true;
+    }
+    true
+}
+
+pub fn file_stem_display(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未命名论文".into())
+}
+
+pub fn folder_name_display(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+pub fn parent_folder_display(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "本地文件".into())
+}
+
+pub fn provider_detail(settings: &AppSettings) -> String {
+    match settings.provider {
+        Provider::Ollama => format!("Ollama · {}", settings.ollama_model.trim()),
+        Provider::Openai => format!(
+            "{} · {}",
+            settings.model.trim(),
+            settings.base_url.trim().trim_start_matches("https://").trim_end_matches('/')
+        ),
+        Provider::Mock => "不调用模型，用于检查版式".into(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn settings_roundtrip_and_secret_is_omitted() {
+    fn settings_roundtrip_and_secrets_are_omitted() {
         let mut s = AppSettings::default();
         s.pdf = "paper.pdf".into();
         s.api_key = "secret".into();
+        s.ocr_token = "ocr-secret".into();
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("secret"));
+        assert!(!json.contains("ocr-secret"));
         let restored: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.pdf, "paper.pdf");
         assert!(restored.api_key.is_empty());
+        assert!(restored.ocr_token.is_empty());
     }
+
     #[test]
-    fn parses_host_arguments() {
+    fn parses_host_arguments_and_keeps_rune_flags() {
         let mut s = AppSettings::default();
-        s.apply_args([
-            "--pdf".into(),
-            "x.pdf".into(),
-            "--output".into(),
-            "out".into(),
-            "--provider".into(),
-            "mock".into(),
-        ]);
+        let mut args = vec![
+            "--pdf".to_string(),
+            "x.pdf".to_string(),
+            "--out".to_string(),
+            "out".to_string(),
+            "--provider".to_string(),
+            "mock".to_string(),
+            "--ocr-provider".to_string(),
+            "mineru-api".to_string(),
+            "--bundle".to_string(),
+            "ignored".to_string(),
+            "--snap".to_string(),
+            "a.png".to_string(),
+        ];
+        s.apply_host_args(&mut args);
         assert_eq!(s.pdf, "x.pdf");
         assert_eq!(s.output, "out");
         assert_eq!(s.provider, Provider::Mock);
+        assert_eq!(s.ocr_provider, "mineru-api");
+        assert_eq!(args, vec!["--bundle".to_string(), "ignored".to_string(), "--snap".to_string(), "a.png".to_string()]);
+        assert_eq!(s.output, "out");
+    }
+
+    #[test]
+    fn auto_output_strips_demo_suffix() {
+        assert_eq!(
+            auto_output(Path::new("/papers/attn_full.pdf")),
+            PathBuf::from("/papers/attn_translated")
+        );
     }
 }

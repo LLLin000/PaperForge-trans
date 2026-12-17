@@ -1,6 +1,6 @@
 # PaperForge-trans 设计：版式保持的论文翻译
 
-本文回答两个问题：**在版式被完全理解的前提下，怎样翻译才能保持论文版式、又不受原文 block 框的束缚**；以及对应的工程分层、性能与依赖路线。
+本文回答两个问题：**在版式被完全理解的前提下，怎样翻译才能保持论文版式、又不受原文 block 框的束缚**；以及对应的工程分层、性能与依赖路线。入口流程为 PDF → PaperForge-ocr OCR → bundle（L1/L2/L4）→ 翻译 → typeset → compose；GUI 只选择 PDF，已有有效 bundle 会复用。
 
 ## 1. 结论先行：版式骨架 + 双流重排
 
@@ -132,7 +132,14 @@
 | 新建页重新画图/文字 | BSD | 中 | 需重建矢量 | 后续可选 |
 | **ReportLab 透明 overlay + pypdf 合并** | BSD（ReportLab、pypdf） | **最快**：不重渲染原页，只生成覆盖层 | 原页矢量图/表/公式 100% 保留 | **采用** |
 
-流程：
+从用户选择 PDF 到译文产物的流程：
+
+```text
+PDF → PaperForge-ocr OCR → <output>/ocr_bundle（L1/L2/L4）→ PaperForge-trans translate
+    → typeset → compose → translated.pdf / translation.json / previews
+```
+
+已有 bundle（显式 `--bundle` 或默认 `<output>/ocr_bundle` 中已有有效解析结果）会复用并跳过 OCR。GUI 只要求选择 PDF，不做 bundle 发现或要求用户提供 bundle。OCR provider 的适配和配置由 PaperForge-ocr 管理，见 [OCR_PROVIDER_RESEARCH.md](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
 
 1. **阅读/版式/预览** 全部走 `paperforge_ocr.pdf.get_pdf_backend("pdfium")`（pypdfium2 C 绘图，只在需要预览时栅格化 1–2 页）。
 2. `compose.py` 用 ReportLab 生成与页等尺寸的**透明 overlay**：
@@ -143,7 +150,7 @@
 
 ### 4.2 性能
 
-- 不栅格化正文页（9 页合成 + 2 页预览 + 翻译单元处理 < 1.1s，mock provider）；
+- 不栅格化正文页（9 页合成 + 2 页预览 + 翻译单元处理 < 1.1s，mock 翻译，不计 OCR）；
 - 宽度测量按 `(text, font_size)` 缓存；
 - ReportLab 只生成 overlay（内容量小，字体子集化：含 CJK 的测试文件仅 ~20 KB/字体子集），原 PDF 大小基本不变；
 - `pypdf` 合并是纯 Python，但只处理增量 overlay；若未来超大页成为瓶颈，可换 `pikepdf`（MPL）或 Rust `lopdf`，`compose_pdf` 契约不变。
@@ -183,6 +190,8 @@
 
 ## 6. GUI 与 PaperForge 接入
 
-- **GUI**：Rust 原生壳（`gui/`，egui/eframe），不直接嵌 Python；通过子进程调用 `python -m paperforge_trans.cli translate ... --events`，读取 JSONL 事件显示进度/日志。引擎与 UI 用稳定 JSON 契约解耦。
-  - 为什么先不用 Rune：`anomalyco/rune` 是 pre-release，只能 git pin rev，没有 crates.io 稳定版；UI 层已隔离在 JSONL 契约之后，后续可替换壳而不动引擎。
+- **GUI**：Rust 原生桌面应用（`gui/`），使用 **Rune**（`anomalyco/rune` 原生 GPU UI 框架）与官方 `rune-kit` 组件；通过子进程调用 `python -m paperforge_trans.cli translate ... --events`，读取 JSONL 事件驱动进度。引擎与 UI 用稳定 JSON 契约解耦。
+  - 选型：Rune 的 `State + view + poll` 与官方示例（`hello`、`drop-files`、`settings`、`todo`）足以构建原生文件拖放、原生文件选择器、对话框与动画；提供 `--snap/--tree/--script` headless 工具，便于截图回归与交互测试。Rune 仍为 pre-release，因此固定 `dev` revision（见 `gui/Cargo.toml` 与 `docs/GUI_RUNE_EVAL.md`）。
+  - 面向用户的交互：拖入/选择 PDF 后推导输出目录，自动调用 PaperForge-ocr 生成 `<output>/ocr_bundle`；若有效解析 bundle 已存在则复用，无需 bundle 发现/选择。运行页在 OCR 实际运行时先展示 OCR 进度，再展示后续阶段及 `translate_progress` 的 done/tasks/units_done/units_total、ETA；结果页以预览为主，阶段耗时和日志放进按需打开的「运行详情」。
+  - OCR provider 设置由 PaperForge-ocr 负责，GUI 在当前会话将 PaddleOCR token（`PADDLEOCR_ACCESS_TOKEN`/`PADDLEOCR_API_TOKEN`）或 MinerU 云端 token（`MINERU_API_KEY`）以环境变量传给子进程；密钥不落盘。headless 场景不写用户配置。provider 细节见 [PaperForge-ocr OCR provider research](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
 - **PaperForge 接入**：见 `docs/INTEGRATION.md`。核心产物 `translation.json` 提供 source/target 对齐与每行落点，PaperForge 可直接做原文/译文 hover、定位、bilingual 视图。

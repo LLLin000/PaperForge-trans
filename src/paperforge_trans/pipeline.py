@@ -13,6 +13,7 @@ from .bundle import load_bundle
 from .compose import compose_pdf, render_previews
 from .layout import build_layout
 from .models import LayoutSkeleton, TranslationUnit
+from .ocr import bundle_is_ready, ensure_bundle, ocr_effect
 from .translate import (
     OpenAICompatProvider,
     TranslationCache,
@@ -49,6 +50,8 @@ class TransformRequest:
     layout_only: bool = False
     preview: bool = True
     preview_pages: Sequence[int] | None = None
+    ocr_provider: str | None = None
+    ocr_provider_config: dict[str, object] | None = None
 
 
 @dataclass(slots=True)
@@ -146,6 +149,37 @@ def transform(
 
     def emit_stage(event: str, duration_ms: int, effect: dict[str, object], **extra: object) -> None:
         emit(event, {**extra, "duration_ms": duration_ms, "effect": effect})
+
+    if not bundle_is_ready(bundle_dir):
+        provider_name = request.ocr_provider
+        if provider_name is None:
+            raise RuntimeError(
+                "OCR bundle is missing; set TransformRequest.ocr_provider to parse the PDF."
+            )
+        emit("ocr_start", {"provider": provider_name, "bundle_dir": str(bundle_dir)})
+        started = time.perf_counter()
+
+        def ocr_progress(event: str, payload: dict[str, object]) -> None:
+            if event == "ocr_progress":
+                emit(event, payload)
+
+        result = ensure_bundle(
+            pdf_path,
+            bundle_dir,
+            provider=provider_name,
+            provider_config=request.ocr_provider_config,
+            progress=ocr_progress,
+        )
+        effect = ocr_effect(result, provider=provider_name, bundle_dir=bundle_dir)
+        duration = finish_stage("ocr", started, effect)
+        emit_stage(
+            "ocr_done",
+            duration,
+            effect,
+            provider=provider_name,
+            pages=effect["pages"],
+            blocks=effect["blocks"],
+        )
 
     started = time.perf_counter()
     bundle = load_bundle(bundle_dir, pdf_path=pdf_path)

@@ -3,7 +3,9 @@
 ## 1. CLI（GUI 与宿主共用）
 
 ```text
-paperforge-trans translate <pdf> --bundle <ocr_bundle_dir> --output <out_dir>
+paperforge-trans translate <pdf> --output <out_dir>
+    [--bundle <ocr_bundle_dir>]
+    [--ocr-provider paddleocr|mineru|mineru-api] [--ocr-config JSON]
     --from en --to zh
     --provider openai|ollama|mock
     [--glossary glossary.json] [--font /path/to/font.ttf]
@@ -14,6 +16,8 @@ paperforge-trans inspect <ocr_bundle_dir> [--pdf source.pdf] [--json]
 paperforge-trans doctor [--json]
 ```
 
+- `--bundle` 可选；默认 bundle 为 `<out_dir>/ocr_bundle`。当 `derived/resolved_document.json` 不存在时，调用 PaperForge-ocr 公共 OCR API 解析 PDF；已有可用 bundle 则复用并跳过 OCR。
+- `--ocr-provider` 默认 `paddleocr`；支持 `paddleocr`、`mineru`（本地 MinerU 3.x legacy payload 与 4.x Python SDK/CLI 适配）及 `mineru-api`（MinerU 云端精准 API v4）。不支持仅返回 Markdown 的 MinerU Agent 轻量 API。`--ocr-config` 接受 JSON 配置，由 PaperForge-ocr 解释。
 - `--provider openai` 读环境变量：
   - `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`）
   - `PAPERFORGE_TRANS_BASE_URL`（默认 `https://api.openai.com/v1`）
@@ -23,11 +27,28 @@ paperforge-trans doctor [--json]
   - `PAPERFORGE_TRANS_OLLAMA_MODEL`（默认 `hy-mt2-translate:latest`）
 - 并发翻译批任务数：`PAPERFORGE_TRANS_WORKERS`（默认 4）。
 - 字体解析顺序：`--font` → `PAPERFORGE_TRANS_FONT` → 系统字体（Windows 正文 `STSONG.TTF` 宋体、标题 `msyhbd.ttc` 黑体、西文 `times.ttf`）。
-- `--events` 时 stdout 每行一个 JSON 事件（GUI/宿主消费）：
+
+环境变量：
+| 用途 | 变量 | 说明 |
+|---|---|---|
+| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`） | API 密钥 |
+| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_BASE_URL` / `PAPERFORGE_TRANS_MODEL` | 默认 API URL / `gpt-4o-mini` |
+| Ollama 翻译 | `PAPERFORGE_TRANS_OLLAMA_URL` / `PAPERFORGE_TRANS_OLLAMA_MODEL` | 默认 localhost:11434 / `hy-mt2-translate:latest` |
+| PaddleOCR OCR | `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_API_TOKEN` | PaperForge-ocr 读取的 token |
+| PaddleOCR OCR | `PADDLEOCR_BASE_URL` / `PADDLEOCR_JOB_URL` | 可选服务 URL |
+| PaddleOCR OCR | `PADDLEOCR_MODEL` | 默认 `PaddleOCR-VL-1.6` |
+| MinerU 云端 OCR | `MINERU_API_KEY` / `MINERU_API_URL` | token；API URL 可选 |
+
+OCR provider 配置、认证与适配均由 PaperForge-ocr 负责；trans 只传 provider 名称和可选配置。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 本地/云端文件与页数限制依其版本/API 配额。细节见 [PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
+- `--events` 时 stdout 每行一个 JSON 事件（GUI/宿主消费）。如 OCR 阶段实际运行，会先发 OCR 事件；复用 bundle 时跳过这些事件：
 
 ```json
+{"event":"ocr_start","provider":"paddleocr","bundle_dir":"out/ocr_bundle"}
+{"event":"ocr_progress","provider":"paddleocr","state":"running","job_id":"...","extracted_pages":4,"total_pages":9}
+{"event":"ocr_done","duration_ms":12000,"effect":{"provider":"paddleocr","pages":9,"blocks":120,"figures":7,"tables":2,"bundle_dir":"out/ocr_bundle","cached":false}}
 {"event":"layout_done","doc_id":"...","pages":9,"frames":14,"floats":7,"warnings":7}
 {"event":"translate_start","count":20,"tasks":6,"provider":"openai:gpt-4o-mini"}
+{"event":"translate_progress","done":1,"tasks":6,"units_done":3,"units_total":20}
 {"event":"translate_done","count":20}
 {"event":"translated","units":20,"provider":"openai:gpt-4o-mini"}
 {"event":"typeset_done","scale":1.0,"lines":273,"extension_pages":0,"overflow":false}
@@ -40,6 +61,7 @@ paperforge-trans doctor [--json]
 | 文件 | 说明 |
 |---|---|
 | `translated.pdf` | 版式保持的译文 PDF；原页矢量/图表不动，译文叠加；溢出时追加续页 |
+| `ocr_bundle/` | OCR 本次运行时生成的 PaperForge-ocr bundle；已有 bundle 复用时不复制 |
 | `layout.json` | 版式骨架：页尺寸、分栏数/栏带、frames、floats、blocks（含 role/bbox/reading_order/font_size）、warnings |
 | `translation.json` | 翻译映射：units（`unit_id`, `kind`, `role`, `block_ids`, `source_text`, `target_text`, `font_size`, `placed_lines[{page,bbox,text,font_size}]`）、frames、floats、scale、extension_pages、warnings |
 | `previews/page_NNN.png` | 通过 `PaperForge-ocr` 的 `PdfiumBackend` 渲染的预览 |
@@ -54,13 +76,15 @@ from paperforge_trans import TransformRequest, TransformResult, transform, MockP
 
 result = transform(TransformRequest(
     pdf_path="paper.pdf",
-    bundle_dir="bundle_dir",
+    bundle_dir="out/ocr_bundle",
     output_dir="out",
     source_lang="en",
     target_lang="zh",
     provider=MockProvider(),   # or OpenAICompatProvider.from_env()
     glossary={"MedSAM": "MedSAM"},
     preview=False,
+    ocr_provider="paddleocr",  # 可选；已有 bundle 时不会运行 OCR
+    ocr_provider_config={},    # 可选，交由 PaperForge-ocr 解释
 ))
 ```
 
@@ -68,12 +92,12 @@ result = transform(TransformRequest(
 
 ## 4. 接入 PaperForge 宿主
 
-1. 宿主先用 `paperforge-ocr` 产出 DocumentBundle（`paperforge-ocr parse ... --bundle <dir>`）。
-2. 调用 `paperforge_trans.transform(...)`，或子进程调 CLI + `--events`。
+1. 宿主可传入已有 DocumentBundle（`--bundle <dir>`）以跳过 OCR；也可只传 PDF，由 trans 调用 PaperForge-ocr 并写入 `<output>/ocr_bundle`。
+2. 调用 `paperforge_trans.transform(...)`，或子进程调 CLI + `--events`；OCR 运行时先有 `ocr_start`、`ocr_progress`、`ocr_done` 事件。
 3. 把 `translation.json` 读入宿主：
 - `performance`：每次运行的逐阶段耗时与效果指标：
   - `total_ms` 总耗时；
-  - `stages[]` 每项 `{stage, duration_ms, effect}`，阶段顺序为 `load_bundle → layout → build_units → translate → typography → typeset → compose → preview`；
+  - `stages[]` 每项 `{stage, duration_ms, effect}`，OCR 运行时阶段顺序为 `ocr → load_bundle → layout → build_units → translate → typography → typeset → compose → preview`；复用 bundle 时不含 `ocr`；
   - `translate.effect` 含 `tasks`、`provider_calls`、`cache_hits`、`batch_fallbacks`、`retranslated`、`math_tokens`、`missing_math`、`source_chars`、`target_chars`、`target_source_ratio`、`provider`；
   - `typeset.effect` 含 `scale`、`lines`、`lines_by_style`、`extension_pages`、`overflow`、`overflow_units`、`min_font_ratio`、`shrunken_units`；
   - `compose.effect` 含 `pages`、`lines_drawn`、`bytes`；`preview.effect` 含 `previews`、`pages`、`bytes`。
@@ -90,7 +114,7 @@ result = transform(TransformRequest(
 import json, subprocess, sys
 proc = subprocess.run([
     sys.executable, "-m", "paperforge_trans.cli", "translate",
-    str(pdf), "--bundle", str(bundle), "-o", str(out),
+    str(pdf), "--output", str(out), "--ocr-provider", "paddleocr",
     "--from", "en", "--to", "zh", "--provider", "openai", "--events",
 ], capture_output=True, text=True)
 for line in proc.stdout.splitlines():
@@ -101,5 +125,5 @@ mapping = json.loads((out / "translation.json").read_text(encoding="utf-8"))
 ## 5. 性能契约
 
 - 版式/重排/JSON 生成不调用 PDF 渲染；只有 `--preview` 时用 `PdfiumBackend` 渲染指定页；
-- 9 页样例（mock provider + 2 页预览）实测约 1.0 s；
+- 9 页样例（mock 翻译 + 2 页预览，不计远程 OCR）实测约 1.0 s；
 - 真实 LLM 翻译耗时由 provider 决定；缓存命中时重跑不产生网络请求。

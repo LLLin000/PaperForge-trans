@@ -17,6 +17,16 @@ from .typeset import resolve_font_path
 __version__ = "0.1.0"
 
 
+def _json_object(value: str) -> dict[str, object]:
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("must be a JSON object")
+    return parsed
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="paperforge-trans",
@@ -27,7 +37,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("translate", help="Translate an academic PDF preserving layout.")
     p_run.add_argument("pdf", help="Source PDF path.")
-    p_run.add_argument("--bundle", "-b", required=True, help="PaperForge-ocr DocumentBundle directory.")
+    p_run.add_argument(
+        "--bundle",
+        "-b",
+        default=None,
+        help="Existing PaperForge-ocr bundle; when omitted, OCR writes to <output>/ocr_bundle.",
+    )
+    p_run.add_argument("--ocr-provider", choices=("paddleocr", "mineru", "mineru-api"), default="paddleocr")
+    p_run.add_argument("--ocr-config", type=_json_object, default=None, help="OCR provider configuration as a JSON object.")
     p_run.add_argument("--output", "-o", required=True, help="Output directory.")
     p_run.add_argument("--from", dest="source_lang", default="en", help="Source language (default: en).")
     p_run.add_argument("--to", dest="target_lang", default="zh", help="Target language (default: zh).")
@@ -74,10 +91,11 @@ def _cmd_translate(args: argparse.Namespace) -> int:
     preview_pages = None
     if args.preview_pages:
         preview_pages = [int(x) for x in args.preview_pages.split(",") if x.strip()]
+    output_dir = Path(args.output)
     request = TransformRequest(
         pdf_path=Path(args.pdf),
-        bundle_dir=Path(args.bundle),
-        output_dir=Path(args.output),
+        bundle_dir=Path(args.bundle) if args.bundle else output_dir / "ocr_bundle",
+        output_dir=output_dir,
         source_lang=args.source_lang,
         target_lang=args.target_lang,
         provider=provider,
@@ -86,6 +104,8 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         layout_only=bool(args.layout_only),
         preview=not args.no_preview,
         preview_pages=preview_pages,
+        ocr_provider=args.ocr_provider,
+        ocr_provider_config=args.ocr_config,
     )
     result = transform(request, progress=progress)
     if not events_enabled:

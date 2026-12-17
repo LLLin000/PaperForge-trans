@@ -124,6 +124,29 @@ def test_math_is_protected_from_provider_and_restored() -> None:
     assert "\\times" not in out[0].target_text
 
 
+def test_translation_emits_live_progress_events() -> None:
+    units = [
+        _u(f"p{i}", "paragraph", "body_paragraph", f"Paragraph number {i}.")
+        for i in range(4)
+    ]
+    events: list[tuple[str, dict[str, object]]] = []
+    translate_units(
+        units,
+        MockProvider(),
+        source_lang="en",
+        target_lang="zh",
+        glossary={},
+        progress=lambda name, payload: events.append((name, payload)),
+    )
+    names = [name for name, _ in events]
+    assert names[0] == "translate_start"
+    assert "translate_progress" in names
+    assert names[-1] == "translate_done"
+    progress_payloads = [payload for name, payload in events if name == "translate_progress"]
+    assert progress_payloads[-1]["done"] == len(progress_payloads)
+    assert progress_payloads[-1]["done"] == progress_payloads[-1]["tasks"]
+
+
 def test_clean_unit_output_removes_leaks_and_hallucinated_tags() -> None:
     assert (
         _clean_unit_output("<p>医学图像分割。</p>", source_text="Medical image segmentation.")

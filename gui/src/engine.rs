@@ -1,5 +1,5 @@
 use crate::{
-    model::UiEvent,
+    model::{LogEntry, UiEvent},
     settings::{AppSettings, Provider},
 };
 use std::{
@@ -39,11 +39,11 @@ impl Runner {
             let tx = tx.clone();
             thread::spawn(move || {
                 for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    let _ = tx.send(UiEvent::Log(crate::model::LogEntry {
+                    let lower = line.to_lowercase();
+                    let _ = tx.send(UiEvent::Log(LogEntry {
                         text: line.clone(),
                         stderr: true,
-                        error: line.to_lowercase().contains("error")
-                            || line.to_lowercase().contains("traceback"),
+                        error: lower.contains("error") || lower.contains("traceback"),
                     }));
                 }
             });
@@ -54,8 +54,8 @@ impl Runner {
             cancel: cancel_tx,
         })
     }
-    pub fn cancel(&self) {
-        let _ = self.cancel.send(());
+    pub fn cancel_handle(&self) -> Sender<()> {
+        self.cancel.clone()
     }
 }
 
@@ -65,8 +65,6 @@ pub fn build_args(s: &AppSettings) -> Vec<String> {
         "paperforge_trans.cli".into(),
         "translate".into(),
         s.pdf.trim().into(),
-        "--bundle".into(),
-        s.bundle.trim().into(),
         "--output".into(),
         s.output.trim().into(),
         "--from".into(),
@@ -75,6 +73,8 @@ pub fn build_args(s: &AppSettings) -> Vec<String> {
         s.target_lang.trim().into(),
         "--provider".into(),
         s.provider.as_str().into(),
+        "--ocr-provider".into(),
+        s.ocr_provider.clone(),
         "--events".into(),
     ];
     for (flag, value) in [
@@ -96,6 +96,19 @@ pub fn build_args(s: &AppSettings) -> Vec<String> {
 }
 fn apply_env(command: &mut Command, s: &AppSettings) {
     command.env("PAPERFORGE_TRANS_WORKERS", s.workers.max(1).to_string());
+    if !s.ocr_token.is_empty() {
+        match s.ocr_provider.as_str() {
+            "paddleocr" => {
+                command
+                    .env("PADDLEOCR_ACCESS_TOKEN", &s.ocr_token)
+                    .env("PADDLEOCR_API_TOKEN", &s.ocr_token);
+            }
+            "mineru-api" => {
+                command.env("MINERU_API_KEY", &s.ocr_token);
+            }
+            _ => {}
+        }
+    }
     match s.provider {
         Provider::Openai => {
             if !s.api_key.is_empty() {
@@ -126,12 +139,14 @@ pub fn parse_stdout_line(line: &str) -> UiEvent {
         Ok(value) if value.get("event").and_then(|e| e.as_str()).is_some() => {
             UiEvent::Progress(value)
         }
-        _ => UiEvent::Log(crate::model::LogEntry {
-            text: line.to_owned(),
-            stderr: false,
-            error: line.to_lowercase().contains("error")
-                || line.to_lowercase().contains("traceback"),
-        }),
+        _ => {
+            let lower = line.to_lowercase();
+            UiEvent::Log(LogEntry {
+                text: line.to_owned(),
+                stderr: false,
+                error: lower.contains("error") || lower.contains("traceback"),
+            })
+        }
     }
 }
 fn supervise(child: &mut Child, cancel: Receiver<()>, tx: Sender<UiEvent>) {
@@ -149,7 +164,7 @@ fn supervise(child: &mut Child, cancel: Receiver<()>, tx: Sender<UiEvent>) {
             }
             Ok(None) => {}
             Err(e) => {
-                let _ = tx.send(UiEvent::Log(crate::model::LogEntry {
+                let _ = tx.send(UiEvent::Log(LogEntry {
                     text: format!("无法读取引擎状态：{e}"),
                     stderr: true,
                     error: true,
@@ -170,13 +185,14 @@ mod tests {
     fn arguments_and_jsonl_are_built() {
         let mut s = AppSettings::default();
         s.pdf = "p.pdf".into();
-        s.bundle = "bundle".into();
         s.output = "out".into();
         s.preview_pages = "1,2".into();
         s.layout_only = true;
         let a = build_args(&s);
         assert!(a.windows(2).any(|x| x == ["--preview-pages", "1,2"]));
         assert!(a.contains(&"--events".into()));
+        assert!(a.windows(2).any(|x| x == ["--ocr-provider", "paddleocr"]));
+        assert!(!a.contains(&"--bundle".into()));
         assert!(a.contains(&"--layout-only".into()));
         assert!(matches!(
             parse_stdout_line(r#"{"event":"translated","units":2}"#),

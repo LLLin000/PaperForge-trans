@@ -1,25 +1,37 @@
-mod app;
-mod model;
-mod runner;
-mod settings;
-mod ui;
+#![forbid(unsafe_code)]
 
-fn main() -> eframe::Result {
+mod app;
+mod engine;
+mod icons;
+mod model;
+mod settings;
+mod theme;
+
+use rune::AppSpec;
+
+#[cfg(target_os = "windows")]
+const FAMILIES: (&str, &str) = ("Microsoft YaHei UI, Segoe UI", "Cascadia Mono, Consolas");
+#[cfg(target_os = "macos")]
+const FAMILIES: (&str, &str) = ("PingFang SC, SF Pro Text", "SF Mono, Menlo");
+#[cfg(all(unix, not(target_os = "macos")))]
+const FAMILIES: (&str, &str) = ("Noto Sans CJK SC, Inter", "DejaVu Sans Mono");
+
+fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut settings = settings::AppSettings::load();
-    settings.apply_args(std::env::args().skip(1));
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("PaperForge-trans")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1180.0, 780.0]),
-        ..Default::default()
+    settings.apply_host_args(&mut args);
+    let state = app::State::new(settings);
+    let spec = AppSpec::<app::State> {
+        min_size: Some((980.0, 660.0)),
+        families: FAMILIES,
+        scenes: app::scenes(),
+        setup: Some(app::setup),
+        poll: Some(app::poll),
+        on_key: Some(app::on_key),
+        ..AppSpec::new("PaperForge-trans", (1280.0, 820.0), app::init, app::view)
     };
-    eframe::run_native(
-        "PaperForge-trans",
-        options,
-        Box::new(move |cc| {
-            ui::theme::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::TransApp::new(settings)))
-        }),
-    )
+    rune::App::new(spec)
+        .args(args)
+        .init(move || state)
+        .run();
 }

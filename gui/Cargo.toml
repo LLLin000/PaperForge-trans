@@ -1,17 +1,16 @@
 [package]
-name = "paperforge-trans-gui"
+name = "paperforge-trans"
 version = "0.1.0"
 edition = "2021"
-description = "Native GUI shell for PaperForge-trans"
+description = "PaperForge-trans desktop app built with Rune"
 license = "Apache-2.0"
 
 [[bin]]
-name = "paperforge-trans-gui"
+name = "paperforge-trans"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
-egui = "0.38"
+rune = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }

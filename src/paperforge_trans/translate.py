@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -738,13 +738,50 @@ def translate_units(
             cleaned = _clean_unit_output(raw, source_text=task.probe.text)
             return [cleaned], cleaned, False
 
+        total_tasks = len(pending)
+        total_units = sum(len(t.units) for t in pending)
+        results: list[tuple[list[str], str | None, bool]] = []
         workers = max(1, int(os.environ.get("PAPERFORGE_TRANS_WORKERS", "4")))
         if workers > 1 and len(pending) > 1:
+            ordered: list[tuple[list[str], str | None, bool] | None] = [None] * total_tasks
+            done_tasks = 0
+            done_units = 0
             with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-                futures = [pool.submit(run_task, task) for task in pending]
-                results = [future.result() for future in futures]
+                futures = {
+                    pool.submit(run_task, task): index
+                    for index, task in enumerate(pending)
+                }
+                for future in as_completed(futures):
+                    index = futures[future]
+                    ordered[index] = future.result()
+                    done_tasks += 1
+                    done_units += len(pending[index].units)
+                    if progress:
+                        progress(
+                            "translate_progress",
+                            {
+                                "done": done_tasks,
+                                "tasks": total_tasks,
+                                "units_done": done_units,
+                                "units_total": total_units,
+                            },
+                        )
+            results = [item for item in ordered if item is not None]
         else:
-            results = [run_task(task) for task in pending]
+            done_units = 0
+            for index, task in enumerate(pending):
+                results.append(run_task(task))
+                done_units += len(task.units)
+                if progress:
+                    progress(
+                        "translate_progress",
+                        {
+                            "done": index + 1,
+                            "tasks": total_tasks,
+                            "units_done": done_units,
+                            "units_total": total_units,
+                        },
+                    )
 
         for task, (parts, cache_value, fallback) in zip(pending, results, strict=True):
             if len(parts) != len(task.units):

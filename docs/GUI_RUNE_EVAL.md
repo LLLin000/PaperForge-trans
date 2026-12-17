@@ -1,73 +1,62 @@
-# Rune and the PaperForge-trans GUI
+# Rune GUI 选型与架构
 
-**Assessment date: 2026-12-17.** Recommendation: keep the native GUI on the existing `eframe`/`egui` path. Keep translation in the Python engine and preserve its CLI/artifact contract as the stable seam for the native shell, PaperForge host, and any future frontend. Rune can be useful later for user-authored automation, but it is not a replacement UI toolkit.
+**评估日期：2026-12-17。** 结论：`PaperForge-trans` 桌面端使用 **Rune**（[`anomalyco/rune`](https://github.com/anomalyco/rune)）原生 GPU UI 框架，配合官方 `rune-kit` 组件；引擎继续以 Python 子进程 + `--events` JSONL / `translation.json` 为稳定契约。
 
-## What Rune is—and is not
+> 纠正：此前评估把 Rune 误认成 `rune-rs/rune`（嵌入式脚本语言 0.14.2），因此建议保留 `egui`。实际上 `anomalyco/rune` 是自带渲染器、布局、字体与弹簧动画的 Rust UI 框架，有完整官方示例与 headless 检查工具，适合本项目的原生桌面前端。
 
-Rune is an embeddable, dynamically compiled scripting language for Rust applications. Its official book describes its goal as adding user-editable scripts to an existing host; the project release page and crates.io list **0.14.2** (crates.io current at review; GitHub release published 2026-05-22). The book still characterizes Rune as early-days / not yet production-ready, and warns that compiler/runtime issues can include miscompilation. A versioned release is not itself a production-stability guarantee. Review the current book and release notes before adopting it for untrusted or user-supplied scripts.
+## 实际使用版本与入口
 
-Rune does have native modules for HTTP and JSON: `rune-modules` 0.14.2 exposes those as optional features, and its HTTP module can issue requests. Those are scripting/runtime capabilities—not a ready-made HTTP server or a desktop widget/rendering system. A Rune embedding still requires the Rust host to define and register the functions and types scripts may call. Calling the Python translation engine from scripts would therefore require an explicit host binding, process bridge, or service boundary; Rune does not replace the Python engine by itself.
+- 依赖：`rune = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f" }`，`rune-kit` 同 revision、`default-features = false`（`gui/Cargo.toml`）。
+- Rune 目前为 pre-release，官方建议固定 `dev` revision；升级时同步更新 `Cargo.lock` 与 `gui/Cargo.toml` 中的 pin。
+- 官方参考示例（已实际对照源码）：`examples/hello`（`AppSpec` + `view` + `poll`）、`examples/drop-files`（`on_drop_files` / `Tx::open_file` / `open_folder`）、`examples/settings`（`task::spawn` / `ColorScheme` / 组件）、`examples/todo`（滚动与状态列表）、`examples/live-values`（后台线程 + `Live`）。
+- 官方能力文档：`crates/rune/README.md`、`crates/rune-kit/README.md`。
 
-Sources: [Rune project](https://github.com/rune-rs/rune), [crates.io `rune`](https://crates.io/crates/rune), [Rune release 0.14.2](https://github.com/rune-rs/rune/releases/tag/0.14.2), [Rune book](https://rune-rs.github.io/book/), [Rune `rune-modules` HTTP API](https://docs.rs/rune-modules/0.14.2/rune_modules/http/), [Rune `rune-modules` JSON API](https://docs.rs/rune-modules/0.14.2/rune_modules/json/).
+## 为什么适合本项目
 
-## UI options (current project context)
+- **原生桌面体验**：Rune 自绘 GPU 渲染，不需要 WebView；原生文件选择器（`Tx::open_file` / `open_folder`）、文件拖放（`on_drop_files` / `on_drop_hover`）、剪贴板与无障碍语义（`role` / `label` / `focusable`）。
+- **官方组件库**：`rune-kit` 提供 `Button`、`IconButton`、`SegmentedControl`、`TextInput`、`Field`、`Dialog`、`Callout`、`Progress`、`Loader` 等完整状态（hover / press / focus / disabled），不需要从零造控件。
+- **headless 检查**：`--snap`、`--tree`、`--script` 可无窗口渲染指定场景、导出元素树并回放点击，用于截图回归和真实交互验证（本次已用 `--script` 点击「开始翻译」跑通 Mock 端到端）。
+- **Windows 注意点**：Rune debug 构建的 headless 运行可能超过 Windows 主线程默认 1 MiB 栈；`gui/build.rs` 为 MSVC 目标加 `/STACK:8388608`。
 
-| Option | What it provides | Fit here |
-|---|---|---|
-| **egui/eframe 0.38.1** | Immediate-mode Rust UI; eframe runs native apps (and supports web targets). Already selected in `gui/Cargo.toml`. | **Best now.** Lowest migration cost and retains a native Rust shell. |
-| **Dioxus Desktop 0.7.12** | Dioxus virtual-DOM rendered through the platform WebView. | Viable if a web-style component model or shared web UI becomes a requirement; introduces a different UI model and WebView runtime. |
-| **Tauri 2.13.1** | Rust application backend plus a system WebView frontend (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux). | Viable for a web-technology frontend; not a native egui renderer, and adds frontend/tooling and bridge concerns. |
-| **Slint 1.19.1** | Declarative UI toolkit with Rust integration and generated bindings. | A true Rust UI alternative, but replacing the in-progress egui shell is a rewrite rather than a Rune integration. |
-| **GPUI** | Rust UI framework used by Zed; evolving framework with platform-specific setup. | Possible only after a deliberate framework evaluation; no advantage established for this form-and-preview application. |
-| **Rune 0.14.2** | Embedded scripting runtime and native modules. | **Not a UI option.** Consider for optional scripting/automation only, after a concrete use case and sandbox review. |
-
-Versions refer to official release pages/docs observed on the assessment date, not a guarantee of future compatibility. Sources: [eframe 0.38.1](https://docs.rs/eframe/0.38.1/eframe/), [egui](https://github.com/emilk/egui), [Dioxus 0.7.12 release](https://github.com/DioxusLabs/dioxus/releases/tag/v0.7.12), [Dioxus Desktop](https://github.com/DioxusLabs/dioxus/tree/main/packages/desktop), [Tauri 2.13.1 release](https://github.com/tauri-apps/tauri/releases/tag/tauri-v2.13.1), [Tauri architecture](https://v2.tauri.app/concept/architecture/), [Slint 1.19.1 release](https://github.com/slint-ui/slint/releases/tag/v1.19.1), [Slint](https://slint.dev/), [GPUI repository](https://github.com/zed-industries/gpui).
-
-## Recommended architecture and integration seams
+## 架构
 
 ```text
-PaperForge host / native egui frontend / future frontend
-                  │
-       CLI process + versioned files
-                  │
-     paperforge_trans Python engine
-                  │
-       paperforge-ocr DocumentBundle
+PDF → PaperForge-ocr OCR → <output>/ocr_bundle (L1/L2/L4)
+        │
+Python engine (paperforge_trans CLI --events; cached bundle skips OCR)
+        │ JSONL when OCR runs: ocr_start / ocr_progress / ocr_done, then:
+        │        layout_done / translate_start / translate_progress / translated /
+        │        typeset_done / composed / previews_done / artifacts_written
+        ▼
+Rune State  ── poll() drains channel; background thread forwards events + wakes UI
+        │
+        ├─ welcome  : 拖入/选择 PDF → 输出目录/目标语言/引擎 → 开始（不选 bundle）
+        ├─ running  : OCR 实际运行时先显示 OCR 进度，随后版式/翻译/重排/合成/预览 + 批次进度、ETA、停止
+        ├─ result   : 页面预览、缩略图、键盘翻页/缩放、打开 PDF/目录、结果概览
+        └─ dialogs  : 设置（模型/密钥/路径/主题/高级）与运行详情（阶段耗时 + 日志）
 ```
 
-Keep the Rust UI as a client, not the owner of translation logic. It starts the Python CLI as a child process, consumes stdout JSONL events, reads final artifacts, and keeps the UI responsive while work runs. PaperForge may use the same CLI or call the documented Python API where Python is already in-process. Future Rune scripts can orchestrate the CLI or call a small registered host API; do not make Rune a required dependency of the engine or UI.
+- **状态**：`gui/src/app.rs` 的 `State` 持有设置、运行阶段、进度、预览 `Image`、日志与事件通道。
+- **事件桥**：`gui/src/engine.rs` 启动 Python 子进程；后台线程读取 `Runner.events`，经 `mpsc::Sender` 投递给 UI 并调用 Rune `Waker`；`poll()` 每 250ms 醒一次以刷新计时与 ETA。
+- **设置**：`gui/src/settings.rs` 推导 `<stem>_translated` 输出目录、管理最近项目与持久化；不扫描或要求用户选择 `*_bundle`。OCR provider 的 API/适配由 PaperForge-ocr 管理；GUI 可在当前会话将 PaddleOCR token（`PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）或 MinerU 云端 token（`MINERU_API_KEY`）传给子进程，也可由启动环境提供这些变量，不落盘。headless 场景不写用户配置。细节见 [PaperForge-ocr OCR provider research](../../PaperForge-ocr/docs/OCR_PROVIDER_RESEARCH.md)。
+- **图片**：`ImageCache::load_scaled` 异步解码 PNG 预览，`Image::pixels` / `pixels_fit` 绘制；缩略图使用 `pixels` 填满近等比例框。
+- **主题与图标**：`gui/src/theme.rs` 从 Rune `Kit` 派生暖纸张/深青编辑风格；`gui/src/icons.rs` 使用 Rune `Icon` SVG 定义一套一致的线性图标。
 
-### Contract to preserve
+## 与引擎的边界（保持不变）
 
-- **Invocation:** `python -m paperforge_trans translate <pdf> --bundle <bundle> --output <out> --from en --to zh --provider mock|ollama|openai --events` (also supports glossary/font/preview-pages/layout-only/no-preview). Resolve Python from `PAPERFORGE_TRANS_PYTHON`, falling back to `python`; pass paths as arguments, not interpolated shell text.
-- **Streaming:** with `--events`, stdout is JSONL—one JSON object per line. Treat `event` as the discriminator; tolerate optional/unknown fields and keep stderr separate for diagnostics. Current event names include `layout_done`, `translate_start`, `translate_done`, `translated`, `typeset_done`, `composed`, `previews_done`, and `artifacts_written`. Events can carry duration/effect values; the terminal artifact event includes performance data. Keep event parsing in a small adapter so the UI does not depend on incidental engine internals.
-- **Final results:** read `<out>/translation.json` for `performance.total_ms` and `performance.stages[]` (`stage`, `duration_ms`, `effect`), plus translation units and placement data. Read `<out>/layout.json` for the layout structure. Both schemas currently declare `schema_version: "0.1.0"`; consumers should inspect the version and handle unsupported versions explicitly.
-- **Preview and deliverables:** discover `<out>/previews/page_*.png`; use `translated.pdf` for opening the result. Persist the PDF and translation mapping as required by the host; `.translation_cache.json` may be retained for resumable runs. Do not make a GUI-only preview format the engine interface.
-- **Provider configuration:** set child-process environment only as needed. OpenAI uses `PAPERFORGE_TRANS_API_KEY` (fallback `OPENAI_API_KEY`), `PAPERFORGE_TRANS_BASE_URL`, and `PAPERFORGE_TRANS_MODEL`; Ollama uses `PAPERFORGE_TRANS_OLLAMA_URL` and `PAPERFORGE_TRANS_OLLAMA_MODEL`; concurrency uses `PAPERFORGE_TRANS_WORKERS`. Never persist API keys in GUI settings or artifacts.
-- **Cancellation/lifecycle:** own the subprocess in the client, stream stdout/stderr off the UI thread, and define cancellation as terminating that child. If a future host embeds Python directly, retain an equivalent cancellable job interface rather than making the GUI wait synchronously.
+- GUI 只启动 `python -m paperforge_trans.cli translate ... --events`，不导入 Python 模块。
+- 事件与产物契约见 `docs/INTEGRATION.md`；`translation.json.performance` 用于结果页概览和详情弹窗。
+- 下游 PaperForge 宿主可直接消费同一 CLI/`translation.json`，与桌面 UI 解耦。
 
-### Optional local HTTP bridge
+## 已执行的检查
 
-Do not add one preemptively: the CLI already works across process and language boundaries and supports streaming plus durable artifacts. If a remote or multi-client host later needs a service, add a localhost-only bridge that wraps this same engine contract, exposes job IDs/events/artifact paths, and explicitly handles authentication, cancellation, lifecycle, and schema versioning. Keep it an adapter, not a second translation API or an alternate source of truth.
+- `cargo check`（无警告）、`cargo test`（10 项通过）。
+- `--scene welcome/ready/running/result/settings/details/failure/dark/result4` headless 截图逐张检查。
+- `--scene mock --script` 模拟点击「开始翻译」：实际调用 Python Mock 引擎，生成 `translated.pdf`/`translation.json`/预览，界面切换到「译文已完成」结果页。
+- Python：`pytest` 全部通过（含 `translate_progress` 事件回归）、`ruff check` 通过。该摘要记录现有检查；OCR provider 行为由 PaperForge-ocr 实现与验证，trans 只消费其公共 API。
 
-Source for this project's current commands, environment variables, event/artifact schemas, and host integration: [`INTEGRATION.md`](INTEGRATION.md). Treat that document as authoritative; update it whenever the CLI contract changes.
+## 后续可做
 
-## Decision and tradeoffs
-
-**Decision:** implement the GUI in egui/eframe; do not introduce Rune into the GUI or engine path now. Preserve a process/artifact boundary. Revisit Rune only if PaperForge needs user-editable recipes, repeatable batch workflows, or host hooks that benefit from embedded scripting.
-
-| Concern | Risk | Mitigation |
-|---|---|---|
-| GUI and CLI schema drift | UI silently misses progress or metrics. | One event adapter; version final JSON; document and test changes against CLI contract. |
-| Child process/platform differences | Python lookup, quoting, termination, and stderr vary by OS. | Argument-vector spawn, configured Python executable, dedicated stream readers, explicit errors/cancel behavior. |
-| Secrets | API keys leak through saved preferences, logs, or command lines. | Environment-only keys; redact environment/logs; never persist credentials. |
-| Rune maturity and script authority | Runtime/compiler instability; scripts could read files, access network, or invoke arbitrary host functions. | Defer; if adopted, pin/version-gate, expose least-privilege host APIs, constrain capabilities, and assess trust/sandbox boundaries before loading user scripts. |
-| Bridge becomes a second backend | Diverging job semantics and output behavior. | Introduce HTTP only for demonstrated multi-client needs; delegate to CLI/engine and share schemas. |
-
-## Next steps
-
-1. Finish the egui shell against `--events`; keep process management and JSON decoding outside rendering code.
-2. Check final artifacts after process completion and populate performance cards, warnings, PDF action, and preview gallery from the output directory.
-3. Keep host integration using the documented CLI or Python API; preserve shared schemas and provider environment variable behavior.
-4. Add contract-level compatibility checks when the CLI/schema evolves, particularly for JSONL framing and `schema_version`.
-5. Reassess Dioxus/Tauri/Slint only if product requirements call for WebView-based, cross-target web UI, or declarative native UI. Reassess Rune separately only when a specific script authoring/automation use case outweighs its maturity and security costs.
+- 用 Rune 的 `App::on_open_files` 支持系统“打开方式”关联 PDF。
+- 预览页按缩略图按需解码（目前启动结果页时整组解码，页数很多时可改为懒加载）。
+- 设置里增加 Ollama 连通性探测（当前失败时由运行页给出可操作提示）。
