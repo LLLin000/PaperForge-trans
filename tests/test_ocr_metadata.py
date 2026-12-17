@@ -6,7 +6,7 @@ from paperforge_trans.layout import build_layout
 from paperforge_trans.models import Block, Frame, LayoutSkeleton, Rect, TranslationUnit
 from paperforge_trans.pipeline import TransformRequest, transform
 from paperforge_trans.translate import MockProvider, _build_user_content
-from paperforge_trans.typeset import resolve_font_path
+from paperforge_trans.typeset import _effective_font_size, resolve_font_path
 from paperforge_trans.units import build_units
 
 
@@ -157,7 +157,7 @@ def _write_metadata_bundle(root: Path) -> None:
     )
 
 
-def test_bundle_uses_figure_table_structure_and_quality_metadata(tmp_path: Path) -> None:
+def test_bundle_uses_figure_table_and_structure_metadata(tmp_path: Path) -> None:
     root = tmp_path / "bundle"
     _write_metadata_bundle(root)
     bundle = load_bundle(root)
@@ -169,11 +169,8 @@ def test_bundle_uses_figure_table_structure_and_quality_metadata(tmp_path: Path)
     assert by_id["p1_b1"].caption_label == "Figure 1"
     assert by_id["p1_b4"].caption_label == "Table 1"
     assert by_id["p1_b6"].section_context == "Methods"
-    assert by_id["p1_b6"].bold is True
     kinds = {f.kind for f in bundle.floats}
     assert {"figure", "table"} <= kinds
-    assert any("OCR readiness status is yellow" in w for w in bundle.warnings)
-    assert any("figure_table_reasoning" in w for w in bundle.warnings)
     layout = build_layout(bundle)
     caption_frames = [f for f in layout.frames if "p1_b1" in f.block_ids]
     assert caption_frames and caption_frames[0].block_ids == ["p1_b1"]
@@ -265,7 +262,30 @@ def test_table_metadata_preserves_asset_and_translates_caption(tmp_path: Path) -
     table_caption = next(u for u in payload["units"] if u["role"] == "table_caption")
     assert table_caption["caption_label"] == "Table 1"
     assert table_caption["target_text"].startswith("【模拟译文】")
-    body_unit = next(u for u in payload["units"] if "p1_b6" in u["block_ids"])
-    assert body_unit["bold"] is True
-    assert any(line.get("bold") for line in body_unit["placed_lines"])
     assert result.translated_pdf is not None and result.translated_pdf.is_file()
+
+
+def test_heading_font_size_maps_source_scale_and_level_fallback() -> None:
+    def heading(level: int, size: float) -> TranslationUnit:
+        return TranslationUnit(
+            unit_id=f"h{level}",
+            kind="heading",
+            role="section_heading",
+            text="Heading",
+            block_ids=["b"],
+            font_size=size,
+            heading_level=level,
+        )
+
+    assert abs(_effective_font_size(heading(1, 10.0), 10.0) - 13.0) < 1e-6
+    assert abs(_effective_font_size(heading(2, 10.0), 10.0) - 11.8) < 1e-6
+    assert abs(_effective_font_size(heading(1, 14.5), 10.0) - 14.5) < 1e-6
+    title = TranslationUnit(
+        unit_id="t",
+        kind="title",
+        role="paper_title",
+        text="Title",
+        block_ids=["b"],
+        font_size=10.0,
+    )
+    assert abs(_effective_font_size(title, 10.0) - 18.0) < 1e-6

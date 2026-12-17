@@ -165,8 +165,6 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
             ):
                 prev.text = _merge_text(prev.text, block.text)
                 prev.block_ids.append(block.block_id)
-                prev.bold = prev.bold and block.bold
-                prev.italic = prev.italic and block.italic
                 continue
         units.append(
             TranslationUnit(
@@ -179,8 +177,6 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                 heading_level=block.heading_level,
                 context=block.section_context,
                 owner_id=block.owner_id,
-                bold=block.bold,
-                italic=block.italic,
                 caption_label=block.caption_label,
             )
         )

@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import re
 import statistics
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -449,44 +448,6 @@ def _structure_metadata(root: Path) -> tuple[dict[str, int], dict[str, str]]:
     return levels, contexts
 
 
-def _span_emphasis(spans: Sequence[dict[str, Any]]) -> tuple[bool, bool]:
-    total = 0
-    bold = 0
-    italic = 0
-    for span in spans:
-        if not isinstance(span, dict):
-            continue
-        weight = len(str(span.get("text") or "").strip())
-        if weight <= 0:
-            weight = 1
-        total += weight
-        if span.get("is_bold"):
-            bold += weight
-        if span.get("is_italic"):
-            italic += weight
-    if total <= 0:
-        return False, False
-    return bold >= 0.6 * total, italic >= 0.6 * total
-
-
-def _quality_warnings(root: Path) -> list[str]:
-    readiness = _read_json_file(root / "quality" / "readiness.json")
-    warnings: list[str] = []
-    user = readiness.get("user_readiness")
-    if isinstance(user, dict):
-        status = str(user.get("status") or "")
-        if status and status.lower() not in ("green", "ok"):
-            score = user.get("score")
-            warnings.append(f"OCR readiness status is {status}" + (f" (score {score})" if score is not None else ""))
-    recommended = readiness.get("recommended_use")
-    if isinstance(recommended, dict):
-        for use, gate in recommended.items():
-            if isinstance(gate, dict) and str(gate.get("status") or "ok").lower() not in ("ok", "green"):
-                reasons = ", ".join(str(r) for r in (gate.get("reasons") or []))
-                warnings.append(f"OCR readiness gate '{use}' is {gate.get('status')}" + (f": {reasons}" if reasons else ""))
-    return warnings
-
-
 def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -> LoadedBundle:
     """Load a PaperForge-ocr DocumentBundle into typed blocks + float regions."""
     root = Path(bundle_dir)
@@ -556,7 +517,6 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
     doc_id = str(resolved.get("doc_id") or _manifest_doc_id(root) or root.name)
     float_assets, caption_owners, inner_text_ids, caption_labels = _float_metadata(root, resolved)
     structure_levels, section_contexts = _structure_metadata(root)
-    warnings.extend(_quality_warnings(root))
 
     # Ensure page sizes for every referenced page.
     max_page = max(
@@ -640,8 +600,6 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
             warnings.append(f"block {block_id}: translated role has no text")
 
         font_size = evidence_size or _median_span_size(row) or 10.0
-        emphasis_spans = spans or (row or {}).get("span_metadata") or []
-        bold, italic = _span_emphasis(emphasis_spans)
         heading_level = raw.get("heading_level")
         if heading_level is None and row:
             heading_level = row.get("heading_level")
@@ -725,8 +683,6 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 font_size=float(font_size),
                 zone=zone,
                 has_evidence_spans=has_evidence,
-                bold=bold,
-                italic=italic,
                 caption_label=caption_labels.get(block_id, ""),
                 section_context=section_contexts.get(block_id, ""),
             )

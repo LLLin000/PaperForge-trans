@@ -56,7 +56,7 @@ def test_title_is_centered_in_frame():
         ApproxMeasurer(),
     )
     line = result.lines[0]
-    assert line.rect.x0 == 40 + (200 - line.rect.width) / 2
+    assert abs(line.rect.x0 - (40 + (200 - line.rect.width) / 2)) < 1e-6
 
 
 def test_compose_applies_and_resets_character_spacing():

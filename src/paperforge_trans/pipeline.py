@@ -104,10 +104,6 @@ def _build_translation_payload(
         if line.justify:
             payload_line["justify"] = True
             payload_line["char_spacing"] = line.char_spacing
-        if line.bold:
-            payload_line["bold"] = True
-        if line.italic:
-            payload_line["italic"] = True
         lines_by_unit[line.unit_id].append(payload_line)
 
     item_payloads: list[dict[str, object]] = []

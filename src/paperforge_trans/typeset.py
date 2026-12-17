@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import statistics
 import sys
 import unicodedata
 from collections.abc import Sequence
@@ -26,7 +27,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from .models import CAPTION_ROLES, HEADING_ROLES, Frame, LayoutSkeleton, Rect, TranslationUnit
+from .models import (
+    BODY_ROLES,
+    CAPTION_ROLES,
+    HEADING_ROLES,
+    Frame,
+    LayoutSkeleton,
+    Rect,
+    TranslationUnit,
+)
 
 FIT_SCALES: tuple[float, ...] = (1.0, 0.97, 0.94, 0.91, 0.88, 0.85)
 _SCRIPT_SCALE = 0.64
@@ -613,8 +622,6 @@ class PlacedLine:
     style: str = "body"
     justify: bool = False
     char_spacing: float = 0.0
-    bold: bool = False
-    italic: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -629,8 +636,6 @@ class PlacedLine:
                 if self.justify
                 else {}
             ),
-            **({"bold": True} if self.bold else {}),
-            **({"italic": True} if self.italic else {}),
         }
 
 
@@ -671,6 +676,25 @@ _CJK_MIN_FONT = {"body": 9.0, "heading": 9.2, "caption": 8.0, "title": 0.0}
 _CJK_LINE_FACTOR = {"body": 1.5, "heading": 1.38, "caption": 1.45, "title": 1.32}
 
 
+def _effective_font_size(unit: TranslationUnit, body_median: float) -> float:
+    """Map source font size to target while preserving article-specific hierarchy.
+
+    If the source already distinguishes a heading/title from body text, keep its
+    measured size. If OCR/PDF has no usable size distinction, derive a modest
+    hierarchy from ``heading_level`` relative to this article's body median.
+    """
+    raw = max(1.0, float(unit.font_size or body_median))
+    if unit.kind == "title" or unit.role == "paper_title":
+        return raw if raw >= body_median * 1.25 else max(raw, body_median * 1.8)
+    if unit.kind == "heading" or unit.role in HEADING_ROLES:
+        level = unit.heading_level if isinstance(unit.heading_level, int) and unit.heading_level > 0 else 1
+        ratios = {1: 1.30, 2: 1.18, 3: 1.08, 4: 1.0}
+        if raw >= body_median * 1.05:
+            return raw
+        return body_median * ratios.get(min(max(level, 1), 4), 1.0)
+    return raw
+
+
 def typeset_units(
     units: Sequence[TranslationUnit],
     layout: LayoutSkeleton,
@@ -688,6 +712,11 @@ def typeset_units(
       regions (shrink-to-fit bounded); they never absorb or donate body flow.
     """
     role_by_id = {b.block_id: b.role for b in layout.blocks}
+    body_sizes = [
+        b.font_size for b in layout.blocks
+        if b.role in BODY_ROLES and b.font_size > 0
+    ]
+    body_median = statistics.median(body_sizes) if body_sizes else 10.0
 
     def frame_is_anchor(frame: Frame) -> bool:
         if not frame.block_ids:
@@ -790,13 +819,7 @@ def typeset_units(
                 (later.target_text or "").strip() for later in stream_units[unit_idx + 1 :]
             )
             style = _unit_style(unit)
-            # Conservative emphasis: source-bold body/caption/footnote maps to the
-            # heading face (Heiti) without changing line spacing/indent; headings
-            # and titles already use the heading face. CJK output never synthesizes
-            # faux italics; italic is recorded and only rendered for Latin-only lines.
-            bold = bool(unit.bold) and style in ("body", "caption", "footnote")
-            measure_style = "heading" if bold else style
-            raw_fs = max(1.0, float(unit.font_size or 10.0))
+            raw_fs = _effective_font_size(unit, body_median)
             if cjk:
                 raw_fs = max(raw_fs, _CJK_MIN_FONT.get(style, 9.0))
             base_fs = max(4.0, raw_fs * scale)
@@ -840,7 +863,7 @@ def typeset_units(
                     cand_fs = max(4.0, base_fs * k)
                     cand_lh = cand_fs * line_factor
                     candidate_lines = wrap_text(
-                        text, chain_width, cand_fs, measurer, style=measure_style
+                        text, chain_width, cand_fs, measurer, style=style
                     )
                     total_capacity = sum(
                         max(0, int((cf.rect.height + 0.5) / cand_lh))
@@ -854,7 +877,7 @@ def typeset_units(
                 if chosen_fs is None:
                     chosen_fs = max(4.0, base_fs * min_k)
                     all_lines = wrap_text(
-                        text, chain_width, chosen_fs, measurer, style=measure_style
+                        text, chain_width, chosen_fs, measurer, style=style
                     )
                 chain_lh = chosen_fs * line_factor
                 capacities = [
@@ -881,7 +904,7 @@ def typeset_units(
                     y = cf.rect.y0
                     for line in all_lines[cursor : cursor + count]:
                         width = min(
-                            measurer.width(line, chosen_fs, style=measure_style), cf.rect.width
+                            measurer.width(line, chosen_fs, style=style), cf.rect.width
                         )
                         lines.append(
                             PlacedLine(
@@ -896,8 +919,6 @@ def typeset_units(
                                 ),
                                 font_size=chosen_fs,
                                 style=style,
-                                bold=bold,
-                                italic=bool(unit.italic),
                             )
                         )
                         y += chain_lh
@@ -908,10 +929,16 @@ def typeset_units(
                 continue
 
             # Extra leading space before a CJK heading in the flow stream.
+            heading_level = (
+                unit.heading_level
+                if isinstance(unit.heading_level, int) and unit.heading_level > 0
+                else 1
+            )
             if cjk and style == "heading" and fi < len(frames_pool):
                 frame = frames_pool[fi]
                 if cursor_y > frame.rect.y0 + 1.0:
-                    gap = 0.45 * base_fs
+                    gap_factor = {1: 0.70, 2: 0.55, 3: 0.40}.get(heading_level, 0.30)
+                    gap = gap_factor * base_fs
                     if cursor_y + gap + base_fs * line_factor <= frame.rect.y1 + 0.5:
                         cursor_y += gap
 
@@ -956,7 +983,7 @@ def typeset_units(
                         cand_fs = max(4.0, base_fs * k)
                         cand_lh = cand_fs * line_factor
                         n_lines = len(
-                            wrap_text(text, frame.rect.width, cand_fs, measurer, style=measure_style)
+                            wrap_text(text, frame.rect.width, cand_fs, measurer, style=style)
                         )
                         if n_lines * cand_lh <= avail + 0.5:
                             fitted = (cand_fs, cand_lh)
@@ -975,7 +1002,10 @@ def typeset_units(
 
             line_h = fs * line_factor
             if cjk:
-                after_gap = fs * (0.5 if style == "body" else 0.35)
+                if style == "heading":
+                    after_gap = fs * {1: 0.50, 2: 0.42, 3: 0.35}.get(heading_level, 0.30)
+                else:
+                    after_gap = fs * (0.5 if style == "body" else 0.35)
             else:
                 after_gap = fs * 0.28
 
@@ -1012,7 +1042,7 @@ def typeset_units(
                     frame.rect.width,
                     fs,
                     measurer,
-                    style=measure_style,
+                    style=style,
                     first_indent=indent,
                 )
                 if not wrapped:
@@ -1024,7 +1054,7 @@ def typeset_units(
                         break
                     line_indent = indent if not first_line_done else 0.0
                     max_line_width = max(1.0, frame.rect.width - line_indent)
-                    width = min(measurer.width(line, fs, style=measure_style), max_line_width)
+                    width = min(measurer.width(line, fs, style=style), max_line_width)
                     # A consumed line ending at a frame boundary still continues
                     # in the next frame when wrapped lines remain.
                     continues = consumed < len(wrapped) - 1
@@ -1060,8 +1090,6 @@ def typeset_units(
                             style=style,
                             justify=justify,
                             char_spacing=char_spacing,
-                            bold=bold,
-                            italic=bool(unit.italic),
                         )
                     )
                     cursor_y += line_h

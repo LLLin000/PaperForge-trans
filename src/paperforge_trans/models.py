@@ -163,8 +163,6 @@ class Block:
     zone: str = ""
     has_evidence_spans: bool = False
     owner_id: str = ""
-    bold: bool = False
-    italic: bool = False
     caption_label: str = ""
     section_context: str = ""
 
@@ -264,8 +262,6 @@ class LayoutSkeleton:
                      "font_size": b.font_size,
                      "has_evidence_spans": b.has_evidence_spans,
                      "owner_id": b.owner_id,
-                     **({"bold": True} if b.bold else {}),
-                     **({"italic": True} if b.italic else {}),
                      **({"caption_label": b.caption_label} if b.caption_label else {}),
                      **({"section_context": b.section_context} if b.section_context else {}),
                 }
@@ -287,8 +283,6 @@ class TranslationUnit:
     target_text: str = ""
     context: str = ""
     owner_id: str = ""
-    bold: bool = False
-    italic: bool = False
     caption_label: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -303,7 +297,5 @@ class TranslationUnit:
             "target_text": self.target_text,
             "context": self.context,
             "owner_id": self.owner_id,
-            **({"bold": True} if self.bold else {}),
-            **({"italic": True} if self.italic else {}),
             **({"caption_label": self.caption_label} if self.caption_label else {}),
         }

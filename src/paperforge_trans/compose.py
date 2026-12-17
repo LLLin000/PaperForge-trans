@@ -17,7 +17,6 @@ content-stream filter without changing this contract.
 from __future__ import annotations
 
 import io
-import re
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -68,9 +67,7 @@ def _draw_rich_line(
     line_h = max(1.0, line.rect.height)
     baseline_top = line.rect.y0 + (line_h - fs) / 2.0 + 0.88 * fs
     x = line.rect.x0
-    run_style = "heading" if line.bold else line.style
-    italic = bool(line.italic) and not re.search(r"[\u3400-\u9fff]", line.text)
-    for run_text, script, path in iter_styled_runs(line.text, run_style, typography):
+    for run_text, script, path in iter_styled_runs(line.text, line.style, typography):
         fname = font_names.get(path)
         if fname is None:
             fname = register_reportlab_font(path)
@@ -83,21 +80,16 @@ def _draw_rich_line(
         elif script == "sub":
             dy_top = 0.20 * fs
         y = page_h - (baseline_top + dy_top)
-        if line.char_spacing or italic:
+        if line.char_spacing:
             # Canvas has no setCharSpace; PDF Tc lives on the text object and is
-            # reset automatically when the object ends. Italic is a synthetic
-            # shear only for Latin-only runs; CJK output never uses faux italics.
+            # reset automatically when the object ends.
             text_obj = c.beginText(x, y)
             text_obj.setFont(fname, run_fs)
-            if italic:
-                text_obj.setTextTransform(1, 0, 0.18, 1, x, y)
-            if line.char_spacing:
-                text_obj.setCharSpace(line.char_spacing)
+            text_obj.setCharSpace(line.char_spacing)
             text_obj.textOut(run_text)
             c.drawText(text_obj)
             x += float(pdfmetrics.stringWidth(run_text, fname, run_fs))
-            if line.char_spacing:
-                x += line.char_spacing * len(run_text)
+            x += line.char_spacing * len(run_text)
         else:
             c.setFont(fname, run_fs)
             c.drawString(x, y, run_text)
