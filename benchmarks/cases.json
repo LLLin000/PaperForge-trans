@@ -1,0 +1,36 @@
+{
+  "cases": [
+    {
+      "id": "real_attention",
+      "title": "Attention Is All You Need",
+      "category": ["real", "two-column", "formula-heavy", "figure"],
+      "pdf": "../PaperForge-ocr/build/promo_cache/attn_sub.pdf",
+      "bundle": "../PaperForge-ocr/build/promo_cache/attn_bundle",
+      "expected_pages": 5
+    },
+    {
+      "id": "real_medsam",
+      "title": "Segment Anything in Medical Images",
+      "category": ["real", "two-column", "large-figure", "footnote"],
+      "pdf": "../PaperForge-ocr/build/promo_cache/medsam_sub.pdf",
+      "bundle": "../PaperForge-ocr/build/promo_cache/medsam_bundle",
+      "expected_pages": 4
+    },
+    {
+      "id": "real_swin",
+      "title": "Swin Transformer",
+      "category": ["real", "two-column", "formula-heavy", "figure"],
+      "pdf": "../PaperForge-ocr/build/promo_cache/swin_sub.pdf",
+      "bundle": "../PaperForge-ocr/build/promo_cache/swin_bundle",
+      "expected_pages": 4
+    },
+    {
+      "id": "real_af2",
+      "title": "Highly accurate protein structure prediction with AlphaFold",
+      "category": ["real", "two-column", "multi-figure", "long-caption", "backmatter"],
+      "pdf": "../PaperForge-ocr/build/promo_cache/af2_sub.pdf",
+      "bundle": "../PaperForge-ocr/build/promo_cache/af2_bundle",
+      "expected_pages": 5
+    }
+  ]
+}

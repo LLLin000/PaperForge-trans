@@ -25,20 +25,37 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
         (b for b in bundle.blocks if is_translatable(b)),
         key=lambda b: (b.reading_order, b.page, b.rect.y0, b.rect.x0),
     )
-    # Footnote blocks on one page form one anchor region (matches POCR's
-    # page-bottom footnote band and lets a multi-footnote unit merge/flow).
-    footnote_groups: dict[int, list[Block]] = {}
+    # Footnote blocks form anchor regions per column/band, not one full-width
+    # union: two-column papers can have footnotes in both columns at different
+    # y positions, and a full-width union would overlap the opposite column.
+    footnote_groups: list[list[Block]] = []
+    footnote_group_by_id: dict[str, int] = {}
     for block in translated:
-        if block.role == "footnote":
-            footnote_groups.setdefault(block.page, []).append(block)
+        if block.role != "footnote":
+            continue
+        matched: int | None = None
+        for index, group in enumerate(footnote_groups):
+            if group[0].page != block.page:
+                continue
+            union = Rect.from_union([b.rect for b in group])
+            if union.horizontal_overlap(block.rect) > 1.0:
+                matched = index
+                break
+        if matched is None:
+            matched = len(footnote_groups)
+            footnote_groups.append([block])
+        else:
+            footnote_groups[matched].append(block)
+        footnote_group_by_id[block.block_id] = matched
     grouped: list[list[Block]] = []
     emitted_footnotes: set[int] = set()
     for block in translated:
         if block.role == "footnote":
-            if block.page in emitted_footnotes:
+            group_index = footnote_group_by_id[block.block_id]
+            if group_index in emitted_footnotes:
                 continue
-            emitted_footnotes.add(block.page)
-            grouped.append(footnote_groups[block.page])
+            emitted_footnotes.add(group_index)
+            grouped.append(footnote_groups[group_index])
         else:
             grouped.append([block])
 

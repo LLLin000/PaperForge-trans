@@ -810,8 +810,29 @@ def typeset_units(
         if stream_units and not ensure_first_frame():
             return lines, [u.unit_id for u in stream_units], True
 
+        # Flow units inherit their first POCR block slot. When a unit ends
+        # early, the next unit must still start at its own slot instead of
+        # filling leftover space on an earlier page/column.
+        initial_block_frame: dict[str, int] = {}
+        for frame_index, frame in enumerate(frames_pool):
+            for block_id in frame.block_ids:
+                initial_block_frame.setdefault(block_id, frame_index)
+
         stop = False
         for unit_idx, unit in enumerate(stream_units):
+            target_frame = next(
+                (
+                    initial_block_frame[block_id]
+                    for block_id in unit.block_ids
+                    if block_id in initial_block_frame
+                ),
+                None,
+            )
+            if target_frame is not None and (
+                anchor_stream or target_frame > fi
+            ):
+                fi = target_frame
+                cursor_y = frames_pool[fi].rect.y0
             text = (unit.target_text or "").strip()
             if not text:
                 continue
@@ -925,7 +946,6 @@ def typeset_units(
                     cursor += count
                 if has_next_unit:
                     fi = chain[-1]
-                    advance_frame()
                 continue
 
             # Extra leading space before a CJK heading in the flow stream.

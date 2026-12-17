@@ -117,6 +117,13 @@ python -m pytest -q
 
 测试覆盖：分栏推断（含杂散窄块）、图障碍切帧、CJK 避头尾断行、双流隔离（正文溢出不吃图注帧）、缩字适配、续页、L2 span 上标/ligature/软连字符拼接、端到端合成、配置向导与配置优先级。
 
+正式多文献 benchmark 与已知问题见 [`benchmarks/README.md`](benchmarks/README.md) 和 [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)：
+
+```powershell
+python benchmarks/run_benchmark.py --out .tmp_benchmark --provider mock
+python benchmarks/run_benchmark.py --out .tmp_benchmark_ollama --provider ollama --model hy-mt2-translate:latest
+```
+
 ## 已知限制
 
 - 阶段 1 用白色遮罩覆盖原文字而非删除内容流，原英文仍可能被文本抽取搜到；阶段 2 可在合并前做 pypdf 内容流文本移除。

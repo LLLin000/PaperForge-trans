@@ -110,3 +110,21 @@ def test_extension_template_uses_single_body_column_and_valid_bounds() -> None:
     assert layout.template_bottom == 744
     assert layout.template_columns[0][0] < layout.template_columns[0][1]
     assert layout.template_top < layout.template_bottom
+
+
+def test_two_column_footnotes_do_not_form_one_overlapping_full_width_frame() -> None:
+    blocks = [
+        _block("left-fn", "footnote", (50, 700, 280, 720), 1, "left note"),
+        _block("right-fn", "footnote", (320, 710, 560, 730), 2, "right note"),
+        _block("right-body", "body_paragraph", (320, 650, 560, 705), 3, "right body"),
+    ]
+    layout = build_layout(_bundle(blocks))
+    footnote_frames = [f for f in layout.frames if any(bid.endswith("fn") for bid in f.block_ids)]
+    assert len(footnote_frames) == 2
+    assert all(f.rect.width < 300 for f in footnote_frames)
+    assert not any(
+        a.rect.intersection(b.rect)
+        for a in footnote_frames
+        for b in layout.frames
+        if a is not b
+    )

@@ -227,3 +227,20 @@ def test_anchor_unit_shrinks_inside_its_region() -> None:
     assert len(lines) >= 2
     assert all(ln.rect.y1 <= 95.6 for ln in lines)
     assert lines[0].font_size < 24.0
+
+
+def test_flow_units_start_at_their_own_pocr_slot_across_pages() -> None:
+    from paperforge_trans.models import Block
+
+    page1 = Frame("f1", 1, 0, Rect(40, 60, 280, 160), 1, ["b1"])
+    page2 = Frame("f2", 2, 0, Rect(40, 60, 280, 160), 2, ["b2"])
+    layout = _layout([page1, page2], page_count=2)
+    layout.blocks = [
+        Block("b1", 1, "body_paragraph", "Page one.", Rect(40, 60, 280, 160), 1, font_size=10),
+        Block("b2", 2, "body_paragraph", "Page two.", Rect(40, 60, 280, 160), 2, font_size=10),
+    ]
+    u1 = TranslationUnit("u1", "paragraph", "body_paragraph", "Page one.", ["b1"], target_text="第一页。")
+    u2 = TranslationUnit("u2", "paragraph", "body_paragraph", "Page two.", ["b2"], target_text="第二页。")
+    result = typeset_units([u1, u2], layout, ApproxMeasurer())
+    assert [ln.page for ln in result.lines if ln.unit_id == "u1"] == [1]
+    assert [ln.page for ln in result.lines if ln.unit_id == "u2"] == [2]
