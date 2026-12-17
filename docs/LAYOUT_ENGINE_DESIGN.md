@@ -2,6 +2,16 @@
 
 ## 1. 为什么不能继续按问题清单打补丁
 
+先明确一个更根本的原则：**PaperForge-trans 的版面骨架必须从 PaperForge-ocr 继承，而不是在 trans 里重新推断一遍。**
+
+POCR 已经给出：
+- 每个 block 的 `role`（正文/标题/图注/脚注/图表/公式/噪声）；
+- 全文档 `reading_order`；
+- `owner_id`、`figures`/`tables`、`structure-tree.json`、`render-map.json`；
+- L2 evidence 的精确 bbox/字号/上下标。
+
+trans 目前又做了 `infer_column_bands`、`_assign_columns`、`_split_runs`、`_frame_bottom` 等二次推断，等于在 POCR 的阅读顺序和角色之上再造一套版面判断；两者不一致时就会产生冲突。正确的分工是：**POCR 决定“版面是什么、阅读顺序是什么”，trans 只做“译文怎么放进这些版面并适配中文排版”。**
+
 当前排版由几段独立逻辑拼起来：
 
 - `layout.py` 推断分栏、切 run、按“下方最近的障碍”算 frame；
@@ -56,16 +66,18 @@ Obstacle:
 - `flow`：正文、栏内小标题，按阅读顺序在可用区域流动；
 - `ignore`：空块、零尺寸块、噪声。
 
-### 2.3 统一的区域求解
+### 2.3 POCR 继承的 slot 模型（不重新推断版面）
 
-不再用“先切 run，再算 frame，再猜 anchor/flow”的串行拼装，而是：
+不再从几何重新猜分栏和阅读顺序，而是直接使用 POCR 的 block 作为版面槽位：
 
-1. 从页面所有 `Obstacle` 生成空闲区域（free-space rectangles）；
-2. 按阅读顺序把 `flow` 文本映射到空闲区域，遇到障碍就自然分段，而不是看最后一个块的 y；
-3. `anchor` 绑定到自己的原始区域，不吸收 flow，也不被 flow 吸收；
-4. 每个区域只属于一个流，避免 anchor/flow 抢同一块空间。
+1. 按 POCR 的 `reading_order` 顺序读取 blocks；不再用 x/y 重新排阅读顺序；
+2. `fixed`（图/表/公式/图内文字）保持原位置，不做任何推断；
+3. `anchor`（标题/摘要/图注/脚注）绑定自己的 POCR bbox，只做 shrink-to-fit；
+4. `flow`（正文/栏内小标题）按 reading_order 形成 slot 链：每个 POCR 正文 block 的 bbox 就是一个可用槽位；译文先填当前槽位，放不下就流向链上的下一个正文槽位；固定对象和 anchor 槽位不参与 flow 链；
+5. 图/表/公式不需要再作为“障碍物”做几何求交，因为 flow 只写入 POCR 已经切好的正文槽位，天然不会覆盖固定对象；
+6. 只有所有 flow 槽位都用完仍溢出时，才按本文正文槽位的模板追加续页。
 
-这样“中间有图/侧栏”“双栏”“跨栏图注”“跨页图注”都是同一套区域求解的自然结果，不需要一条条特判。
+这样“中间有图/侧栏”“双栏”“跨栏图注”“跨页图注”都来自 POCR 的 block 切分、role、owner 和 reading_order；trans 不再另造一套分栏/障碍判断。
 
 ### 2.4 统一样式层级
 
@@ -113,7 +125,7 @@ resolve_style(article_metrics, item) -> TextStyle
 
 1. 保留现有 `load_bundle`/`compose_pdf` 外部接口，新增 `LayoutEngine` 内部接口；
 2. 先把现有 4 篇真实 bundle + 合成 fixture 跑成基线截图/几何断言；
-3. 用统一引擎替换 `layout.py` + `typeset.py` 的规则拼接；
+3. 用 POCR slot 模型替换 `layout.py` 中的 `infer_column_bands` / `_assign_columns` / `_split_runs` / `_frame_bottom` 二次推断，并收敛 `typeset.py` 的流式逻辑；
 4. 逐项通过 fixture 后删除旧特判，不长期保留两套策略。
 
 原则：**不再按 backlog 逐条加补丁；要么统一模型解决，要么明确标记为不支持并给出可操作提示。**
