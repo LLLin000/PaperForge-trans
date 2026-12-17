@@ -127,6 +127,9 @@ def test_doctor_reads_config_and_reports_actionable_warnings(
         target,
     )
     monkeypatch.setenv("PAPERFORGE_TRANS_CONFIG", str(target))
+    font = tmp_path / "font.ttf"
+    font.touch()
+    monkeypatch.setenv("PAPERFORGE_TRANS_FONT", str(font))
     assert cli.main(["doctor", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
