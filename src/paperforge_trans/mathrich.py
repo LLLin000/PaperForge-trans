@@ -44,6 +44,9 @@ _SYMBOLS = {
     "supseteq": "⊇", "cup": "∪", "cap": "∩", "emptyset": "∅", "varnothing": "∅",
     "to": "→", "rightarrow": "→", "leftarrow": "←", "leftrightarrow": "↔",
     "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔",
+    "uparrow": "↑", "downarrow": "↓", "updownarrow": "↕",
+    "nearrow": "↗", "searrow": "↘", "swarrow": "↙", "nwarrow": "↖",
+    "longrightarrow": "⟶", "longleftarrow": "⟵", "Longrightarrow": "⟹",
     "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
     "langle": "⟨", "rangle": "⟩", "ldots": "…", "dots": "…", "cdots": "⋯",
     "vdots": "⋮", "ddots": "⋱", "bullet": "•", "circ": "∘", "ast": "*",
@@ -79,6 +82,8 @@ _ACCENTS = {
     "vec": "\u20d7",
     "dot": "\u0307",
     "ddot": "\u0308",
+    "mathring": "\u030a",
+    "ring": "\u030a",
 }
 
 _BLACKBOARD = {
