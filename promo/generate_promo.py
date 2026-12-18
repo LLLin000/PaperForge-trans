@@ -28,6 +28,47 @@ def font(size, bold=False, mono=False):
     return ImageFont.load_default()
 
 
+class ScaledDraw:
+    """Draw in 1440x1920 layout coordinates onto a SCALE-times larger canvas."""
+
+    def __init__(self, draw, scale):
+        self._d = draw
+        self._s = scale
+        self._fonts = {}
+
+    def _font(self, f):
+        size = getattr(f, "size", None)
+        key = (getattr(f, "path", None), size, getattr(f, "index", None))
+        if key not in self._fonts:
+            self._fonts[key] = f.font_variant(size=max(1, round(size * self._s))) if size else f
+        return self._fonts[key]
+
+    def _xy(self, xy):
+        return tuple(int(round(v * self._s)) for v in xy)
+
+    def text(self, xy, text, font=None, fill=None):
+        self._d.text(self._xy(xy), text, font=self._font(font) if font else None, fill=fill)
+
+    def textbbox(self, xy, text, font=None):
+        box = self._d.textbbox(self._xy(xy), text, font=self._font(font) if font else None)
+        return tuple(v / self._s for v in box)
+
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        self._d.rectangle(self._xy(xy), fill=fill, outline=outline, width=max(1, round(width * self._s)))
+
+    def line(self, xy, fill=None, width=1):
+        self._d.line(self._xy(xy), fill=fill, width=max(1, round(width * self._s)))
+
+    def ellipse(self, xy, fill=None):
+        self._d.ellipse(self._xy(xy), fill=fill)
+
+    def rounded_rectangle(self, xy, radius=0, fill=None, outline=None, width=1):
+        self._d.rounded_rectangle(
+            self._xy(xy), radius=round(radius * self._s), fill=fill, outline=outline,
+            width=max(1, round(width * self._s)),
+        )
+
+
 def wrap(d, text, f, maxw):
     lines = []
     for paragraph in str(text).split("\n"):
@@ -96,10 +137,10 @@ def box(d, xy, label, title, desc, accent=GREEN):
     textblock(d, (x1 + 22, ty + 7), desc, 17, MUTE, x2 - x1 - 44, 1.34)
 
 
-def render_page(pdf_path: Path, page_num: int, width: int = 1500) -> Image.Image:
+def render_page(pdf_path: Path, page_num: int, width: int = 2400) -> Image.Image:
     pdf = pdfium.PdfDocument(str(pdf_path))
     page = pdf[page_num - 1]
-    bitmap = page.render(scale=2)
+    bitmap = page.render(scale=4)
     image = bitmap.to_pil().convert("RGB")
     height = max(1, round(image.height * width / image.width))
     return image.resize((width, height), Image.Resampling.LANCZOS)
@@ -107,7 +148,7 @@ def render_page(pdf_path: Path, page_num: int, width: int = 1500) -> Image.Image
 
 def fit_image(image: Image.Image, box_w: int, box_h: int) -> Image.Image:
     image = image.convert("RGB")
-    image.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+    image.thumbnail((box_w * SCALE, box_h * SCALE), Image.Resampling.LANCZOS)
     return image
 
 
@@ -119,27 +160,27 @@ def paste_panel(im, d, image, xy, size, label, note=""):
     if note:
         d.text((x + w - 18 - d.textbbox((0, 0), note, font=font(15))[2], y + 13), note, font=font(15), fill=MUTE)
     fitted = fit_image(image, w - 32, h - 58)
-    px = x + (w - fitted.width) // 2
-    py = y + 44 + (h - 58 - fitted.height) // 2
+    px = round(x * SCALE + (w * SCALE - fitted.width) / 2)
+    py = round(y * SCALE + 44 * SCALE + (h * SCALE - 58 * SCALE - fitted.height) / 2)
     im.paste(fitted, (px, py))
 
 
 def page(title, subtitle, num, total, section):
-    im = Image.new("RGB", (W, H), PAPER)
-    d = ImageDraw.Draw(im)
+    im = Image.new("RGB", (W * SCALE, H * SCALE), PAPER)
+    d = ScaledDraw(ImageDraw.Draw(im), SCALE)
     page_header(d, num, total, section, title, subtitle)
     return im, d
 
 
 def save(im, name):
-    im.resize((W * SCALE, H * SCALE), Image.Resampling.LANCZOS).save(OUT / name)
+    im.save(OUT / name)
 
 
-def source(case, page_num, width=1500):
+def source(case, page_num, width=2400):
     return render_page(CASE_ROOT / "libpdfs" / f"{case}.pdf", page_num, width)
 
 
-def translated(case, page_num, width=1500):
+def translated(case, page_num, width=2400):
     return render_page(CASE_ROOT / case / "translated.pdf", page_num, width)
 
 
@@ -292,7 +333,7 @@ def main():
         6, total,
         "FEATURE 05 · MIXED PAGE SIZES · LANDSCAPE TABLES",
     )
-    y = paste_pair(im, d, "6BSIRCUB", 16, 350, source_note="6BSIRCUB · P.16 landscape", translated_note="页面方向与表格保留")
+    y = paste_pair(im, d, "6BSIRCUB", 12, 350, source_note="6BSIRCUB · P.12 landscape", translated_note="页面方向与表格保留")
     y = paste_pair(im, d, "6BSIRCUB", 10, y + 22, source_note="6BSIRCUB · P.10 landscape", translated_note="表注/表头保留")
     box_y = y + 26
     box(d, (84, box_y, 844, box_y + 200), "PAGE SIZES", "逐页尺寸 / Per-page geometry", "竖版、横版页面保持原尺寸与方向。\nPortrait and landscape pages keep size and orientation.", GREEN)
