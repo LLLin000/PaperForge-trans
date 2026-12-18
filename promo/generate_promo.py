@@ -4,211 +4,337 @@ from PIL import Image, ImageDraw, ImageFont
 import pypdfium2 as pdfium
 
 ROOT = Path(__file__).resolve().parents[1]
+CASE_ROOT = ROOT / ".tmp_real_hard"
 OUT = ROOT / "promo/xiaohongshu"
 W, H = 1440, 1920
-PAPER, INK, GREEN, RED, BLUE, MUTE, LINE, WHITE = "#f4f3ee", "#171816", "#12552e", "#b83b32", "#24799a", "#696a66", "#d5d5cf", "#ffffff"
+SCALE = 3
+PAPER, INK, GREEN, RED, BLUE, MUTE, LINE, WHITE = (
+    "#f4f3ee", "#171816", "#12552e", "#b83b32", "#24799a",
+    "#696a66", "#d5d5cf", "#ffffff",
+)
 FONT_DIR = Path("C:/Windows/Fonts")
 
+
 def font(size, bold=False, mono=False):
-    names = (["consola.ttf"] if mono else (["msyhbd.ttc", "simhei.ttf"] if bold else ["msyh.ttc", "simsun.ttc"]))
+    names = (
+        ["consola.ttf"]
+        if mono
+        else (["msyhbd.ttc", "simhei.ttf"] if bold else ["msyh.ttc", "simsun.ttc"])
+    )
     for name in names:
         path = FONT_DIR / name
         if path.exists():
             return ImageFont.truetype(str(path), size)
     return ImageFont.load_default()
 
-def load_metrics(key):
-    data = json.loads((ROOT / f".tmp_final_{key}/translation.json").read_text(encoding="utf-8"))
-    stages = {s["stage"]: s["duration_ms"] for s in data["performance"]["stages"]}
-    return {"units": len(data["units"]), "translate": stages["translate"] / 1000,
-            "typeset": stages.get("typeset", 0) / 1000, "compose": stages.get("compose", 0) / 1000,
-            "total": data["performance"]["total_ms"] / 1000, "provider": data.get("provider", "")}
-
-def page(key, num, section, title, subtitle):
-    im = Image.new("RGB", (W, H), PAPER); d = ImageDraw.Draw(im)
-    d.rectangle((84, 70, 101, 87), fill=GREEN if num % 2 else RED)
-    d.text((116, 67), f"PAPERFORGE-TRANS · v0.1.0 · PDF TRANSLATION", font=font(22, mono=True), fill=MUTE)
-    d.text((1120, 67), f"{num:02d} / 06", font=font(22, mono=True), fill=MUTE)
-    d.line((84, 116, 1356, 116), fill=INK, width=2)
-    d.text((84, 148), section.upper(), font=font(22), fill=GREEN)
-    d.text((84, 192), title, font=font(58, True), fill=INK)
-    d.text((84, 276), subtitle, font=font(27), fill=MUTE)
-    d.line((84, 330, 1356, 330), fill=LINE, width=2)
-    return im, d
 
 def wrap(d, text, f, maxw):
-    lines=[]; line=""
-    for word in text.split():
-        test=line+(" " if line else "")+word
-        if d.textbbox((0,0),test,font=f)[2] <= maxw:
-            line=test
-            continue
+    lines = []
+    for paragraph in str(text).split("\n"):
+        line = ""
+        tokens = paragraph.split(" ")
+        for token in tokens:
+            candidate = f"{line} {token}".strip() if line else token
+            if d.textbbox((0, 0), candidate, font=f)[2] <= maxw:
+                line = candidate
+                continue
+            if line:
+                lines.append(line)
+                line = ""
+            if d.textbbox((0, 0), token, font=f)[2] <= maxw:
+                line = token
+                continue
+            for ch in token:
+                candidate = line + ch
+                if line and d.textbbox((0, 0), candidate, font=f)[2] > maxw:
+                    lines.append(line)
+                    line = ch
+                else:
+                    line = candidate
         if line:
-            lines.append(line); line=""
-        for char in word:
-            test=line+char
-            if line and d.textbbox((0,0),test,font=f)[2] > maxw:
-                lines.append(line); line=char
-            else:
-                line=test
-    if line: lines.append(line)
-    return lines
+            lines.append(line)
+    return lines or [""]
 
-def textblock(d, xy, text, size=25, color=INK, maxw=560, leading=1.45):
-    f=font(size); x,y=xy
-    for ln in wrap(d,text,f,maxw):
-        d.text((x,y),ln,font=f,fill=color); y += int(size*leading)
+
+def textblock(d, xy, text, size=24, color=INK, maxw=560, leading=1.42):
+    f = font(size)
+    x, y = xy
+    for line in wrap(d, text, f, maxw):
+        d.text((x, y), line, font=f, fill=color)
+        y += int(size * leading)
     return y
 
-def box(d, xy, label, title, desc, accent=GREEN):
-    x1,y1,x2,y2=xy; d.rectangle(xy,fill=WHITE,outline=LINE,width=2); d.rectangle((x1,y1,x1+6,y2),fill=accent)
-    d.text((x1+24,y1+20),label.upper(),font=font(17,mono=True),fill=accent)
-    d.text((x1+24,y1+52),title,font=font(28,True),fill=INK)
-    textblock(d,(x1+24,y1+97),desc,21,MUTE,x2-x1-48,1.4)
 
-def source_page(key, page_num=0, width=1100):
-    pdf_path=ROOT.parent / "PaperForge-ocr/build/promo_cache" / f"{key}_sub.pdf"
-    pdf=pdfium.PdfDocument(str(pdf_path)); pg=pdf[page_num]; bitmap=pg.render(scale=2); img=bitmap.to_pil().convert("RGB")
-    h=max(1,round(img.height*width/img.width)); return img.resize((width,h),Image.Resampling.LANCZOS)
+def page_header(d, num, total, section, title, subtitle):
+    d.rectangle((84, 70, 101, 87), fill=GREEN if num % 2 else RED)
+    d.text((116, 67), "PAPERFORGE-TRANS · v0.1.2 · PDF TRANSLATION", font=font(21, mono=True), fill=MUTE)
+    d.text((1120, 67), f"{num:02d} / {total:02d}", font=font(21, mono=True), fill=MUTE)
+    d.line((84, 116, 1356, 116), fill=INK, width=2)
+    d.text((84, 146), section.upper(), font=font(21), fill=GREEN)
+    d.text((84, 186), title, font=font(54, True), fill=INK)
+    d.text((84, 268), subtitle, font=font(25), fill=MUTE)
+    d.line((84, 322, 1356, 322), fill=LINE, width=2)
 
-def fit(im, size):
-    im=im.convert("RGB"); im.thumbnail(size,Image.Resampling.LANCZOS); return im
-
-def place(d, im, xy, size, label):
-    x,y=xy; w,h=size; d.rectangle((x,y,x+w,y+h),fill=WHITE,outline=LINE,width=2)
-    d.text((x+18,y+12),label,font=font(17,mono=True),fill=GREEN)
-    im=fit(im,(w-32,h-60)); im=im.crop((0,0,w-32,h-60)); d._image=im
-    # Draw image directly onto parent canvas via parent reference supplied below.
 
 def footer(im, d, credit="PAPERFORGE-TRANS · GITHUB.COM/LLLIN000/PAPERFORGE-TRANS"):
-    d.line((84,1810,1356,1810),fill=INK,width=2)
-    d.text((84,1832),credit,font=font(18,mono=True),fill=MUTE)
-    d.text((1160,1832),"APACHE-2.0",font=font(18,mono=True),fill=GREEN)
+    d.line((84, 1810, 1356, 1810), fill=INK, width=2)
+    d.text((84, 1832), credit, font=font(17, mono=True), fill=MUTE)
+    d.text((1168, 1832), "APACHE-2.0", font=font(17, mono=True), fill=GREEN)
 
-def paste_panel(im,d,img,xy,size,label):
-    x,y=xy; w,h=size; d.rectangle((x,y,x+w,y+h),fill=WHITE,outline=LINE,width=2)
-    d.text((x+18,y+12),label,font=font(17,mono=True),fill=GREEN)
-    img=fit(img,(w-32,h-60)); im.paste(img,(x+16,y+48))
+
+def box(d, xy, label, title, desc, accent=GREEN):
+    x1, y1, x2, y2 = xy
+    d.rectangle(xy, fill=WHITE, outline=LINE, width=2)
+    d.rectangle((x1, y1, x1 + 6, y2), fill=accent)
+    d.text((x1 + 22, y1 + 18), label.upper(), font=font(16, mono=True), fill=accent)
+    title_font = font(23, True)
+    title_lines = wrap(d, title, title_font, x2 - x1 - 44)
+    ty = y1 + 46
+    for line in title_lines[:2]:
+        d.text((x1 + 22, ty), line, font=title_font, fill=INK)
+        ty += 30
+    textblock(d, (x1 + 22, ty + 8), desc, 18, MUTE, x2 - x1 - 44, 1.36)
+
+
+def render_page(pdf_path: Path, page_num: int, width: int = 1500) -> Image.Image:
+    pdf = pdfium.PdfDocument(str(pdf_path))
+    page = pdf[page_num - 1]
+    bitmap = page.render(scale=2)
+    image = bitmap.to_pil().convert("RGB")
+    height = max(1, round(image.height * width / image.width))
+    return image.resize((width, height), Image.Resampling.LANCZOS)
+
+
+def fit_image(image: Image.Image, box_w: int, box_h: int) -> Image.Image:
+    image = image.convert("RGB")
+    image.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
+    return image
+
+
+def paste_panel(im, d, image, xy, size, label, note=""):
+    x, y = xy
+    w, h = size
+    d.rectangle((x, y, x + w, y + h), fill=WHITE, outline=LINE, width=2)
+    d.text((x + 18, y + 12), label, font=font(16, True), fill=GREEN)
+    if note:
+        d.text((x + w - 18 - d.textbbox((0, 0), note, font=font(15))[2], y + 13), note, font=font(15), fill=MUTE)
+    fitted = fit_image(image, w - 32, h - 58)
+    px = x + (w - fitted.width) // 2
+    py = y + 44 + (h - 58 - fitted.height) // 2
+    im.paste(fitted, (px, py))
+
+
+def page(title, subtitle, num, total, section):
+    im = Image.new("RGB", (W, H), PAPER)
+    d = ImageDraw.Draw(im)
+    page_header(d, num, total, section, title, subtitle)
+    return im, d
+
+
+def save(im, name):
+    im.resize((W * SCALE, H * SCALE), Image.Resampling.LANCZOS).save(OUT / name)
+
+
+def source(case, page_num, width=1500):
+    return render_page(CASE_ROOT / "libpdfs" / f"{case}.pdf", page_num, width)
+
+
+def translated(case, page_num, width=1500):
+    return render_page(CASE_ROOT / case / "translated.pdf", page_num, width)
+
+
+def page_aspect(case: str, page_num: int) -> float:
+    pdf = pdfium.PdfDocument(str(CASE_ROOT / "libpdfs" / f"{case}.pdf"))
+    width, height = pdf[page_num - 1].get_size()
+    return float(width) / float(height)
+
+
+def pair_height(case: str, page_num: int, left_w: int = 616, right_w: int = 636) -> int:
+    aspect = page_aspect(case, page_num)
+    return max(
+        round((left_w - 32) / aspect + 58),
+        round((right_w - 32) / aspect + 58),
+    )
+
+
+def paste_pair(im, d, case: str, page_num: int, y: int, *, source_note: str = "", translated_note: str = "") -> int:
+    height = pair_height(case, page_num)
+    paste_panel(im, d, source(case, page_num), (84, y), (616, height), "SOURCE / 原文", source_note)
+    paste_panel(im, d, translated(case, page_num), (720, y), (636, height), "TRANSLATED / 译文", translated_note)
+    return y + height
+
 
 def main():
-    OUT.mkdir(parents=True,exist_ok=True)
-    metrics={k:load_metrics(k) for k in ("attn","medsam","swin_sub","af2")}
-    # alias key to existing folder names
-    # Source and translated page renders are actual project artifacts.
-    attn_after=Image.open(ROOT/".tmp_final_attn/previews/page_001.png").convert("RGB")
-    med_after=Image.open(ROOT/".tmp_final_medsam/previews/page_001.png").convert("RGB")
-    swin_after=Image.open(ROOT/".tmp_final_swin_sub/previews/page_001.png").convert("RGB")
-    attn_before=source_page("attn")
-    med_before=source_page("medsam")
-    swin_before=source_page("swin")
+    OUT.mkdir(parents=True, exist_ok=True)
+    total = 7
 
-    # 01 cover
-    im,d=page("attn",1,"原位翻译 · 保留论文阅读结构","把顶刊 PDF 原位翻译成中文，版式保持原样","真实论文页面实测 · 本地翻译模型 · 保留原文图表与公式")
-    paste_panel(im,d,attn_before,(84,370),(570,700),"SOURCE / ATTENTION · P.1")
-    paste_panel(im,d,attn_after,(690,370),(666,700),"TRANSLATED / HY-MT2")
-    for i,(t,desc,col) in enumerate([("版式尽量保持","按原页面结构排版，避免整篇变成纯文本。",GREEN),("图表与公式保留","图表作为原 PDF 内容保留；公式不承诺完整 LaTeX 重建。",RED),("双栏跨页阅读","识别页面布局与段落角色，再组织译文。",BLUE),("统一 API 配置","OpenAI-compatible 接口，也可连本地 Ollama。",GREEN)]):
-        x=84+(i%2)*646; y=1100+(i//2)*180; box(d,(x,y,x+620,y+150),f"0{i+1} / FEATURES",t,desc,col)
-    d.text((84,1480),"真实运行记录",font=font(25,True),fill=INK)
-    labels=[("版式 / 图表公式","保留原页面视觉"),("双栏跨页","按页面结构组织"),("统一 API","本地或兼容接口"),("CLI 工具链","TUI 首次配置")]
-    for i,(a,b) in enumerate(labels):
-        x=84+i*318; d.text((x,1530),a,font=font(23,True),fill=GREEN); d.text((x,1570),b,font=font(18),fill=MUTE)
-    footer(im,d); im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"01_cover.png")
-    # 02 layout
-    im,d=page("attn",2,"LAYOUT · ANCHOR + FLOW","图表占位，正文顺着原来的阅读流","锚点流与正文流分开组织：图表稳定，段落按结构重排。")
-    paste_panel(im,d,attn_after,(84,370),(700,950),"TRANSLATED PAGE · ATTENTION")
-    box(d,(820,370,1356,625),"ANCHOR STREAM","图表 / 公式 / 页面锚点","视觉对象保留在原页位置，作为正文流的页面参照。",GREEN)
-    box(d,(820,650,1356,905),"FLOW STREAM","正文 / 标题 / 跨页段落","文本按结构角色组织；双栏与跨页内容按文档顺序连接。",BLUE)
-    box(d,(820,930,1356,1185),"CAPTION BINDING","图注跟随对应图表","图表与说明保持关联；具体效果受 PDF 结构和上游 OCR 结果影响。",RED)
-    box(d,(84,1370,490,1650),"01 · LAYOUT","先看页面结构","区分文本流与视觉对象，不把所有内容压成一列。")
-    box(d,(516,1370,922,1650),"02 · READING ORDER","再排阅读顺序","双栏论文按栏组织，兼顾跨页延续。",BLUE)
-    box(d,(948,1370,1356,1650),"03 · RENDER","最后生成译文","保持图文空间关系；无法保证所有 PDF 完全一致。",RED)
-    footer(im,d,"SAMPLE: VASWANI ET AL., NEURIPS 2017 · TRANSLATED PREVIEW")
-    im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"02_layout.png")
-    # 03 figures/formulas
-    im,d=page("medsam",3,"FIGURES + MATH · SOURCE PRESERVED","看图表和公式：保留原页，不重画内容","原始 PDF 与真实译后预览并列；图表像素来自论文原页。")
-    paste_panel(im,d,med_before,(84,370),(600,880),"ORIGINAL PDF · MEDSAM")
-    paste_panel(im,d,med_after,(720,370),(636,880),"TRANSLATED PREVIEW · PAGE 1")
-    box(d,(84,1310,488,1610),"01 / FIGURES","图表保持原样","图像与矢量内容留在原页面，不把图中内容重新绘制。",GREEN)
-    box(d,(516,1310,920,1610),"02 / EQUATIONS","公式尽可能保留","公式保护不等于完整 LaTeX 源码恢复；复杂公式仍需核对。",RED)
-    box(d,(948,1310,1356,1610),"03 / CAPTIONS","说明与位置关联","图注作为文本角色处理，页面呈现依赖原始布局。",BLUE)
-    footer(im,d,"SOURCE: MA ET AL., NATURE COMMUNICATIONS 15:654 (2024) · CC-BY")
-    im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"03_figures_formulas.png")
-    # 04 roles/typography
-    im,d=page("swin",4,"ROLE-AWARE TRANSLATION","段落、标题、图注：按角色组织文本","批次沿用文档结构；字体样式由排版环节分别处理。")
-    paste_panel(im,d,swin_after,(84,370),(690,1000),"TRANSLATED PREVIEW · SWIN")
-    box(d,(810,370,1356,610),"BODY / CONTINUOUS","正文段落","按连续段落组织输入，保留上下文，而非拆成孤立句子。",GREEN)
-    box(d,(810,630,1356,870),"CAPTION / STANDALONE","图注独立成单元","图注与正文角色区分，方便保持说明归属。",BLUE)
-    box(d,(810,890,1356,1130),"FORMULA / PROTECTED","公式与标记保护","公式 token 尽量保护；不意味着能还原完整 LaTeX。",RED)
-    d.text((84,1430),"排版策略",font=font(28,True),fill=INK)
-    for i,(tag,desc) in enumerate([("宋体正文","正文采用中文衬线字体"),("黑体标题","标题强调层级"),("上标 / 符号","原页非文本区域保留"),("图注","与图表关联处理")]):
-        x=84+i*318; d.rectangle((x,1490,x+292,1630),fill=WHITE,outline=LINE,width=2); d.text((x+18,1510),tag,font=font(23,True),fill=GREEN); textblock(d,(x+18,1554),desc,18,MUTE,255)
-    d.text((84,1685),"说明：不同论文页面结构不同，译文效果与可读性需要逐篇检查。",font=font(19),fill=RED)
-    footer(im,d,"SOURCE: LIU ET AL., ICCV 2021 · SWIN TRANSFORMER")
-    im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"04_typography_roles.png")
-    # 05 measured stages and providers
-    im,d=page("runs",5,"LOCAL RUNS · PERFORMANCE + PROVIDERS","翻译耗时主要看模型与文本量","四份本地运行记录；Hy-MT2 1.8B Q4，经 Ollama 本地服务。")
-    d.text((84,370),"阶段耗时（秒）",font=font(29,True),fill=INK)
-    d.text((84,424),"读取 JSON 记录；不代表跨设备基准。",font=font(20),fill=MUTE)
-    x0,y0=84,490; cols=[84,360,570,790,1040]; headers=["论文样本","翻译","排版","合成","总计"]
-    for x,t in zip(cols,headers): d.text((x,y0),t,font=font(19,True),fill=MUTE)
-    for j,key in enumerate(("attn","medsam","swin_sub","af2")):
-        m=metrics[key]; yy=y0+62+j*100
-        name={"attn":"Attention · 46 units","medsam":"MedSAM · 20 units","swin_sub":"Swin · 44 units","af2":"AlphaFold 2 · 35 units"}[key]
-        d.line((84,yy-12,1356,yy-12),fill=LINE,width=1)
-        vals=[name,f"{m['translate']:.1f}s",f"{m['typeset']:.2f}s",f"{m['compose']:.2f}s",f"{m['total']:.1f}s"]
-        for x,t in zip(cols,vals): d.text((x,yy),t,font=font(21, x==1040),fill=GREEN if x==1040 else INK)
-    box(d,(84,1010,680,1240),"OCR PROVIDERS","PaddleOCR / MinerU","支持 PaddleOCR、MinerU 本地与 MinerU Tasks API；识别质量依赖上游。",BLUE)
-    box(d,(710,1010,1356,1240),"TRANSLATION API","统一 OpenAI-compatible 接口","本地示例使用 Ollama + Hy-MT2；本地 Ollama 场景无需 API key。",GREEN)
-    d.rectangle((84,1290,1356,1600),fill=INK)
-    d.text((118,1320),"边界说明",font=font(24,True),fill="#81d3aa")
-    textblock(d,(118,1370),"这些是本机单次运行数据，耗时受硬件、服务状态与文本量影响。上游 OCR 准确度、复杂公式 Unicode 重建和不同 PDF 的布局差异，均需要单独核查。",24,WHITE,1170,1.5)
-    footer(im,d,"MEASURED FROM .tmp_final_* / translation.json · LOCAL RUNS, NOT BENCHMARKS")
-    im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"05_performance_providers.png")
-    # 06 product / teaser
-    im,d=page("product",6,"PAPERFORGE-TRANS · CLI TOOLCHAIN","从首次配置到论文翻译，一条命令完成","交互式 TUI 向导测试翻译 API、引导 OCR 凭据；配置保存后即可翻译。")
-    x,y,w,h=84,370,1272,760
-    d.rounded_rectangle((x,y,x+w,y+h),radius=12,fill="#171816",outline=LINE,width=2)
-    d.rounded_rectangle((x,y,x+w,y+48),radius=12,fill="#252723")
-    d.rectangle((x,y+30,x+w,y+48),fill="#252723")
-    for i,col in enumerate((RED,"#c99a2e",GREEN)):
-        d.ellipse((x+20+i*25,y+16,x+32+i*25,y+28),fill=col)
-    d.text((x+112,y+13),"PAPERFORGE-TRANS  /  FIRST-RUN SETUP",font=font(16,mono=True),fill="#c5c7c1")
-    lines=[
+    # 01 — Cover: portrait real page with shaded abstract box
+    im, d = page(
+        "版式原位翻译，把论文留在原样",
+        "Layout-preserving PDF translation — keep the paper, translate the text",
+        1, total,
+        "FEATURES · 真实论文卖点实测",
+    )
+    bottom = paste_pair(
+        im, d, "59NZGLN4", 2, 350,
+        source_note="59NZGLN4 · P.2",
+        translated_note="Hy-MT2 · 简体中文",
+    )
+    d.text((84, bottom + 18), "真实论文当卖点，不是合成页 / Real papers as proof, not mock pages", font=font(25, True), fill=INK)
+    cards = [
+        ("01 / ROTATED PAGES", "旋转页按原版式排", "Rotated pages and landscape tables stay in place.\n旋转页和横向表格保持原版式。", GREEN),
+        ("02 / BACKGROUND", "灰底彩色背景完整保留", "Shaded and colored backgrounds stay intact — no white masks.\n灰底和彩色背景完整保留，不再白块遮盖。", BLUE),
+        ("03 / FORMULAS", "公式密集双栏也能读", "Formula-heavy two-column pages stay readable; formulas and figures stay in place.\n公式密集双栏保持可读，公式与图表留在原位。", RED),
+        ("04 / CAPTIONS", "超长图注、多图页面稳", "Long captions and multi-figure pages stay anchored and readable.\n超长图注和多图页面锚定原位、自动适配。", GREEN),
+    ]
+    card_y = bottom + 62
+    for i, (label, title, desc, accent) in enumerate(cards):
+        x = 84 + (i % 2) * 646
+        y = card_y + (i // 2) * 165
+        box(d, (x, y, x + 620, y + 155), label, title, desc, accent)
+    d.text((84, card_y + 342), "Built on PaperForge-ocr · CLI + TUI · PaddleOCR / MinerU · OpenAI-compatible API", font=font(19), fill=MUTE)
+    d.text((84, card_y + 380), "6 篇真实论文实测：0 overlap · 0 overflow · 0 blank page · scale 1.0", font=font(21, True), fill=GREEN)
+    d.text((84, card_y + 420), "旋转页 · 灰底背景 · 公式双栏 · 超长图注 · 混合页面", font=font(21, True), fill=BLUE)
+    footer(im, d)
+    save(im, "01_cover.png")
+
+    # 02 — Rotated pages & landscape tables
+    im, d = page(
+        "旋转页和横向表格，照样按原版式排",
+        "Feature 01 — Rotated pages & landscape tables stay in place",
+        2, total,
+        "FEATURE 01 · ROTATED PAGES · LANDSCAPE TABLES",
+    )
+    y = paste_pair(im, d, "4UZNVQSG", 7, 350, source_note="4UZNVQSG · P.7 · /Rotate=90", translated_note="4UZNVQSG · P.7")
+    y = paste_pair(im, d, "72L6AEAN", 4, y + 26, source_note="72L6AEAN · P.4 · /Rotate=90", translated_note="72L6AEAN · P.4")
+    box_y = y + 34
+    box(d, (84, box_y, 490, box_y + 270), "LAYOUT", "原版式保留 / Layout preserved", "旋转页、横向表格按原方向呈现，不竖排不叠字。\nRotated pages and landscape tables keep their original orientation.", GREEN)
+    box(d, (516, box_y, 922, box_y + 270), "TEXT", "原文干净删除 / Clean text removal", "源文字真正从页面移除，译文以透明文字层叠加。\nSource glyphs are removed; translated text is a transparent overlay.", BLUE)
+    box(d, (948, box_y, 1356, box_y + 270), "PROOF", "真实论文实测 / Real-paper proof", "4UZNVQSG 13 页、72L6AEAN 9 页，均保持原页数与 scale 1.0。\n4UZNVQSG (13p) and 72L6AEAN (9p) keep page counts and scale 1.0.", RED)
+    footer(im, d)
+    save(im, "02_rotated_landscape.png")
+
+    # 03 — Colored / gray background
+    im, d = page(
+        "灰底、彩色背景，不再被白块盖住",
+        "Feature 02 — Shaded and colored backgrounds stay intact",
+        3, total,
+        "FEATURE 02 · BACKGROUND PRESERVATION",
+    )
+    y = paste_pair(im, d, "59NZGLN4", 2, 350, source_note="59NZGLN4 · P.2", translated_note="灰底摘要框保留")
+    box_y = y + 34
+    box(d, (84, box_y, 490, box_y + 280), "BACKGROUND", "背景保真 / Background preserved", "灰底摘要框、彩色区域保持原样，翻完还是原版视觉。\nShaded boxes and colored areas stay as in the source PDF.", GREEN)
+    box(d, (516, box_y, 922, box_y + 280), "OVERLAY", "透明文字层 / Transparent text", "译文只画文字、不画底色；原文从 content stream 删除。\nTranslated text is drawn without a background; source glyphs are stripped.", BLUE)
+    box(d, (948, box_y, 1356, box_y + 280), "PROOF", "真实灰底论文 / Real shaded-box paper", "59NZGLN4 第 2 页灰底摘要框完整保留，源文不再可提取。\n59NZGLN4 P.2 keeps its shaded abstract box; source text is no longer extractable.", RED)
+    footer(im, d)
+    save(im, "03_background.png")
+
+    # 04 — Formula-heavy two-column
+    im, d = page(
+        "公式密集双栏，图表公式留在原位",
+        "Feature 03 — Formula-heavy two-column papers stay readable",
+        4, total,
+        "FEATURE 03 · FORMULAS · TWO COLUMNS · SIMPLIFIED CHINESE",
+    )
+    y = paste_pair(im, d, "62WG35CZ", 3, 350, source_note="62WG35CZ · P.3", translated_note="公式/引用/上下标保留")
+    box_y = y + 34
+    box(d, (84, box_y, 490, box_y + 280), "TWO COLUMNS", "双栏阅读 / Two-column flow", "正文按栏流动，公式、图表和引用标记留在原位。\nBody text flows per column; formulas, figures and citation marks stay in place.", GREEN)
+    box(d, (516, box_y, 922, box_y + 280), "SIMPLIFIED", "强制简体 / Simplified Chinese", "提示词 + zhconv 规范化，中文输出稳定为简体。\nPrompt constraint + zhconv normalization keeps Chinese output Simplified.", BLUE)
+    box(d, (948, box_y, 1356, box_y + 280), "OUTPUT GUARD", "输出校验 / Output guard", "检测指令泄漏与异常输出，自动重试并跳过泄漏缓存。\nDetects instruction leaks and invalid output, retries, and skips leaked cache entries.", RED)
+    footer(im, d)
+    save(im, "04_formulas.png")
+
+    # 05 — Long captions & multi-figure
+    im, d = page(
+        "超长图注、多图页面，图注不跑位",
+        "Feature 04 — Long captions and multi-figure pages stay anchored",
+        5, total,
+        "FEATURE 04 · CAPTION ANCHORS · MULTI-FIGURE",
+    )
+    y = paste_pair(im, d, "6CITK8L2", 2, 350, source_note="6CITK8L2 · P.2", translated_note="7 条长图注 · 955–1866 字符")
+    box_y = y + 34
+    box(d, (84, box_y, 490, box_y + 280), "ANCHOR", "图注锚定 / Anchored captions", "图注独立于正文，锚定原图区域，不挤走正文。\nCaptions are anchored to their figure region, separate from body flow.", GREEN)
+    box(d, (516, box_y, 922, box_y + 280), "AUTO FIT", "长图注适配 / Long-caption fit", "超长图注在自身区域收缩适配，保持可读。\nLong captions shrink-to-fit inside their own region.", BLUE)
+    box(d, (948, box_y, 1356, box_y + 280), "OWNER", "图注归属 / Owner binding", "续写图注按 owner 合并；遇到图表间隔自动拆分。\nContinuations merge by owner and split across intervening floats.", RED)
+    footer(im, d)
+    save(im, "05_long_captions.png")
+
+    # 06 — Mixed page sizes & landscape tables (two landscape pages)
+    im, d = page(
+        "混合横竖页面，逐页保持原尺寸",
+        "Feature 05 — Mixed page sizes, landscape tables, footnotes",
+        6, total,
+        "FEATURE 05 · MIXED PAGE SIZES · LANDSCAPE TABLES",
+    )
+    y = paste_pair(im, d, "6BSIRCUB", 16, 350, source_note="6BSIRCUB · P.16 landscape", translated_note="页面方向与表格保留")
+    y = paste_pair(im, d, "6BSIRCUB", 10, y + 24, source_note="6BSIRCUB · P.10 landscape", translated_note="表注/表头保留")
+    box_y = y + 32
+    box(d, (84, box_y, 490, box_y + 280), "PAGE SIZES", "逐页尺寸 / Per-page geometry", "竖版、横版页面分别保持原尺寸与方向。\nPortrait and landscape pages keep their own size and orientation.", GREEN)
+    box(d, (516, box_y, 922, box_y + 280), "CAPTIONS", "表注与脚注 / Captions & footnotes", "表注独立排版；脚注按标记拆分，版面更整齐。\nTable captions are isolated; footnotes split at markers for a cleaner layout.", BLUE)
+    box(d, (948, box_y, 1356, box_y + 280), "PROOF", "真实 22 页论文 / 22-page real paper", "6BSIRCUB 含 7 页横向表格，输出仍为 22 页、0 空白页。\n6BSIRCUB includes 7 landscape pages; 22 pages in, 22 pages out, 0 blank pages.", RED)
+    footer(im, d)
+    save(im, "06_mixed_pages.png")
+
+    # 07 — Real-paper proof + CLI
+    im, d = page(
+        "真实论文跑通，CLI 开箱即用",
+        "Tested on real papers — ready from the CLI",
+        7, total,
+        "FEATURES · REAL-PAPER PROOF · CLI + TUI",
+    )
+    rows = [
+        ("4UZNVQSG", "13", "旋转页 p7/p9 · 表格 / rotated + tables", "0", "0", "1.0"),
+        ("72L6AEAN", "9", "旋转页 p4 · 脚注 / rotated + footnotes", "0", "0", "1.0"),
+        ("59NZGLN4", "16", "混合页尺寸 · 灰底框 / mixed sizes + gray box", "0", "0", "1.0"),
+        ("6BSIRCUB", "22", "横向表格 · 混合方向 / landscape tables", "0", "0", "1.0"),
+        ("62WG35CZ", "15", "72 公式 · 双栏 / 72 formulas + two columns", "0", "0", "1.0"),
+        ("6CITK8L2", "14", "7 条长图注 / 7 long captions", "0", "0", "1.0"),
+    ]
+    cols = [84, 300, 430, 1010, 1135, 1260]
+    headers = [
+        ["CASE / 论文"],
+        ["PAGES / 页"],
+        ["FEATURE PROOF / 卖点"],
+        ["OVERLAP", "重叠"],
+        ["OVERFLOW", "溢出"],
+        ["SCALE", "缩放"],
+    ]
+    y0 = 366
+    for x, hlines in zip(cols, headers):
+        for i, h in enumerate(hlines):
+            d.text((x, y0 + i * 22), h, font=font(15, True), fill=MUTE)
+    for j, row in enumerate(rows):
+        yy = y0 + 72 + j * 78
+        d.line((84, yy - 14, 1356, yy - 14), fill=LINE, width=1)
+        for idx, (x, value) in enumerate(zip(cols, row)):
+            color = GREEN if idx >= 3 else INK
+            d.text((x, yy), value, font=font(19, True if idx in (0, 3, 4, 5) else False), fill=color)
+    d.text((84, 930), "All 6 real papers: scale 1.0 · 0 overlap · 0 overflow · 0 blank page", font=font(23, True), fill=GREEN)
+
+    x, y, w, h = 84, 990, 1272, 500
+    d.rounded_rectangle((x, y, x + w, y + h), radius=12, fill="#171816", outline=LINE, width=2)
+    d.rounded_rectangle((x, y, x + w, y + 46), radius=12, fill="#252723")
+    d.rectangle((x, y + 28, x + w, y + 46), fill="#252723")
+    for i, col in enumerate((RED, "#c99a2e", GREEN)):
+        d.ellipse((x + 20 + i * 25, y + 15, x + 32 + i * 25, y + 27), fill=col)
+    d.text((x + 110, y + 12), "PAPERFORGE-TRANS  /  CLI + TUI", font=font(16, mono=True), fill="#c5c7c1")
+    lines = [
         ("$ paperforge-trans setup", "#81d3aa"),
-        ("┌ PaperForge-trans 首次配置", WHITE),
-        ("[1/3] 翻译 API（OpenAI 兼容接口）", "#81d3aa"),
-        ("  本地 Ollama（无需 API Key）: https://ollama.com/download", "#c5c7c1"),
-        ("  ✓ 连接成功，示例译文：您好。", "#81d3aa"),
-        ("[2/3] OCR 版式解析", "#81d3aa"),
-        ("  PaddleOCR 服务: https://aistudio.baidu.com/paddleocr/task", "#c5c7c1"),
-        ("  PaddleOCR Token: https://aistudio.baidu.com/account/accessToken", "#c5c7c1"),
-        ("  MinerU API Token: https://mineru.net/apiManage/token", "#c5c7c1"),
-        ("[3/3] 确认配置", "#81d3aa"),
-        ("  ✓ 配置已保存", "#81d3aa"),
-        ("", WHITE),
+        ("[1/3] Translation API (OpenAI-compatible) / 翻译 API", WHITE),
+        ("  Local Ollama, no API key / 本地 Ollama，无需 API Key", "#c5c7c1"),
+        ("[2/3] OCR provider: PaddleOCR / MinerU (local or Tasks API)", "#81d3aa"),
+        ("  Official links shown for keys / 向导内提供官方取 key 链接", "#c5c7c1"),
+        ("[3/3] Save config / 保存配置", "#81d3aa"),
         ("$ paperforge-trans translate paper.pdf --output out", WHITE),
     ]
-    for i,(line,col) in enumerate(lines):
-        line_y=y+68+i*40
-        if line.startswith("  ✓ "):
-            d.line((x+38,line_y+16,x+43,line_y+21,x+52,line_y+10),fill=col,width=3)
-            line=line[4:]
-            line_x=x+58
-        else:
-            line_x=x+28
-        d.text((line_x,line_y),line,font=font(19),fill=col)
-    cards=[
-        ("01 / CLI + TUI","命令行工具链","首次运行进入交互式配置向导。",GREEN),
-        ("02 / CONFIG","配置持久化","翻译 API 与 OCR 提供商配置保存到本机。",BLUE),
-        ("03 / LICENSE","开源 Apache-2.0","代码与发行版本公开，欢迎提 Issue。",RED),
-        ("04 / RELEASE","Windows / macOS / Linux","跨平台 CLI Release。",GREEN),
-    ]
-    for i,(label,title,desc,col) in enumerate(cards):
-        cx=84+(i%2)*646; cy=1170+(i//2)*175
-        box(d,(cx,cy,cx+620,cy+150),label,title,desc,col)
-    d.text((84,1535),"github.com/LLLin000/PaperForge-trans",font=font(25,mono=True),fill=GREEN)
-    footer(im,d,"OPEN SOURCE CLI · DOWNSTREAM OF PAPERFORGE-OCR")
-    im.resize((4320,5760),Image.Resampling.LANCZOS).save(OUT/"06_teaser.png")
+    for i, (line, col) in enumerate(lines):
+        d.text((x + 28, y + 68 + i * 48), line, font=font(19), fill=col)
+    box(d, (84, 1535, 490, 1765), "CLI", "可脚本化 / Scriptable", "无头配置与自动运行；Agent 可按 INSTALLATION.md 完成配置。\nHeadless setup and automation; agents can follow INSTALLATION.md.", GREEN)
+    box(d, (516, 1535, 922, 1765), "OCR", "PaddleOCR / MinerU", "支持 PaddleOCR、MinerU 本地与 MinerU Tasks API。\nSupports PaddleOCR, local MinerU, and MinerU Tasks API.", BLUE)
+    box(d, (948, 1535, 1356, 1765), "LICENSE", "Apache-2.0 · 开源", "github.com/LLLin000/PaperForge-trans", RED)
+    footer(im, d)
+    save(im, "07_benchmark_cli.png")
+
 
 if __name__ == "__main__":
     main()

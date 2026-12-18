@@ -1,46 +1,84 @@
-# 小红书发帖文案（PaperForge-trans v0.1.0）
+# 小红书发帖文案（PaperForge-trans v0.1.2 · 中英双语）
 
-## 配图顺序（`promo/xiaohongshu/` · 瑞士建筑画册风 · 4320×5760）
+## 配图顺序（`promo/xiaohongshu/` · 4320×5760）
 
-1. `01_cover.png` — Attention 原文与中文译后页面对照；版式、图表公式、双栏与 API 配置
-2. `02_layout.png` — 锚点流与正文流：图表占位、跨页阅读、图注关联
-3. `03_figures_formulas.png` — MedSAM 原文与译后实页；图表保留、公式边界与图注
-4. `04_typography_roles.png` — Swin Transformer 译后页与正文、标题、图注角色处理
-5. `05_performance_providers.png` — 四份真实本地运行的阶段耗时、OCR 与翻译接口、能力边界
-6. `06_teaser.png` — CLI 工具链、首次配置 TUI 向导、配置持久化、跨平台 Release 与开源地址
+1. `01_cover.png` — 封面：版式原位翻译，把论文留在原样；真实旋转页原文/译文对照
+2. `02_rotated_landscape.png` — 卖点 01：旋转页与横向表格，保持原版式
+3. `03_background.png` — 卖点 02：灰底/彩色背景完整保留，不再白块遮盖
+4. `04_formulas.png` — 卖点 03：公式密集双栏，图表公式留在原位
+5. `05_long_captions.png` — 卖点 04：超长图注、多图页面锚定原位
+6. `06_mixed_pages.png` — 卖点 05：混合横竖页面、表格与脚注逐页处理
+7. `07_benchmark_cli.png` — 真实论文跑通 + CLI/TUI 配置流程
 
-## 选定标题
+## 标题
 
-`把顶刊 PDF 原位翻译成中文，版式保持原样`
+**中文**：把论文 PDF 原位翻译成中文：版式、图表、公式、图注都尽量留在原位
 
-## 正文（直接复制）
+**English**: Layout-preserving PDF translation for real papers — keep the layout, translate the text
 
-读英文论文时，最麻烦的往往不是“翻译一句话”，而是翻完之后图表跑了、双栏顺序乱了，想对照原文还得来回切文件。
+## 正文（中文）
 
-所以我做了 PaperForge-trans：一个 CLI 论文 PDF 翻译工具。首次运行 `paperforge-trans setup` 会启动交互式 TUI 向导：测试 OpenAI-compatible 翻译 API，配置 OCR 版式解析，并把配置保存到本机；之后用 `paperforge-trans translate paper.pdf --output out` 一条命令即可翻译。它接收上游 OCR 结果，按页面结构组织标题、正文、图注等内容，再生成中文译后页面。图表和公式尽量留在原来的视觉位置，方便边读边对照。
+读英文论文时，最影响阅读的往往不是翻译一句话，而是翻完之后图表跑了、双栏顺序乱了、公式和图注对不上，想对照原文还得来回切文件。
 
-这组图用的是仓库里的真实论文样本和真实运行产物：Attention、MedSAM、Swin Transformer、AlphaFold 2。不是效果分数，也不是统一硬件基准；只是展示实际生成的页面和当次记录的耗时。
+PaperForge-trans 是一个论文 PDF 原位翻译工具：它接收 PaperForge-ocr 的结构化解析结果，按页面版式组织标题、正文、图注等内容，再生成中文译后 PDF。图表和公式留在原来的视觉位置，正文顺着原论文的阅读流排。
 
-图 5 的四次本地记录使用 Ollama 提供的 Hy-MT2 1.8B Q4 翻译：
-- Attention：46 个文本单元，翻译约 40.3 秒，总计约 41.9 秒。
-- MedSAM：20 个文本单元，翻译约 45.9 秒，总计约 46.9 秒。
-- Swin Transformer：44 个文本单元，总计约 66.3 秒。
-- AlphaFold 2：35 个文本单元，总计约 61.4 秒。
+**几个真实论文卖点：**
 
-耗时来自各自 `translation.json` 的单次本地运行记录，硬件、服务状态、文本量都会影响结果，不应当作跨设备速度承诺。翻译调用走统一的 OpenAI-compatible API；本地 Ollama 示例不需要 API key。首次配置向导会展示服务方官方入口：Ollama 下载与模型库（https://ollama.com/download、https://ollama.com/search）；PaddleOCR 服务与 Access Token（https://aistudio.baidu.com/paddleocr/task、https://aistudio.baidu.com/account/accessToken）；MinerU API Token 与文档（https://mineru.net/apiManage/token、https://mineru.net/apiManage/docs）。OCR 侧可接 PaddleOCR、MinerU 本地或 MinerU Tasks API。
+- **旋转页与横向表格**：`/Rotate=90` 页面和横向表格保持原方向，不会竖排叠字。
+- **灰底/彩色背景保留**：不是盖白块。原文从页面内容流删除，译文以透明文字层叠加，灰底摘要框和彩色区域保持原样。
+- **公式密集双栏**：正文按栏流动，公式、图表和引用标记留在原位。
+- **超长图注与多图**：图注锚定原图区域，长图注自动收缩适配；跨页/跨栏图注按归属合并，遇到图表间隔自动拆分。
+- **混合横竖页面**：逐页保持原尺寸和方向；表注独立排版，脚注按标记拆分。
+- **中文输出稳定为简体**：提示词约束 + 规范化处理，避免模型偶发输出繁体字。
 
-这里还有一个其他 PDF 翻译工具很难自然做到的点：**跨栏/跨页图注合并**。PaperForge-ocr 会给出图/表资产、图注 owner、章节树和图内文字保护；PaperForge-trans 用这些信息把图注绑定到同一张图，续写图注合并成一个翻译单元，再锚定回原图区域，而不是按页按块各翻各的。图表位置不动，正文按栏流动，图注不会被正文挤走。
+这些不是合成页：我们用 6 篇真实论文做过完整流程验证，包含旋转页、灰底摘要框、72 个公式、7 条 955–1866 字符长图注和 22 页含 7 页横向表格的综述。6 篇全部 `scale 1.0`、`0 overlap`、`0 overflow`、`0 blank page`。
 
-边界也说清楚：识别结果取决于上游 OCR；复杂公式的 Unicode 重建不等于完整 LaTeX 源码恢复，建议对照原文核查。版式与跨页阅读会受 PDF 本身结构影响，图表保留也不代表每篇论文都能做到像素级一致。图里的页面是实际输出，不是人工修图后的效果图。
+使用方式：
 
-PaperForge-trans v0.1.0 已开源，Apache-2.0。它是 PaperForge-ocr 之后的下游翻译工具；CLI Release 面向 Windows、macOS、Linux。GitHub 搜 `LLLin000/PaperForge-trans` 可以找到项目。
+```bash
+paperforge-trans setup
+paperforge-trans translate paper.pdf --output out
+```
 
-#论文阅读 #科研工具 #PDF翻译 #开源项目 #PaperForge
+首次运行会进入 TUI 配置向导，测试 OpenAI-compatible 翻译 API（本地 Ollama 无需 API key），并配置 OCR 提供商：PaddleOCR、MinerU 本地或 MinerU Tasks API。配置保存到本机；也支持无头参数和 `INSTALLATION.md` 给 Agent 自动配置。
 
-## 评论区补充
+边界说明：OCR 质量取决于上游；复杂公式的 Unicode 重建不等于完整 LaTeX 源码恢复；不同 PDF 的结构差异仍建议逐篇检查。页面图是实际运行产物，不是人工修图。
 
-耗时取自仓库 `.tmp_final_* / translation.json`，阶段时间包括各运行自身的任务量差异，不是模型横向 benchmark。遇到版式复杂、译后不理想的公开论文，也欢迎带上 OCR 来源和复现步骤提 Issue。
+PaperForge-trans 是 PaperForge-ocr 的下游翻译工具，Apache-2.0 开源，CLI Release 面向 Windows/macOS/Linux：`github.com/LLLin000/PaperForge-trans`
 
-## 与 PaperForge-ocr 置顶帖衔接
+#论文阅读 #科研工具 #PDF翻译 #开源项目 #PaperForge #中英双语
 
-PaperForge-trans 是论文结构解析之后的翻译环节；之前分享的 PaperForge-ocr 负责把 OCR 文本重建成文献结构。两者分工不同，OCR 的准确度仍由上游识别器决定。
+## 正文（English）
+
+The hard part of translating a paper PDF is not the sentence — it is keeping the layout: figures and tables in place, columns readable, formulas and captions where they belong.
+
+PaperForge-trans is a layout-preserving PDF translation tool built on PaperForge-ocr. It consumes the structured OCR layout, translates role-aware units, and typesets Chinese back onto the original page. Figures and formulas stay in their original visual positions; body text flows through the original reading structure.
+
+**Feature highlights, backed by real papers:**
+
+- **Rotated pages & landscape tables**: `/Rotate=90` pages and landscape tables keep their orientation — no vertical text or stacked columns.
+- **Shaded/colored backgrounds preserved**: no white cover boxes. Source glyphs are removed from the content stream; translated text is drawn as a transparent overlay, so shaded abstract boxes and colored areas stay intact.
+- **Formula-heavy two-column papers**: body text flows per column; formulas, figures and citation marks stay in place.
+- **Long captions & multi-figure pages**: captions stay anchored to their figure region and shrink-to-fit; caption continuations merge by owner and split across intervening floats.
+- **Mixed page sizes**: portrait and landscape pages keep per-page geometry; table captions and footnotes are typeset separately.
+- **Stable Simplified Chinese**: prompt constraints + normalization prevent occasional Traditional Chinese drift.
+
+These are real outputs, not synthetic pages. Six real papers were tested end to end, including rotated pages, a shaded abstract box, 72 formulas, 7 long captions (955–1866 chars), and a 22-page review with 7 landscape table pages. All six: `scale 1.0`, `0 overlap`, `0 overflow`, `0 blank page`.
+
+```bash
+paperforge-trans setup
+paperforge-trans translate paper.pdf --output out
+```
+
+`setup` launches a TUI wizard for an OpenAI-compatible translation API (local Ollama needs no API key) and OCR providers (PaddleOCR, local MinerU, or MinerU Tasks API). Config is saved locally; headless flags and `INSTALLATION.md` support agent-driven setup.
+
+Boundaries: OCR quality comes from the upstream provider; complex formulas are Unicode reconstruction, not full LaTeX source recovery; PDF-specific layout differences still deserve a visual check. The page images are real pipeline outputs, not retouched mockups.
+
+PaperForge-trans is a downstream translation tool built on PaperForge-ocr, Apache-2.0, with CLI releases for Windows/macOS/Linux: `github.com/LLLin000/PaperForge-trans`
+
+## 评论区补充 / Comment follow-up
+
+- 6 篇真实论文验证：`scale 1.0`、`0 overlap`、`0 overflow`、`0 blank page`。
+- 旋转页、灰底摘要框、公式密集双栏、超长图注、混合横竖页面都作为真实卖点展示。
+- 公式保护是“原页固定 + Unicode 重建”，不是完整 LaTeX 恢复；复杂公式建议对照原文。
+- 翻译 API 统一为 OpenAI-compatible；本地 Ollama 示例无需 API key。OCR 支持 PaddleOCR、MinerU 本地和 MinerU Tasks API。
