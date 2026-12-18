@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import statistics
 
 from .bundle import LoadedBundle
@@ -10,6 +11,7 @@ from .models import BODY_ROLES, Block, Frame, LayoutSkeleton, Rect, is_translata
 _ANCHOR_ROLES = frozenset(
     {"paper_title", "abstract_body", "figure_caption", "table_caption", "footnote"}
 )
+_NEW_FOOTNOTE_RE = re.compile(r"^\s*(?:\$\s*\^\s*(?:\{[^}]*\}|[*∗†‡\d])\s*\$|[†‡*∗]|<sup>)")
 
 
 def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
@@ -34,8 +36,9 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
         if block.role != "footnote":
             continue
         matched: int | None = None
+        starts_new = bool(_NEW_FOOTNOTE_RE.match(block.text))
         for index, group in enumerate(footnote_groups):
-            if group[0].page != block.page:
+            if starts_new or group[0].page != block.page:
                 continue
             union = Rect.from_union([b.rect for b in group])
             if union.horizontal_overlap(block.rect) > 1.0:
@@ -63,7 +66,7 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
     for block in bundle.blocks:
         all_by_page.setdefault(block.page, []).append(block)
 
-    def slot_rect(group: list[Block], page_h: float) -> Rect:
+    def slot_rect(group: list[Block], page_h: float, *, margin: float) -> Rect:
         base = Rect.from_union([b.rect for b in group])
         group_ids = {b.block_id for b in group}
         blockers = [
@@ -71,10 +74,11 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
             for b in all_by_page.get(group[0].page, [])
             if b.block_id not in group_ids
             and b.rect.horizontal_overlap(base) > 1.0
-            and b.rect.y0 >= base.y1 - 1.0
+            and b.rect.y0 > base.y0 + 1.0
+            and b.rect.y1 > base.y0 + 1.0
         ]
         next_y = min(blockers) if blockers else page_h * 0.93
-        return Rect(base.x0, base.y0, base.x1, max(base.y1, next_y - 4.0))
+        return Rect(base.x0, base.y0, base.x1, max(base.y1, next_y - margin))
 
     frames: list[Frame] = []
     for group in grouped:
@@ -87,7 +91,7 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
                 frame_id=f"f{order:03d}_p{block.page}",
                 page=block.page,
                 column=-1 if is_anchor else 0,
-                rect=slot_rect(group, page_h),
+                rect=slot_rect(group, page_h, margin=4.0 if is_anchor else 0.2),
                 order=min(b.reading_order for b in group),
                 block_ids=[b.block_id for b in group],
             )

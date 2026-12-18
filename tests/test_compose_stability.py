@@ -71,7 +71,9 @@ def test_compose_preserves_metadata_outlines_and_annotations(tmp_path: Path) -> 
     assert result.metadata.title == "Stability fixture"
     assert result.outline
     assert len(result.pages[0].get("/Annots", [])) >= 1
-    assert "译文正文" in (result.pages[0].extract_text() or "")
+    extracted = result.pages[0].extract_text() or ""
+    assert "译文正文" in extracted
+    assert "original text" not in extracted
 
 
 def test_pipeline_rejects_password_protected_pdf(tmp_path: Path) -> None:
@@ -116,3 +118,55 @@ def test_pipeline_rejects_malformed_pdf(tmp_path: Path) -> None:
                 layout_only=True,
             )
         )
+
+
+def test_compose_strips_rotated_source_text_and_preserves_rotation(tmp_path: Path) -> None:
+    pytest.importorskip("reportlab")
+    pytest.importorskip("pypdf")
+    typography = resolve_typography()
+    if typography is None:
+        pytest.skip("No CJK-capable font available")
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.pdfgen import canvas
+
+    source = tmp_path / "rotated.pdf"
+    c = canvas.Canvas(str(source), pagesize=(300, 400))
+    c.saveState()
+    c.translate(40, 300)
+    c.rotate(90)
+    c.setFont("Helvetica", 10)
+    c.drawString(0, 0, "original rotated text")
+    c.restoreState()
+    c.showPage()
+    c.save()
+    writer = PdfWriter(clone_from=PdfReader(str(source)))
+    writer.pages[0].rotate(90)
+    rotated = tmp_path / "rotated_source.pdf"
+    with rotated.open("wb") as fh:
+        writer.write(fh)
+
+    block = Block("p1_b0", 1, "body_paragraph", "original rotated text", Rect(295, 35, 390, 55), 1, font_size=10.0)
+    layout = LayoutSkeleton(
+        doc_id="rotated",
+        page_sizes={1: (400.0, 300.0)},
+        blocks=[block],
+        floats=[],
+        frames=[Frame("f1", 1, 0, Rect(295, 35, 390, 200), 1, ["p1_b0"])],
+        column_counts={1: 1},
+        column_bands={1: [(295, 390)]},
+        template_columns=[(295, 390)],
+        template_top=35,
+        template_bottom=280,
+    )
+    typeset = TypesetResult(
+        1.0,
+        [PlacedLine("u1", 1, "旋转页译文", Rect(295, 35, 390, 51), 10.0, "body")],
+    )
+    out = tmp_path / "rotated_out.pdf"
+    compose_pdf(rotated, out, layout, typeset, typography=typography)
+
+    result = PdfReader(str(out))
+    assert result.pages[0].rotation == 90
+    extracted = result.pages[0].extract_text() or ""
+    assert "旋转页译文" in extracted
+    assert "original rotated text" not in extracted

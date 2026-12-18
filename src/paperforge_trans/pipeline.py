@@ -132,6 +132,7 @@ def _build_translation_payload(
         "extension_pages": list(typeset.extension_pages),
         "overflow": typeset.overflow,
         "frames": [f.to_dict() for f in layout.frames],
+        "effective_frames": [f.to_dict() for f in typeset.frames],
         "floats": [f.to_dict() for f in layout.floats],
         "units": item_payloads,
         "warnings": warnings,

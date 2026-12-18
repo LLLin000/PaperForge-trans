@@ -102,7 +102,8 @@ _SYSTEM_PROMPT = (
     "academic prose. Preserve LaTeX/math expressions, citation markers, numbers, "
     "symbols, URLs and figure/table references exactly. Keep inline "
     "<p>...</p>, <sup>...</sup> and <sub>...</sub> tags exactly as given. "
-    "Do not summarize or omit content."
+    "Do not summarize or omit content. For Simplified Chinese targets use "
+    "Simplified Chinese characters only."
 )
 
 _HEADING_ROLES = frozenset(
@@ -120,6 +121,19 @@ _HEADING_ROLES = frozenset(
 
 def _is_zh_target(target_lang: str) -> bool:
     return target_lang.lower().startswith("zh")
+
+
+def _to_simplified_chinese(text: str) -> str:
+    """Normalize Chinese output to Simplified Chinese (zh-CN)."""
+    if not text:
+        return text
+    try:
+        import zhconv
+
+        text = zhconv.convert(text, "zh-cn")
+    except Exception:
+        pass
+    return re.sub(r"[ \t]*\r?\n[ \t]*", " ", text).strip()
 
 
 def _role_instruction(unit: TranslationUnit, target_lang: str) -> str:
@@ -222,6 +236,8 @@ def _build_user_content(
 ) -> str:
     zh = _is_zh_target(target_lang)
     instruction = _role_instruction(unit, target_lang)
+    if zh:
+        instruction += " 必须使用简体中文（中国大陆规范汉字），不得使用繁体字。"
     lower = unit.text.lower()
     if "<p>" in lower:
         instruction += (
@@ -268,24 +284,53 @@ def _build_user_content(
 _PROMPT_LEAK_MARKERS = (
     "这是一篇论文的正文",
     "这是一篇学术论文的标题",
+    "这是一篇论文的摘要",
+    "这是一段图注",
+    "这是一段脚注",
     "请将下面文本翻译",
+    "请将其翻译",
+    "请将其翻译为",
+    "请翻译为",
+    "保持术语前后一致",
+    "严格保留数字",
+    "严格保留公式",
+    "严格保留文中",
     "只输出译文",
-    "只输出标题译文",
+    "仅输出译文",
+    "只输出标题",
+    "只输出图注",
+    "不要输出章节名",
+    "属于一篇论文",
     "术语表（必须遵循）",
     "当前章节为",
-    "严格保留文中的",
     "This is academic body text",
     "This is an academic paper title",
+    "This is a figure/table caption",
+    "This is a footnote",
     "Translate the user's text",
+    "Translate the following",
     "Output ONLY the translation",
+    "Keep terminology consistent",
+    "preserve numbers, formulas",
     "must be kept verbatim",
     "Do not summarize or omit content",
     "Section context is",
 )
 
+_PROMPT_LEAK_PATTERNS = (
+    re.compile(r"(?:请|将).{0,24}(?:翻译为|翻译成|译成).{0,32}(?:中文|英文|学术|规范|连贯)"),
+    re.compile(r"(?:保持|确保).{0,12}术语.{0,12}(?:一致|统一)"),
+    re.compile(r"(?:严格)?保留.{0,24}(?:数字|公式|引用|URL|标记)"),
+    re.compile(r"(?:只|仅)输出.{0,8}(?:译文|翻译|标题|图注|中文)"),
+    re.compile(r"(?:这种|该|本)?(?:摘要|正文|标题|图注|脚注).{0,16}属于一篇论文"),
+    re.compile(r"\b(?:translate|output)\b.{0,40}\b(?:only|following|translation)\b", re.IGNORECASE),
+)
+
 
 def _looks_like_prompt_leak(text: str) -> bool:
-    return any(marker in text for marker in _PROMPT_LEAK_MARKERS)
+    if any(marker in text for marker in _PROMPT_LEAK_MARKERS):
+        return True
+    return any(pattern.search(text) for pattern in _PROMPT_LEAK_PATTERNS)
 
 
 def _strip_prompt_leak(text: str) -> str:
@@ -456,14 +501,29 @@ class OpenAICompatProvider(TranslationProvider):
             if leaked:
                 reasons.append("instruction leak")
             if not reasons:
-                return text
+                return _to_simplified_chinese(text) if _is_zh_target(target_lang) else text
             last_reasons = reasons
             if attempt < retries:
-                payload["messages"][-1]["content"] = f"{content}\n\n{corrective}"
+                if leaked:
+                    payload["messages"] = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a professional translator. Output ONLY the "
+                                f"translation from {src_name} to {dst_name}."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"{unit.text}\n\n{corrective}",
+                        },
+                    ]
+                else:
+                    payload["messages"][-1]["content"] = f"{content}\n\n{corrective}"
         if leaked:
             stripped = _strip_prompt_leak(text)
             if stripped and not _looks_like_prompt_leak(stripped):
-                return stripped
+                return _to_simplified_chinese(stripped) if _is_zh_target(target_lang) else stripped
             raise InstructionLeakError(
                 f"provider echoed translation instructions after output retries (unit {unit.unit_id})"
             )
@@ -826,17 +886,19 @@ def translate_units(
             else:
                 batch_uids.update(member.unit_id for member in task.units)
             cached = cache.get(task.cache_key)
-            if cached is not None:
+            if cached is not None and not _looks_like_prompt_leak(cached):
                 if task.batch:
                     parts = _parse_batch(cached, len(task.units))
-                    if parts is not None:
+                    if parts is not None and not any(
+                        _looks_like_prompt_leak(part) for part in parts
+                    ):
                         for member, target in zip(task.units, parts, strict=True):
                             member.target_text = _clean_unit_output(
                                 target, source_text=member.text
                             )
                         cache_hits += 1
                         continue
-                else:
+                elif not task.batch:
                     task.units[0].target_text = _clean_unit_output(
                         cached, source_text=task.units[0].text
                     )
@@ -1011,7 +1073,11 @@ def translate_units(
         restored, restored_count = restore_math_with_count(raw_target, tokens)
         math_tokens += len(tokens)
         missing_math += max(0, len(tokens) - restored_count)
-        original.target_text = restored
+        original.target_text = (
+            _to_simplified_chinese(restored)
+            if _is_zh_target(target_lang)
+            else restored
+        )
 
     if stats is not None:
         stats.update(

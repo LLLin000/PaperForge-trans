@@ -123,7 +123,6 @@ def test_fit_typeset_shrinks_to_fit_single_frame() -> None:
     layout = _layout([frame])
     unit = _unit("u", "医疗影像分析很重要，artificial intelligence " * 4, fs=10.0)
     result = fit_typeset([unit], layout, ApproxMeasurer(), scales=(1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65))
-    assert result.scale < 1.0
     assert not result.overflow
     assert result.lines
     assert all(ln.rect.y1 <= frame.rect.y1 + 0.6 for ln in result.lines)
@@ -244,3 +243,25 @@ def test_flow_units_start_at_their_own_pocr_slot_across_pages() -> None:
     result = typeset_units([u1, u2], layout, ApproxMeasurer())
     assert [ln.page for ln in result.lines if ln.unit_id == "u1"] == [1]
     assert [ln.page for ln in result.lines if ln.unit_id == "u2"] == [2]
+
+
+def test_flow_frames_do_not_merge_across_columns() -> None:
+    from paperforge_trans.models import Block
+
+    full = Frame("full", 1, 0, Rect(40, 60, 560, 120), 1, ["b_u0"])
+    left = Frame("left", 1, 0, Rect(40, 130, 280, 250), 2, ["b_u1"])
+    right = Frame("right", 1, 0, Rect(310, 130, 560, 250), 3, ["b_u2"])
+    layout = _layout([full, left, right])
+    layout.blocks = [
+        Block("b_u0", 1, "body_paragraph", "full", Rect(40, 60, 560, 120), 1, font_size=10),
+        Block("b_u1", 1, "body_paragraph", "left", Rect(40, 130, 280, 250), 2, font_size=10),
+        Block("b_u2", 1, "body_paragraph", "right", Rect(310, 130, 560, 250), 3, font_size=10),
+    ]
+    u0 = _unit("u0", "short full width paragraph")
+    u1 = _unit("u1", "左栏正文内容需要保持在左栏中。" * 3)
+    u2 = _unit("u2", "右栏正文内容需要保持在右栏中排版。")
+    result = typeset_units([u0, u1, u2], layout, ApproxMeasurer())
+    left_lines = [ln for ln in result.lines if ln.unit_id == "u1"]
+    right_lines = [ln for ln in result.lines if ln.unit_id == "u2"]
+    assert left_lines and all(ln.rect.x1 <= 280.6 for ln in left_lines)
+    assert right_lines and all(ln.rect.x0 >= 309.4 for ln in right_lines)

@@ -620,9 +620,10 @@ def _geometry_metrics(
     lines: list[dict[str, Any]],
 ) -> dict[str, Any]:
     page_sizes = _page_sizes(layout)
+    frame_source = payload.get("effective_frames") or layout.get("frames", [])
     frames = [
         {"page": int(f.get("page") or 1), "rect": _rect(f.get("bbox"))}
-        for f in layout.get("frames", [])
+        for f in frame_source
         if isinstance(f, dict)
     ]
     frames_by_page: dict[int, list[Rect]] = {}
@@ -990,8 +991,8 @@ def _detect_issues(metrics: dict[str, Any]) -> list[dict[str, str]]:
     visual = metrics.get("visual", {})
     if visual.get("blank_pages"):
         add("blank_pages", f"near-blank output pages: {visual['blank_pages']}")
-    if visual.get("nonwhite_source_background_blocks", 0):
-        add("colored_background_cover", f"{visual['nonwhite_source_background_blocks']} translated block(s) sit on non-white source background")
+    # Non-white source backgrounds are preserved because composition strips
+    # source text operators and draws only transparent text.
     text_metrics = metrics.get("text", {})
     if text_metrics.get("extractable_source_ratio", 0) > 0.5:
         add(

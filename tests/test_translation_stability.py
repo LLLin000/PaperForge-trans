@@ -4,7 +4,11 @@ import pytest
 
 from paperforge_trans.bundle import _looks_like_author_or_affiliation
 from paperforge_trans.models import TranslationUnit
-from paperforge_trans.translate import OpenAICompatProvider, TranslationError
+from paperforge_trans.translate import (
+    OpenAICompatProvider,
+    TranslationError,
+    _looks_like_prompt_leak,
+)
 
 
 def unit(text: str) -> TranslationUnit:
@@ -147,3 +151,18 @@ def test_invalid_output_retries_are_bounded(monkeypatch):
             unit("A short sentence."), source_lang="en", target_lang="zh", glossary={}, context=""
         )
     assert len(calls) == 2
+
+
+def test_paraphrased_prompt_leak_is_detected_and_retried(monkeypatch):
+    leaked = (
+        "这种摘要部分属于一篇论文的正文。请将其翻译为规范、连贯的中文学术摘要，"
+        "保持术语前后一致，严格保留数字、公式、引用标记和 URL，仅输出译文。"
+    )
+    assert _looks_like_prompt_leak(leaked)
+    assert translate("A short sentence.", [response(leaked), response("短句译文")], monkeypatch) == "短句译文"
+
+
+def test_traditional_chinese_output_is_normalized_to_simplified(monkeypatch):
+    result = translate("A short sentence.", [response("透明軟骨會發生變化。")], monkeypatch)
+    assert "軟" not in result and "會" not in result and "發" not in result
+    assert "软骨" in result and "会" in result and "发" in result

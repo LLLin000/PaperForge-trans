@@ -624,6 +624,15 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 r"^\s*(?:\$\s*\^\s*(?:\{[^}]*\}|[*∗†‡\d])\s*\$|[†‡*∗]|\\dagger|\\ddagger)",
                 text,
             )
+            and not (
+                page == 1
+                and any(
+                    other.role == "frontmatter_noise"
+                    and abs(other.font_size - font_size) <= 0.5
+                    and abs(other.rect.y0 - rect.y0) <= 18.0
+                    for other in blocks
+                )
+            )
         ):
             role = "footnote"
             warnings.append(
@@ -692,13 +701,14 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
     body_median = statistics.median(body_sizes) if body_sizes else 10.0
     for block in blocks:
         if (
-            block.page == 1
+            block.page <= 2
             and block.role == "frontmatter_noise"
             and 5 <= len(block.text.strip()) <= 300
             and "\n" not in block.text.strip()
             and "@" not in block.text
             and "http" not in block.text.lower()
-            and block.font_size >= max(14.0, 1.45 * body_median)
+            and block.font_size >= max(12.0, 1.35 * body_median)
+            and (block.page == 1 or len(block.text.strip()) >= 20)
         ):
             block.role = "paper_title"
             warnings.append(

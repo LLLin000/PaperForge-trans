@@ -25,6 +25,7 @@ dependencies = [
     "requests>=2.31",
     "reportlab>=4.0",
     "pypdf>=5.0",
+    "zhconv>=1.4",
 ]
 
 [project.optional-dependencies]

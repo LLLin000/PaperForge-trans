@@ -19,6 +19,7 @@ from .models import (
 )
 
 _SENTENCE_END_RE = re.compile(r"[.!?。！？][\"'”’)\]]*$")
+_NEW_FOOTNOTE_RE = re.compile(r"^\s*(?:\$\s*\^\s*(?:\{[^}]*\}|[*∗†‡\d])\s*\$|[†‡*∗]|<sup>)")
 
 
 def _unit_kind(role: str) -> str:
@@ -83,6 +84,16 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
     for flt in layout.floats:
         floats_by_page.setdefault(flt.page, []).append(flt.rect)
 
+    def float_between(prev_block, block) -> bool:
+        if prev_block is None or prev_block.page != block.page:
+            return False
+        if block.rect.y0 <= prev_block.rect.y1:
+            return False
+        return any(
+            flt.y0 >= prev_block.rect.y1 - 1.0 and flt.y1 <= block.rect.y0 + 1.0
+            for flt in floats_by_page.get(block.page, [])
+        )
+
     units: list[TranslationUnit] = []
     caption_owner_index: dict[str, int] = {}
     open_footnote: dict[int, int] = {}
@@ -109,11 +120,13 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
                     )
                 )
                 continuation = bool(
-                    same_frame
-                    or (
-                        same_band
-                        and not _SENTENCE_END_RE.search(prev_unit.text.rstrip())
-                        and not re.match(r"^\s*(?:\$\s*\^|<sup>|[†‡*∗])", block.text)
+                    not _NEW_FOOTNOTE_RE.match(block.text)
+                    and (
+                        same_frame
+                        or (
+                            same_band
+                            and not _SENTENCE_END_RE.search(prev_unit.text.rstrip())
+                        )
                     )
                 )
                 if continuation:
@@ -125,28 +138,18 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
             existing_idx = caption_owner_index.get(owner_key)
             if existing_idx is not None:
                 target = units[existing_idx]
-                target.text = _merge_text(target.text, block.text)
-                target.block_ids.append(block.block_id)
-                target.font_size = max(target.font_size, float(block.font_size or 10.0))
-                if block.caption_label and not target.caption_label:
-                    target.caption_label = block.caption_label
-                continue
+                target_prev = block_by_id.get(target.block_ids[-1])
+                if not float_between(target_prev, block):
+                    target.text = _merge_text(target.text, block.text)
+                    target.block_ids.append(block.block_id)
+                    target.font_size = max(target.font_size, float(block.font_size or 10.0))
+                    if block.caption_label and not target.caption_label:
+                        target.caption_label = block.caption_label
+                    continue
         if units:
             prev = units[-1]
             prev_block = block_by_id.get(prev.block_ids[-1])
-            float_between = False
-            if (
-                prev_block is not None
-                and prev_block.page == block.page
-                and block.rect.y0 > prev_block.rect.y1
-            ):
-                for flt_rect in floats_by_page.get(block.page, []):
-                    if (
-                        flt_rect.y0 >= prev_block.rect.y1 - 1.0
-                        and flt_rect.y1 <= block.rect.y0 + 1.0
-                    ):
-                        float_between = True
-                        break
+            has_float_between = float_between(prev_block, block)
             same_caption_frame = bool(
                 prev.block_ids
                 and block_frame.get(prev.block_ids[-1]) is not None
@@ -155,7 +158,7 @@ def build_units(layout: LayoutSkeleton) -> list[TranslationUnit]:
             same_owner = bool(
                 block.owner_id and block.owner_id == block_owner.get(prev.block_ids[-1], "")
             )
-            if not float_between and _can_merge(
+            if not has_float_between and _can_merge(
                 prev,
                 prev.role,
                 block.role,

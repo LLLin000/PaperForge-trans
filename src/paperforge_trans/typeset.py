@@ -646,6 +646,7 @@ class TypesetResult:
     extension_pages: list[int] = field(default_factory=list)
     overflow: bool = False
     overflow_units: list[str] = field(default_factory=list)
+    frames: list[Frame] = field(default_factory=list)
 
 
 ANCHOR_ROLES = frozenset(
@@ -661,6 +662,8 @@ def _unit_style(unit: TranslationUnit) -> str:
         return "heading"
     if unit.kind == "caption" or unit.role in CAPTION_ROLES:
         return "caption"
+    if unit.kind == "footnote" or unit.role == "footnote":
+        return "footnote"
     return "body"
 
 
@@ -672,8 +675,8 @@ def _is_anchor_unit(unit: TranslationUnit, anchor_block_ids: set[str]) -> bool:
     return unit.role in ANCHOR_ROLES or unit.kind in ANCHOR_KINDS
 
 
-_CJK_MIN_FONT = {"body": 9.0, "heading": 9.2, "caption": 8.0, "title": 0.0}
-_CJK_LINE_FACTOR = {"body": 1.5, "heading": 1.38, "caption": 1.45, "title": 1.32}
+_CJK_MIN_FONT = {"body": 9.0, "heading": 7.5, "caption": 7.0, "footnote": 6.5, "title": 0.0}
+_CJK_LINE_FACTOR = {"body": 1.5, "heading": 1.15, "caption": 1.32, "footnote": 1.3, "title": 1.25}
 
 
 def _effective_font_size(unit: TranslationUnit, body_median: float) -> float:
@@ -693,6 +696,93 @@ def _effective_font_size(unit: TranslationUnit, body_median: float) -> float:
             return raw
         return body_median * ratios.get(min(max(level, 1), 4), 1.0)
     return raw
+
+
+def _merge_flow_frames(
+    frames: list[Frame],
+    anchor_frames: list[Frame],
+    layout: LayoutSkeleton,
+) -> list[Frame]:
+    """Join consecutive flow slots into continuous column regions.
+
+    POCR emits one block per slot, and a paragraph is often split into several
+    blocks.  Keeping every slot as a separate frame makes each translated
+    paragraph restart at the source block's y-coordinate (large blank gaps) and
+    wastes short line-slots.  Flow frames are merged only when they are on the
+    same page, share a column horizontally, are vertically adjacent, and no
+    anchor or float sits between them.  Anchor frames stay exact.
+    """
+    if not frames:
+        return []
+    merged: list[Frame] = []
+    for frame in frames:
+        if not merged:
+            merged.append(
+                Frame(
+                    frame_id=frame.frame_id,
+                    page=frame.page,
+                    column=frame.column,
+                    rect=frame.rect,
+                    order=frame.order,
+                    block_ids=list(frame.block_ids),
+                )
+            )
+            continue
+        prev = merged[-1]
+        same_page = prev.page == frame.page
+        overlap = prev.rect.horizontal_overlap(frame.rect)
+        min_width = min(prev.rect.width, frame.rect.width)
+        gap = frame.rect.y0 - prev.rect.y1
+        candidate = Rect(
+            min(prev.rect.x0, frame.rect.x0),
+            min(prev.rect.y0, frame.rect.y0),
+            max(prev.rect.x1, frame.rect.x1),
+            max(prev.rect.y1, frame.rect.y1),
+        )
+        blocked = False
+        if same_page:
+            for other in [*anchor_frames, *layout.floats]:
+                if other.page != frame.page:
+                    continue
+                if other.rect.horizontal_overlap(candidate) <= 1.0:
+                    continue
+                if other.rect.y0 >= prev.rect.y0 - 1.0 and other.rect.y1 <= frame.rect.y1 + 1.0:
+                    if other.rect.vertical_overlap(candidate) > 1.0:
+                        blocked = True
+                        break
+        max_width = max(prev.rect.width, frame.rect.width)
+        page_width = layout.page_sizes.get(frame.page, (595.276, 790.866))[0]
+        width_ratio = max_width / min_width if min_width > 0 else float("inf")
+        aligned = (
+            abs(prev.rect.x0 - frame.rect.x0) <= 24.0
+            or abs(prev.rect.x1 - frame.rect.x1) <= 24.0
+        )
+        column_like = max_width <= 0.75 * page_width
+        can_merge = (
+            same_page
+            and min_width > 0
+            and overlap >= 0.70 * min_width
+            and -max(60.0, 0.8 * min(prev.rect.height, frame.rect.height)) <= gap <= 24.0
+            and aligned
+            and (width_ratio <= 1.8 or column_like)
+            and not blocked
+        )
+        if can_merge:
+            prev.rect = candidate
+            prev.block_ids.extend(frame.block_ids)
+            prev.order = min(prev.order, frame.order)
+        else:
+            merged.append(
+                Frame(
+                    frame_id=frame.frame_id,
+                    page=frame.page,
+                    column=frame.column,
+                    rect=frame.rect,
+                    order=frame.order,
+                    block_ids=list(frame.block_ids),
+                )
+            )
+    return merged
 
 
 def typeset_units(
@@ -724,7 +814,8 @@ def typeset_units(
         return all(role_by_id.get(bid, "unknown") in ANCHOR_ROLES for bid in frame.block_ids)
 
     anchor_frames = [f for f in layout.frames if frame_is_anchor(f)]
-    flow_frames = [f for f in layout.frames if not frame_is_anchor(f)]
+    raw_flow_frames = [f for f in layout.frames if not frame_is_anchor(f)]
+    flow_frames = _merge_flow_frames(raw_flow_frames, anchor_frames, layout)
     anchor_block_ids = {bid for f in anchor_frames for bid in f.block_ids}
 
     anchor_units = [u for u in units if _is_anchor_unit(u, anchor_block_ids)]
@@ -983,7 +1074,7 @@ def typeset_units(
                     # anchor unit; do not skip a short footnote/caption frame at
                     # base size before trying the shrink budget.
                     break
-                if cursor_y + fs * line_factor > frame.rect.y1 + 0.5:
+                if cursor_y + fs * line_factor > frame.rect.y1 + 0.05:
                     if not advance_frame():
                         overflow_units.append(unit.unit_id)
                         stop = True
@@ -1005,7 +1096,7 @@ def typeset_units(
                         n_lines = len(
                             wrap_text(text, frame.rect.width, cand_fs, measurer, style=style)
                         )
-                        if n_lines * cand_lh <= avail + 0.5:
+                        if n_lines * cand_lh <= avail + 0.05:
                             fitted = (cand_fs, cand_lh)
                             break
                         k -= 0.03
@@ -1021,6 +1112,55 @@ def typeset_units(
                     break
 
             line_h = fs * line_factor
+            if not anchor_stream and fi < len(frames_pool):
+                # A short paragraph split across adjacent POCR slots can leave
+                # one or two orphan lines. Shrink it slightly inside its current
+                # slot instead of spilling into a later column/page.
+                probe_frame = frames_pool[fi]
+                probe_indent = (
+                    2.0 * fs
+                    if (indent_enabled and not first_line_done and probe_frame.rect.width >= 4.0 * fs)
+                    else 0.0
+                )
+                probe_avail = probe_frame.rect.y1 - cursor_y
+                probe_lines = wrap_text(
+                    text,
+                    probe_frame.rect.width,
+                    fs,
+                    measurer,
+                    style=style,
+                    first_indent=probe_indent,
+                )
+                if (
+                    0 < len(probe_lines) <= 6
+                    and len(probe_lines) * line_h > probe_avail + 0.05
+                ):
+                    k = 0.97
+                    while k >= 0.75 - 1e-6:
+                        cand_fs = max(4.0, fs * k)
+                        cand_lh = cand_fs * line_factor
+                        cand_indent = (
+                            2.0 * cand_fs
+                            if (
+                                indent_enabled
+                                and not first_line_done
+                                and probe_frame.rect.width >= 4.0 * cand_fs
+                            )
+                            else 0.0
+                        )
+                        cand_lines = wrap_text(
+                            text,
+                            probe_frame.rect.width,
+                            cand_fs,
+                            measurer,
+                            style=style,
+                            first_indent=cand_indent,
+                        )
+                        if len(cand_lines) * cand_lh <= probe_avail + 0.05:
+                            fs = cand_fs
+                            line_h = cand_lh
+                            break
+                        k -= 0.03
             if cjk:
                 if style == "heading":
                     after_gap = fs * {1: 0.50, 2: 0.42, 3: 0.35}.get(heading_level, 0.30)
@@ -1045,7 +1185,7 @@ def typeset_units(
                         stop = True
                         break
                     frame = frames_pool[fi]
-                    if cursor_y + line_h > frame.rect.y1 + 0.5:
+                    if cursor_y + line_h > frame.rect.y1 + 0.05:
                         if not advance_frame():
                             overflow_units.append(unit.unit_id)
                             stop = True
@@ -1056,7 +1196,11 @@ def typeset_units(
                     break
 
                 frame = frames_pool[fi]
-                indent = 2.0 * fs if (indent_enabled and not first_line_done) else 0.0
+                indent = (
+                    2.0 * fs
+                    if (indent_enabled and not first_line_done and frame.rect.width >= 4.0 * fs)
+                    else 0.0
+                )
                 wrapped = wrap_text(
                     text,
                     frame.rect.width,
@@ -1070,7 +1214,7 @@ def typeset_units(
                     break
                 consumed = 0
                 for line in wrapped:
-                    if cursor_y + line_h > frame.rect.y1 + 0.5:
+                    if cursor_y + line_h > frame.rect.y1 + 0.05:
                         break
                     line_indent = indent if not first_line_done else 0.0
                     max_line_width = max(1.0, frame.rect.width - line_indent)
@@ -1150,6 +1294,7 @@ def typeset_units(
         extension_pages=extension_pages,
         overflow=bool(overflow_units) or anchor_stop or flow_stop,
         overflow_units=overflow_units,
+        frames=[*anchor_frames, *flow_frames],
     )
 
 
