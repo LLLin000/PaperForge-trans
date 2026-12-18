@@ -87,13 +87,13 @@ def box(d, xy, label, title, desc, accent=GREEN):
     d.rectangle(xy, fill=WHITE, outline=LINE, width=2)
     d.rectangle((x1, y1, x1 + 6, y2), fill=accent)
     d.text((x1 + 22, y1 + 18), label.upper(), font=font(16, mono=True), fill=accent)
-    title_font = font(23, True)
+    title_font = font(21, True)
     title_lines = wrap(d, title, title_font, x2 - x1 - 44)
-    ty = y1 + 46
+    ty = y1 + 44
     for line in title_lines[:2]:
         d.text((x1 + 22, ty), line, font=title_font, fill=INK)
-        ty += 30
-    textblock(d, (x1 + 22, ty + 8), desc, 18, MUTE, x2 - x1 - 44, 1.36)
+        ty += 27
+    textblock(d, (x1 + 22, ty + 7), desc, 17, MUTE, x2 - x1 - 44, 1.34)
 
 
 def render_page(pdf_path: Path, page_num: int, width: int = 1500) -> Image.Image:
@@ -164,11 +164,19 @@ def paste_pair(im, d, case: str, page_num: int, y: int, *, source_note: str = ""
     return y + height
 
 
+def stats_strip(d, y: int, items, color=GREEN):
+    d.line((84, y, 1356, y), fill=INK, width=2)
+    for i, (value, label) in enumerate(items):
+        x = 84 + i * 424
+        d.text((x, y + 16), value, font=font(42, True), fill=color)
+        d.text((x, y + 72), label, font=font(17), fill=MUTE)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     total = 7
 
-    # 01 — Cover: portrait real page with shaded abstract box
+    # 01 — Cover
     im, d = page(
         "版式原位翻译，把论文留在原样",
         "Layout-preserving PDF translation — keep the paper, translate the text",
@@ -180,12 +188,12 @@ def main():
         source_note="59NZGLN4 · P.2",
         translated_note="Hy-MT2 · 简体中文",
     )
-    d.text((84, bottom + 18), "真实论文当卖点，不是合成页 / Real papers as proof, not mock pages", font=font(25, True), fill=INK)
+    d.text((84, bottom + 18), "真实论文实测，不是合成页 / Real papers, not mock pages", font=font(25, True), fill=INK)
     cards = [
         ("01 / ROTATED PAGES", "旋转页按原版式排", "Rotated pages and landscape tables stay in place.\n旋转页和横向表格保持原版式。", GREEN),
-        ("02 / BACKGROUND", "灰底彩色背景完整保留", "Shaded and colored backgrounds stay intact — no white masks.\n灰底和彩色背景完整保留，不再白块遮盖。", BLUE),
-        ("03 / FORMULAS", "公式密集双栏也能读", "Formula-heavy two-column pages stay readable; formulas and figures stay in place.\n公式密集双栏保持可读，公式与图表留在原位。", RED),
-        ("04 / CAPTIONS", "超长图注、多图页面稳", "Long captions and multi-figure pages stay anchored and readable.\n超长图注和多图页面锚定原位、自动适配。", GREEN),
+        ("02 / BACKGROUND", "灰底彩色背景完整保留", "No white masks; shaded and colored backgrounds stay intact.\n不再白块遮盖；灰底和彩色背景完整保留。", BLUE),
+        ("03 / FORMULAS", "公式密集双栏也能读", "Formula-heavy two-column pages stay readable.\n公式密集双栏保持可读，公式与图表留在原位。", RED),
+        ("04 / CAPTIONS", "超长图注、多图页面稳", "Long captions and multi-figure pages stay anchored.\n超长图注和多图页面锚定原位。", GREEN),
     ]
     card_y = bottom + 62
     for i, (label, title, desc, accent) in enumerate(cards):
@@ -206,11 +214,16 @@ def main():
         "FEATURE 01 · ROTATED PAGES · LANDSCAPE TABLES",
     )
     y = paste_pair(im, d, "4UZNVQSG", 7, 350, source_note="4UZNVQSG · P.7 · /Rotate=90", translated_note="4UZNVQSG · P.7")
-    y = paste_pair(im, d, "72L6AEAN", 4, y + 26, source_note="72L6AEAN · P.4 · /Rotate=90", translated_note="72L6AEAN · P.4")
-    box_y = y + 34
-    box(d, (84, box_y, 490, box_y + 270), "LAYOUT", "原版式保留 / Layout preserved", "旋转页、横向表格按原方向呈现，不竖排不叠字。\nRotated pages and landscape tables keep their original orientation.", GREEN)
-    box(d, (516, box_y, 922, box_y + 270), "TEXT", "原文干净删除 / Clean text removal", "源文字真正从页面移除，译文以透明文字层叠加。\nSource glyphs are removed; translated text is a transparent overlay.", BLUE)
-    box(d, (948, box_y, 1356, box_y + 270), "PROOF", "真实论文实测 / Real-paper proof", "4UZNVQSG 13 页、72L6AEAN 9 页，均保持原页数与 scale 1.0。\n4UZNVQSG (13p) and 72L6AEAN (9p) keep page counts and scale 1.0.", RED)
+    y = paste_pair(im, d, "72L6AEAN", 4, y + 24, source_note="72L6AEAN · P.4 · /Rotate=90", translated_note="72L6AEAN · P.4")
+    box_y = y + 28
+    box(d, (84, box_y, 484, box_y + 200), "LAYOUT", "原版式保留 / Layout preserved", "旋转页、横向表格保持原方向。\nRotated pages and tables keep their orientation.", GREEN)
+    box(d, (500, box_y, 900, box_y + 200), "TEXT", "原文移除 / Clean text removal", "源文字从页面内容流删除，译文透明叠加。\nSource glyphs are removed; translated text is a transparent overlay.", BLUE)
+    box(d, (916, box_y, 1356, box_y + 200), "PROOF", "真实论文实测 / Real-paper proof", "4UZNVQSG 13 页 + 72L6AEAN 9 页，页数不变。\n4UZNVQSG (13p) + 72L6AEAN (9p), page counts unchanged.", RED)
+    stats_strip(d, box_y + 232, [
+        ("22", "总页数 / total pages"),
+        ("2", "旋转页论文 / rotated papers"),
+        ("0", "重叠 / overlap"),
+    ])
     footer(im, d)
     save(im, "02_rotated_landscape.png")
 
@@ -222,10 +235,14 @@ def main():
         "FEATURE 02 · BACKGROUND PRESERVATION",
     )
     y = paste_pair(im, d, "59NZGLN4", 2, 350, source_note="59NZGLN4 · P.2", translated_note="灰底摘要框保留")
-    box_y = y + 34
-    box(d, (84, box_y, 490, box_y + 280), "BACKGROUND", "背景保真 / Background preserved", "灰底摘要框、彩色区域保持原样，翻完还是原版视觉。\nShaded boxes and colored areas stay as in the source PDF.", GREEN)
-    box(d, (516, box_y, 922, box_y + 280), "OVERLAY", "透明文字层 / Transparent text", "译文只画文字、不画底色；原文从 content stream 删除。\nTranslated text is drawn without a background; source glyphs are stripped.", BLUE)
-    box(d, (948, box_y, 1356, box_y + 280), "PROOF", "真实灰底论文 / Real shaded-box paper", "59NZGLN4 第 2 页灰底摘要框完整保留，源文不再可提取。\n59NZGLN4 P.2 keeps its shaded abstract box; source text is no longer extractable.", RED)
+    box_y = y + 28
+    box(d, (84, box_y, 700, box_y + 200), "BACKGROUND", "背景保真 / Background preserved", "灰底摘要框、彩色区域保持原样。\nShaded boxes and colored areas stay intact.", GREEN)
+    box(d, (720, box_y, 1356, box_y + 200), "OVERLAY", "透明文字层 / Transparent text", "译文不画底色；原文从页面内容流删除。\nNo background fill; source glyphs are removed from the content stream.", BLUE)
+    stats_strip(d, box_y + 232, [
+        ("16", "页数 / pages"),
+        ("2", "非白背景块 / non-white blocks"),
+        ("0", "重叠 / overlap"),
+    ])
     footer(im, d)
     save(im, "03_background.png")
 
@@ -237,10 +254,14 @@ def main():
         "FEATURE 03 · FORMULAS · TWO COLUMNS · SIMPLIFIED CHINESE",
     )
     y = paste_pair(im, d, "62WG35CZ", 3, 350, source_note="62WG35CZ · P.3", translated_note="公式/引用/上下标保留")
-    box_y = y + 34
-    box(d, (84, box_y, 490, box_y + 280), "TWO COLUMNS", "双栏阅读 / Two-column flow", "正文按栏流动，公式、图表和引用标记留在原位。\nBody text flows per column; formulas, figures and citation marks stay in place.", GREEN)
-    box(d, (516, box_y, 922, box_y + 280), "SIMPLIFIED", "强制简体 / Simplified Chinese", "提示词 + zhconv 规范化，中文输出稳定为简体。\nPrompt constraint + zhconv normalization keeps Chinese output Simplified.", BLUE)
-    box(d, (948, box_y, 1356, box_y + 280), "OUTPUT GUARD", "输出校验 / Output guard", "检测指令泄漏与异常输出，自动重试并跳过泄漏缓存。\nDetects instruction leaks and invalid output, retries, and skips leaked cache entries.", RED)
+    box_y = y + 28
+    box(d, (84, box_y, 844, box_y + 200), "TWO COLUMNS", "双栏与公式 / Two-column & formulas", "正文按栏流动，公式、图表和引用标记留在原位。\nBody text flows per column; formulas, figures and citation marks stay in place.", GREEN)
+    box(d, (864, box_y, 1356, box_y + 200), "SIMPLIFIED + GUARD", "简体与校验 / Simplified + guard", "强制简体输出；拦截指令泄漏并自动重试。\nSimplified Chinese enforced; instruction leaks retried.", BLUE)
+    stats_strip(d, box_y + 232, [
+        ("15", "页数 / pages"),
+        ("72", "公式 / formulas"),
+        ("0", "重叠 / overlap"),
+    ])
     footer(im, d)
     save(im, "04_formulas.png")
 
@@ -252,14 +273,19 @@ def main():
         "FEATURE 04 · CAPTION ANCHORS · MULTI-FIGURE",
     )
     y = paste_pair(im, d, "6CITK8L2", 2, 350, source_note="6CITK8L2 · P.2", translated_note="7 条长图注 · 955–1866 字符")
-    box_y = y + 34
-    box(d, (84, box_y, 490, box_y + 280), "ANCHOR", "图注锚定 / Anchored captions", "图注独立于正文，锚定原图区域，不挤走正文。\nCaptions are anchored to their figure region, separate from body flow.", GREEN)
-    box(d, (516, box_y, 922, box_y + 280), "AUTO FIT", "长图注适配 / Long-caption fit", "超长图注在自身区域收缩适配，保持可读。\nLong captions shrink-to-fit inside their own region.", BLUE)
-    box(d, (948, box_y, 1356, box_y + 280), "OWNER", "图注归属 / Owner binding", "续写图注按 owner 合并；遇到图表间隔自动拆分。\nContinuations merge by owner and split across intervening floats.", RED)
+    box_y = y + 28
+    box(d, (84, box_y, 484, box_y + 200), "ANCHOR", "图注锚定 / Anchored captions", "图注独立锚定原图区域。\nCaptions stay anchored to their figure region.", GREEN)
+    box(d, (500, box_y, 900, box_y + 200), "AUTO FIT", "长图注适配 / Long-caption fit", "长图注在自身区域收缩适配。\nLong captions shrink-to-fit in place.", BLUE)
+    box(d, (916, box_y, 1356, box_y + 200), "OWNER", "图注归属 / Owner binding", "续写图注按 owner 合并，遇到图表间隔拆分。\nContinuations merge by owner; split across floats.", RED)
+    stats_strip(d, box_y + 232, [
+        ("14", "页数 / pages"),
+        ("7", "长图注 / long captions"),
+        ("955–1866", "字符 / chars"),
+    ])
     footer(im, d)
     save(im, "05_long_captions.png")
 
-    # 06 — Mixed page sizes & landscape tables (two landscape pages)
+    # 06 — Mixed page sizes & landscape tables
     im, d = page(
         "混合横竖页面，逐页保持原尺寸",
         "Feature 05 — Mixed page sizes, landscape tables, footnotes",
@@ -267,11 +293,15 @@ def main():
         "FEATURE 05 · MIXED PAGE SIZES · LANDSCAPE TABLES",
     )
     y = paste_pair(im, d, "6BSIRCUB", 16, 350, source_note="6BSIRCUB · P.16 landscape", translated_note="页面方向与表格保留")
-    y = paste_pair(im, d, "6BSIRCUB", 10, y + 24, source_note="6BSIRCUB · P.10 landscape", translated_note="表注/表头保留")
-    box_y = y + 32
-    box(d, (84, box_y, 490, box_y + 280), "PAGE SIZES", "逐页尺寸 / Per-page geometry", "竖版、横版页面分别保持原尺寸与方向。\nPortrait and landscape pages keep their own size and orientation.", GREEN)
-    box(d, (516, box_y, 922, box_y + 280), "CAPTIONS", "表注与脚注 / Captions & footnotes", "表注独立排版；脚注按标记拆分，版面更整齐。\nTable captions are isolated; footnotes split at markers for a cleaner layout.", BLUE)
-    box(d, (948, box_y, 1356, box_y + 280), "PROOF", "真实 22 页论文 / 22-page real paper", "6BSIRCUB 含 7 页横向表格，输出仍为 22 页、0 空白页。\n6BSIRCUB includes 7 landscape pages; 22 pages in, 22 pages out, 0 blank pages.", RED)
+    y = paste_pair(im, d, "6BSIRCUB", 10, y + 22, source_note="6BSIRCUB · P.10 landscape", translated_note="表注/表头保留")
+    box_y = y + 26
+    box(d, (84, box_y, 844, box_y + 200), "PAGE SIZES", "逐页尺寸 / Per-page geometry", "竖版、横版页面保持原尺寸与方向。\nPortrait and landscape pages keep size and orientation.", GREEN)
+    box(d, (864, box_y, 1356, box_y + 200), "CAPTIONS", "表注与脚注 / Captions & footnotes", "表注独立排版；脚注按标记拆分。\nTable captions isolated; footnotes split at markers.", BLUE)
+    stats_strip(d, box_y + 232, [
+        ("22", "页数 / pages"),
+        ("7", "横向表格页 / landscape pages"),
+        ("0", "空白页 / blank pages"),
+    ])
     footer(im, d)
     save(im, "06_mixed_pages.png")
 
@@ -329,8 +359,8 @@ def main():
     ]
     for i, (line, col) in enumerate(lines):
         d.text((x + 28, y + 68 + i * 48), line, font=font(19), fill=col)
-    box(d, (84, 1535, 490, 1765), "CLI", "可脚本化 / Scriptable", "无头配置与自动运行；Agent 可按 INSTALLATION.md 完成配置。\nHeadless setup and automation; agents can follow INSTALLATION.md.", GREEN)
-    box(d, (516, 1535, 922, 1765), "OCR", "PaddleOCR / MinerU", "支持 PaddleOCR、MinerU 本地与 MinerU Tasks API。\nSupports PaddleOCR, local MinerU, and MinerU Tasks API.", BLUE)
+    box(d, (84, 1535, 490, 1765), "CLI", "可脚本化 / Scriptable", "无头配置；Agent 可按 INSTALLATION.md 自动完成。\nHeadless setup; agents can follow INSTALLATION.md.", GREEN)
+    box(d, (516, 1535, 922, 1765), "OCR", "PaddleOCR / MinerU", "PaddleOCR、MinerU 本地、MinerU Tasks API。\nPaddleOCR, local MinerU, MinerU Tasks API.", BLUE)
     box(d, (948, 1535, 1356, 1765), "LICENSE", "Apache-2.0 · 开源", "github.com/LLLin000/PaperForge-trans", RED)
     footer(im, d)
     save(im, "07_benchmark_cli.png")
