@@ -19,6 +19,8 @@
 
 详细设计见 [docs/DESIGN.md](docs/DESIGN.md)，接口契约见 [docs/INTEGRATION.md](docs/INTEGRATION.md)。
 
+**SDK 集成**：官方外部接口为独立的 [PaperForge-sdk](https://github.com/LLLin000/PaperForge-sdk)（Rust，协议 `0.1.0`）。本仓库的 CLI/JSON/JSONL 契约与后续开发约束见 [docs/SDK.md](docs/SDK.md)；**后续任何对外能力/字段/事件变更都必须同步更新 SDK 适配器与协议测试**。
+
 ## 安装与首次配置（CLI）
 
 普通用户无需安装 Python：从 GitHub Releases 下载对应系统/架构的 `PaperForge-trans-v<version>-<os>-<arch>.zip`，解压后得到 `paperforge-trans(.exe)`、`_internal/`、`fonts/` 和许可文件。首次使用先运行交互式配置向导：
