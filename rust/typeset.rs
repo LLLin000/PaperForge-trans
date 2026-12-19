@@ -1,0 +1,1810 @@
+//! Metric-driven text wrapping, CJK typography, and frame-based reflow.
+//!
+//! Rust port of `src/paperforge_trans/typeset.py`. Flow model:
+//! - frames are ordered column segments (fixed geometry from the layout skeleton);
+//! - text fills frames top-to-bottom in reading order and re-wraps when it crosses
+//!   into a frame of a different width;
+//! - title/abstract/captions are anchored to their own regions (shrink-to-fit);
+//! - if content overflows all original frames, we first shrink globally within a
+//!   bounded range (`FIT_SCALES`), then append continuation pages using the
+//!   document's dominant column template.
+//!
+//! Widths/glyph coverage come from `printpdf::ParsedFont` (same faces embedded by
+//! compose); approx metrics (CJK = 1em) are used only when a face cannot be parsed.
+//! Coordinates are top-left origin, like Python.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use printpdf::ParsedFont;
+
+use crate::models::{
+    role_in, Frame, LayoutSkeleton, Rect, TranslationUnit, BODY_ROLES, CAPTION_ROLES, HEADING_ROLES,
+};
+
+pub const FIT_SCALES: [f64; 6] = [1.0, 0.97, 0.94, 0.91, 0.88, 0.85];
+/// Exact Python `_SCRIPT_SCALE`.
+pub const SCRIPT_SCALE: f64 = 0.64;
+
+const OPEN_PUNCT: &str = "（《【「『“‘([{";
+const CLOSE_PUNCT: &str = "，。！？；：、）》】」』”’.,;:!?)]}%";
+
+const ANCHOR_ROLES: &[&str] = &[
+    "paper_title",
+    "abstract_body",
+    "figure_caption",
+    "table_caption",
+    "footnote",
+];
+const ANCHOR_KINDS: &[&str] = &["title", "caption", "footnote"];
+
+// ---------------------------------------------------------------- fonts ----
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FontSpec {
+    pub path: PathBuf,
+    pub index: u32,
+}
+
+impl FontSpec {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            index: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Script {
+    Sup,
+    Sub,
+}
+
+impl Script {
+    fn scale(self) -> f64 {
+        SCRIPT_SCALE
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RichRun {
+    pub text: String,
+    pub script: Option<Script>,
+    pub font: FontSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typography {
+    pub body_cjk: FontSpec,
+    pub heading_cjk: FontSpec,
+    pub body_latin: Option<FontSpec>,
+    pub heading_latin: Option<FontSpec>,
+    pub fallback: Option<FontSpec>,
+}
+
+impl Typography {
+    pub fn path_for(&self, style: &str, cjk: bool) -> FontSpec {
+        if style == "title" || style == "heading" {
+            if cjk || self.heading_latin.is_none() {
+                return self.heading_cjk.clone();
+            }
+            return self.heading_latin.clone().unwrap();
+        }
+        if cjk || self.body_latin.is_none() {
+            return self.body_cjk.clone();
+        }
+        self.body_latin.clone().unwrap()
+    }
+
+    pub fn font_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for spec in [&self.body_cjk, &self.heading_cjk] {
+            if !paths.contains(&spec.path) {
+                paths.push(spec.path.clone());
+            }
+        }
+        for spec in [&self.body_latin, &self.heading_latin, &self.fallback] {
+            if let Some(s) = spec {
+                if !paths.contains(&s.path) {
+                    paths.push(s.path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    fn specs(&self) -> Vec<FontSpec> {
+        let mut out: Vec<FontSpec> = Vec::new();
+        for s in std::iter::once(&self.body_cjk)
+            .chain(std::iter::once(&self.heading_cjk))
+            .chain(self.body_latin.iter())
+            .chain(self.heading_latin.iter())
+            .chain(self.fallback.iter())
+        {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
+}
+
+// Global parsed-font / glyph caches (ponytail: process-global, fonts are immutable).
+static FONT_CACHE: LazyLock<Mutex<HashMap<FontSpec, Option<Arc<ParsedFont>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+fn font_cache() -> &'static Mutex<HashMap<FontSpec, Option<Arc<ParsedFont>>>> {
+    &FONT_CACHE
+}
+
+fn parsed_font(spec: &FontSpec) -> Option<Arc<ParsedFont>> {
+    if let Some(v) = font_cache().lock().ok()?.get(spec) {
+        return v.clone();
+    }
+    let v = std::fs::read(&spec.path).ok().and_then(|bytes| {
+        let mut warnings = Vec::new();
+        ParsedFont::from_bytes(&bytes, spec.index as usize, &mut warnings).map(Arc::new)
+    });
+    font_cache().lock().ok()?.insert(spec.clone(), v.clone());
+    v
+}
+
+static GLYPH_CACHE: LazyLock<Mutex<HashMap<(FontSpec, char), bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+fn glyph_cache() -> &'static Mutex<HashMap<(FontSpec, char), bool>> {
+    &GLYPH_CACHE
+}
+
+pub fn font_has_glyph(spec: &FontSpec, ch: char) -> bool {
+    if ch.is_whitespace() {
+        return true;
+    }
+    let key = (spec.clone(), ch);
+    if let Ok(map) = glyph_cache().lock() {
+        if let Some(&v) = map.get(&key) {
+            return v;
+        }
+    }
+    let supported = match parsed_font(spec) {
+        Some(font) => font
+            .lookup_glyph_index(ch as u32)
+            .map(|gid| gid != 0)
+            .unwrap_or(false),
+        None => false,
+    };
+    if let Ok(mut map) = glyph_cache().lock() {
+        map.insert(key, supported);
+    }
+    supported
+}
+
+fn font_for_char(ch: char, style: &str, typography: &Typography) -> FontSpec {
+    let cjk = is_cjk(ch);
+    let primary = typography.path_for(style, cjk);
+    if font_has_glyph(&primary, ch) {
+        return primary;
+    }
+    let alternatives: [Option<FontSpec>; 6] = [
+        typography.fallback.clone(),
+        Some(typography.path_for(style, !cjk)),
+        Some(typography.body_cjk.clone()),
+        Some(typography.heading_cjk.clone()),
+        typography.body_latin.clone(),
+        typography.heading_latin.clone(),
+    ];
+    for candidate in alternatives.iter().flatten() {
+        if font_has_glyph(candidate, ch) {
+            return candidate.clone();
+        }
+    }
+    primary
+}
+
+// ------------------------------------------------------------ rich text ----
+
+pub fn is_cjk(ch: char) -> bool {
+    let code = ch as u32;
+    (0x2010..=0x2027).contains(&code)
+        || (0x3000..=0x303F).contains(&code)
+        || (0x3040..=0x30FF).contains(&code)
+        || (0x3400..=0x4DBF).contains(&code)
+        || (0x4E00..=0x9FFF).contains(&code)
+        || (0xAC00..=0xD7AF).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFF00..=0xFFEF).contains(&code)
+}
+
+fn is_open_only(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| OPEN_PUNCT.contains(c))
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || haystack.len() < n.len() || from > haystack.len() - n.len() {
+        return None;
+    }
+    (from..=haystack.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+fn strip_stray_tags(seg: &str) -> String {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut matched = None;
+        for tag in ["</sup>", "</sub>", "<sup>", "<sub>"] {
+            let t: Vec<char> = tag.chars().collect();
+            if i + t.len() <= chars.len()
+                && chars[i..i + t.len()]
+                    .iter()
+                    .zip(t.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                matched = Some(t.len());
+                break;
+            }
+        }
+        if let Some(len) = matched {
+            i += len;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Split inline `<sup>`/`<sub>` markup into (text, script) segments (Python `parse_rich_text`).
+pub fn parse_rich_text(text: &str) -> Vec<(String, Option<Script>)> {
+    let mut segments: Vec<(String, Option<Script>)> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        // next opening tag (case-insensitive)
+        let open_sup = find_ascii_ci(text, "<sup>", pos);
+        let open_sub = find_ascii_ci(text, "<sub>", pos);
+        let (open_at, script, open_len) = match (open_sup, open_sub) {
+            (Some(a), Some(b)) if b < a => (b, Script::Sub, 5usize),
+            (Some(a), _) => (a, Script::Sup, 5usize),
+            (None, Some(b)) => (b, Script::Sub, 5usize),
+            (None, None) => break,
+        };
+        let close_tag = if script == Script::Sup {
+            "</sup>"
+        } else {
+            "</sub>"
+        };
+        let close_at = find_ascii_ci(text, close_tag, open_at + open_len);
+        let Some(close_at) = close_at else { break };
+        if open_at > pos {
+            segments.push((text[pos..open_at].to_string(), None));
+        }
+        let content = &text[open_at + open_len..close_at];
+        if !content.is_empty() {
+            segments.push((content.to_string(), Some(script)));
+        }
+        pos = close_at + close_tag.len();
+    }
+    if pos < text.len() {
+        segments.push((text[pos..].to_string(), None));
+    }
+    let mut cleaned = Vec::new();
+    for (seg, script) in segments {
+        let seg = if script.is_none() {
+            strip_stray_tags(&seg)
+        } else {
+            seg
+        };
+        if !seg.is_empty() {
+            cleaned.push((seg, script));
+        }
+    }
+    cleaned
+}
+
+pub fn strip_rich_tags(text: &str) -> String {
+    parse_rich_text(text).into_iter().map(|(s, _)| s).collect()
+}
+
+fn visible_last_char(text: &str) -> Option<char> {
+    strip_rich_tags(text).trim_end().chars().next_back()
+}
+fn visible_first_char(text: &str) -> Option<char> {
+    strip_rich_tags(text).trim_start().chars().next()
+}
+
+/// Split rich text into runs with per-character glyph-fallback font selection.
+pub fn styled_runs(text: &str, style: &str, typography: &Typography) -> Vec<RichRun> {
+    let mut runs: Vec<RichRun> = Vec::new();
+    for (segment, script) in parse_rich_text(text) {
+        let mut current = String::new();
+        let mut current_font: Option<FontSpec> = None;
+        for ch in segment.chars() {
+            let font = font_for_char(ch, style, typography);
+            if !current.is_empty() {
+                if let Some(cf) = &current_font {
+                    if *cf != font {
+                        runs.push(RichRun {
+                            text: std::mem::take(&mut current),
+                            script,
+                            font: cf.clone(),
+                        });
+                    }
+                }
+            }
+            current.push(ch);
+            current_font = Some(font);
+        }
+        if !current.is_empty() {
+            if let Some(font) = current_font {
+                runs.push(RichRun {
+                    text: current,
+                    script,
+                    font,
+                });
+            }
+        }
+    }
+    if runs.is_empty() && !text.is_empty() {
+        runs.push(RichRun {
+            text: strip_rich_tags(text),
+            script: None,
+            font: typography.path_for(style, false),
+        });
+    }
+    runs
+}
+
+// -------------------------------------------------------------- measurer ---
+
+fn approx_char_em(ch: char) -> f64 {
+    if ch.is_whitespace() {
+        0.3
+    } else if is_cjk(ch) {
+        1.0
+    } else if OPEN_PUNCT.contains(ch) || CLOSE_PUNCT.contains(ch) {
+        0.55
+    } else if ch.is_uppercase() {
+        0.62
+    } else {
+        0.5
+    }
+}
+
+struct Measurer {
+    typography: Typography,
+    cache: HashMap<(String, i64, String), f64>,
+}
+
+impl Measurer {
+    fn new(typography: &Typography) -> Self {
+        Self {
+            typography: typography.clone(),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn width(&mut self, text: &str, font_size: f64, style: &str) -> f64 {
+        let key = (
+            text.to_string(),
+            (font_size * 100.0).round() as i64,
+            style.to_string(),
+        );
+        if let Some(&v) = self.cache.get(&key) {
+            return v;
+        }
+        let mut total = 0.0f64;
+        for run in styled_runs(text, style, &self.typography) {
+            let scale = run.script.map(|s| s.scale()).unwrap_or(1.0);
+            let run_fs = font_size * scale;
+            match parsed_font(&run.font) {
+                Some(font) => {
+                    let upem = f64::from(font.font_metrics.units_per_em.max(1));
+                    for ch in run.text.chars() {
+                        let adv = font
+                            .lookup_glyph_index(ch as u32)
+                            .filter(|&g| g != 0)
+                            .map(|gid| f64::from(font.get_horizontal_advance(gid)) / upem);
+                        total += adv.unwrap_or_else(|| approx_char_em(ch)) * run_fs;
+                    }
+                }
+                None => {
+                    for ch in run.text.chars() {
+                        total += approx_char_em(ch) * run_fs;
+                    }
+                }
+            }
+        }
+        self.cache.insert(key, total);
+        total
+    }
+}
+
+// --------------------------------------------------------- font discovery --
+
+fn windows_fonts_dir() -> PathBuf {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(windir).join("Fonts")
+}
+
+pub fn bundled_font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let push = |p: PathBuf, dirs: &mut Vec<PathBuf>| {
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Ok(val) = std::env::var("PAPERFORGE_TRANS_FONT_DIR") {
+        for p in std::env::split_paths(&val) {
+            push(p, &mut dirs);
+        }
+    }
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            bases.push(parent.to_path_buf());
+            for anc in parent.ancestors() {
+                bases.push(anc.join("build").join("fonts"));
+                bases.push(anc.join("fonts"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            bases.push(anc.join("build").join("fonts"));
+            bases.push(anc.join("fonts"));
+        }
+    }
+    for base in bases {
+        push(base.join("fonts"), &mut dirs);
+        push(base, &mut dirs);
+    }
+    dirs
+}
+
+fn bundled_fonts(name: &str) -> Vec<PathBuf> {
+    bundled_font_dirs().iter().map(|d| d.join(name)).collect()
+}
+
+fn first_existing(candidates: &[PathBuf]) -> Option<FontSpec> {
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| FontSpec::new(p.clone()))
+}
+
+fn font_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        let fonts = windows_fonts_dir();
+        for n in [
+            "STSONG.TTF",
+            "simsun.ttc",
+            "simsun.ttf",
+            "msyh.ttc",
+            "simhei.ttf",
+        ] {
+            out.push(fonts.join(n));
+        }
+    } else if cfg!(target_os = "macos") {
+        for p in [
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+    } else {
+        for p in [
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+    }
+    out.extend(bundled_fonts("NotoSerifSC-VF.ttf"));
+    out.extend(bundled_fonts("NotoSansSC-VF.ttf"));
+    out
+}
+
+fn heading_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        let fonts = windows_fonts_dir();
+        for n in ["msyhbd.ttc", "simhei.ttf", "msyh.ttc"] {
+            out.push(fonts.join(n));
+        }
+    } else if cfg!(target_os = "macos") {
+        for p in [
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+    } else {
+        for p in [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+    }
+    out.extend(bundled_fonts("NotoSansSC-VF.ttf"));
+    out
+}
+
+fn fallback_candidates() -> Vec<PathBuf> {
+    let mut out = bundled_fonts("DejaVuSans.ttf");
+    if cfg!(windows) {
+        let fonts = windows_fonts_dir();
+        for n in ["cambria.ttc", "seguisym.ttf", "segoeui.ttf"] {
+            out.push(fonts.join(n));
+        }
+    } else {
+        for p in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+    }
+    out
+}
+
+fn latin_candidates() -> (Option<FontSpec>, Option<FontSpec>) {
+    if cfg!(windows) {
+        let fonts = windows_fonts_dir();
+        let regular = fonts.join("times.ttf");
+        let bold = fonts.join("timesbd.ttf");
+        if regular.is_file() {
+            return (
+                Some(FontSpec::new(regular)),
+                bold.is_file().then(|| FontSpec::new(bold)),
+            );
+        }
+    }
+    if !cfg!(windows) {
+        let pick = |names: &[&str]| -> Option<FontSpec> {
+            names
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+                .map(FontSpec::new)
+        };
+        let regular = pick(&[
+            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        ]);
+        let bold = pick(&[
+            "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+        ]);
+        if regular.is_some() {
+            return (regular, bold);
+        }
+    }
+    if let Some(p) = first_existing(&bundled_fonts("DejaVuSans.ttf")) {
+        return (Some(p.clone()), Some(p));
+    }
+    (None, None)
+}
+
+pub fn resolve_font_path(target_lang: &str, explicit: Option<&Path>) -> Result<FontSpec, String> {
+    let _ = target_lang;
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            return Err(format!("Font file not found: {}", p.display()));
+        }
+        return Ok(FontSpec::new(p.to_path_buf()));
+    }
+    if let Ok(env) = std::env::var("PAPERFORGE_TRANS_FONT") {
+        let p = PathBuf::from(env);
+        if p.is_file() {
+            return Ok(FontSpec::new(p));
+        }
+    }
+    first_existing(&font_candidates())
+        .ok_or_else(|| "no CJK-capable font found (install STSONG/simsun/msyh on Windows, Noto CJK on Linux/macOS, or bundle fonts under build/fonts, or set PAPERFORGE_TRANS_FONT)".to_string())
+}
+
+pub fn resolve_typography(
+    target_lang: &str,
+    font_path: Option<&Path>,
+) -> Result<Typography, String> {
+    let body = resolve_font_path(target_lang, font_path)?;
+    let heading = if font_path.is_some() {
+        body.clone()
+    } else {
+        first_existing(&heading_candidates()).unwrap_or_else(|| body.clone())
+    };
+    let (body_latin, heading_latin) = latin_candidates();
+    Ok(Typography {
+        body_cjk: body,
+        heading_cjk: heading,
+        heading_latin: heading_latin.or_else(|| body_latin.clone()),
+        body_latin,
+        fallback: first_existing(&fallback_candidates()),
+    })
+}
+
+pub fn font_source(spec: Option<&FontSpec>) -> Option<&'static str> {
+    let spec = spec?;
+    if let Ok(env) = std::env::var("PAPERFORGE_TRANS_FONT") {
+        if spec.path == PathBuf::from(&env) {
+            return Some("PAPERFORGE_TRANS_FONT");
+        }
+    }
+    if let Some(parent) = spec.path.parent() {
+        if bundled_font_dirs().iter().any(|d| d == parent) {
+            return Some("bundled");
+        }
+    }
+    Some("system")
+}
+
+// ------------------------------------------------------------- wrapping ----
+
+#[derive(Clone, Debug)]
+struct Token {
+    text: String,
+    space_before: bool,
+}
+
+fn tokenize(line: &str) -> Vec<Token> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut i = 0usize; // char index
+    let mut pending_space = false;
+    let has_prefix = |i: usize, pat: &str| -> bool {
+        let pat_chars: Vec<char> = pat.chars().collect();
+        i + pat_chars.len() <= chars.len() && chars[i..i + pat_chars.len()] == pat_chars[..]
+    };
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if ch == '<' && (has_prefix(i, "<sup>") || has_prefix(i, "<sub>")) {
+            let end_tag: &[char] = if has_prefix(i, "<sup>") {
+                &['<', '/', 's', 'u', 'p', '>']
+            } else {
+                &['<', '/', 's', 'u', 'b', '>']
+            };
+            let mut end: Option<usize> = None;
+            let mut j = i;
+            while j + end_tag.len() <= chars.len() {
+                if &chars[j..j + end_tag.len()] == end_tag {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                let chunk: String = chars[i..end + end_tag.len()].iter().collect();
+                i = end + end_tag.len();
+                if let Some(last) = tokens.last_mut() {
+                    if !pending_space {
+                        last.text.push_str(&chunk);
+                        pending_space = false;
+                        continue;
+                    }
+                }
+                tokens.push(Token {
+                    text: chunk,
+                    space_before: pending_space,
+                });
+                pending_space = false;
+                continue;
+            }
+        }
+        if is_cjk(ch) {
+            i += 1;
+            if CLOSE_PUNCT.contains(ch) {
+                if let Some(last) = tokens.last_mut() {
+                    last.text.push(ch);
+                    pending_space = false;
+                    continue;
+                }
+            }
+            let space_before = pending_space;
+            pending_space = false;
+            if let Some(last) = tokens.last_mut() {
+                if is_open_only(&last.text.clone()) {
+                    last.text.push(ch);
+                    continue;
+                }
+            }
+            tokens.push(Token {
+                text: ch.to_string(),
+                space_before,
+            });
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() && !is_cjk(chars[i]) {
+            i += 1;
+        }
+        let chunk: String = chars[start..i].iter().collect();
+        let space_before = pending_space;
+        pending_space = false;
+        if let Some(last) = tokens.last_mut() {
+            if is_open_only(&last.text.clone()) {
+                last.text.push_str(&chunk);
+                continue;
+            }
+        }
+        tokens.push(Token {
+            text: chunk,
+            space_before,
+        });
+    }
+    tokens
+}
+
+fn split_token(
+    token: &str,
+    max_width: f64,
+    font_size: f64,
+    measurer: &mut Measurer,
+    style: &str,
+) -> Vec<String> {
+    let mut pieces: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in token.chars() {
+        if !cur.is_empty() {
+            let mut cand = cur.clone();
+            cand.push(ch);
+            if measurer.width(&cand, font_size, style) > max_width {
+                pieces.push(std::mem::take(&mut cur));
+                cur = ch.to_string();
+                continue;
+            }
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        pieces.push(cur);
+    }
+    if pieces.is_empty() {
+        vec![token.to_string()]
+    } else {
+        pieces
+    }
+}
+
+fn wrap_text(
+    text: &str,
+    max_width: f64,
+    font_size: f64,
+    measurer: &mut Measurer,
+    style: &str,
+    first_indent: f64,
+) -> Vec<String> {
+    if max_width <= 0.0 {
+        let plain = strip_rich_tags(text).trim().to_string();
+        return if plain.is_empty() {
+            Vec::new()
+        } else {
+            vec![plain]
+        };
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for hard_line in text.split('\n') {
+        if hard_line.trim().is_empty() {
+            continue;
+        }
+        let tokens = tokenize(hard_line);
+        let mut cur = String::new();
+        for tok in &tokens {
+            let limit = max_width - if lines.is_empty() { first_indent } else { 0.0 };
+            let prefix = if tok.space_before && !cur.is_empty() {
+                " "
+            } else {
+                ""
+            };
+            let candidate = format!("{}{}{}", cur, prefix, tok.text);
+            if measurer.width(&candidate, font_size, style) <= limit {
+                cur = candidate;
+                continue;
+            }
+            if !cur.is_empty() {
+                lines.push(cur.trim_end().to_string());
+            }
+            let limit = max_width - if lines.is_empty() { first_indent } else { 0.0 };
+            if measurer.width(&tok.text, font_size, style) <= limit {
+                cur = tok.text.clone();
+            } else {
+                let tok_text = if tok.text.contains("<sup>") || tok.text.contains("<sub>") {
+                    strip_rich_tags(&tok.text)
+                } else {
+                    tok.text.clone()
+                };
+                let pieces = split_token(&tok_text, limit, font_size, measurer, style);
+                let n = pieces.len();
+                lines.extend(pieces[..n - 1].iter().cloned());
+                cur = pieces.into_iter().last().unwrap_or_default();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur.trim_end().to_string());
+        }
+    }
+    lines
+}
+
+fn join_wrapped(lines: &[String]) -> String {
+    let mut result = String::new();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if result.is_empty() {
+            result = line.to_string();
+        } else if visible_last_char(&result).map(is_cjk).unwrap_or(false)
+            && visible_first_char(line).map(is_cjk).unwrap_or(false)
+        {
+            result.push_str(line);
+        } else {
+            result.push(' ');
+            result.push_str(line);
+        }
+    }
+    result
+}
+
+// -------------------------------------------------------------- results ----
+
+#[derive(Clone, Debug)]
+pub struct PlacedLine {
+    pub unit_id: String,
+    pub page: u32,
+    pub rect: Rect,
+    pub text: String,
+    pub font_size: f64,
+    pub style: String,
+    pub justify: bool,
+    pub char_spacing: f64,
+    pub runs: Vec<RichRun>,
+}
+
+impl PlacedLine {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("unit_id".into(), serde_json::json!(self.unit_id));
+        obj.insert("page".into(), serde_json::json!(self.page));
+        obj.insert("text".into(), serde_json::json!(self.text));
+        obj.insert("bbox".into(), serde_json::json!(self.rect.to_list()));
+        obj.insert("font_size".into(), serde_json::json!(self.font_size));
+        obj.insert("style".into(), serde_json::json!(self.style));
+        if self.justify {
+            obj.insert("justify".into(), serde_json::json!(true));
+            obj.insert("char_spacing".into(), serde_json::json!(self.char_spacing));
+        }
+        serde_json::Value::Object(obj)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TypesetResult {
+    pub lines: Vec<PlacedLine>,
+    pub scale: f64,
+    pub extension_pages: Vec<u32>,
+    pub overflow: bool,
+    pub overflow_units: usize,
+    pub frames: Vec<Frame>,
+    pub min_font_ratio: Option<f64>,
+    pub shrunken_units: usize,
+}
+
+// ------------------------------------------------------------- internal ----
+
+fn unit_style(unit: &TranslationUnit) -> String {
+    if unit.kind == "title" || unit.role == "paper_title" {
+        "title".into()
+    } else if unit.kind == "heading" || role_in(&unit.role, HEADING_ROLES) {
+        "heading".into()
+    } else if unit.kind == "caption" || role_in(&unit.role, CAPTION_ROLES) {
+        "caption".into()
+    } else if unit.kind == "footnote" || unit.role == "footnote" {
+        "footnote".into()
+    } else {
+        "body".into()
+    }
+}
+
+fn is_anchor_unit(unit: &TranslationUnit, anchor_block_ids: &HashSet<String>) -> bool {
+    if unit.block_ids.is_empty() {
+        return false;
+    }
+    if !unit.block_ids.iter().all(|b| anchor_block_ids.contains(b)) {
+        return false;
+    }
+    ANCHOR_ROLES.contains(&unit.role.as_str()) || ANCHOR_KINDS.contains(&unit.kind.as_str())
+}
+
+fn cjk_min_font(style: &str) -> f64 {
+    match style {
+        "heading" => 7.5,
+        "caption" => 7.0,
+        "footnote" => 6.5,
+        "title" => 0.0,
+        _ => 9.0,
+    }
+}
+
+fn cjk_line_factor(style: &str) -> f64 {
+    match style {
+        "heading" => 1.15,
+        "caption" => 1.32,
+        "footnote" => 1.3,
+        "title" => 1.25,
+        _ => 1.5,
+    }
+}
+
+fn effective_font_size(unit: &TranslationUnit, body_median: f64) -> f64 {
+    let raw = if unit.font_size > 0.0 {
+        unit.font_size
+    } else {
+        body_median
+    }
+    .max(1.0);
+    if unit.kind == "title" || unit.role == "paper_title" {
+        return if raw >= body_median * 1.25 {
+            raw
+        } else {
+            raw.max(body_median * 1.8)
+        };
+    }
+    if unit.kind == "heading" || role_in(&unit.role, HEADING_ROLES) {
+        let level = unit.heading_level.filter(|&l| l > 0).unwrap_or(1);
+        if raw >= body_median * 1.05 {
+            return raw;
+        }
+        let ratio = match level.min(4) {
+            1 => 1.30,
+            2 => 1.18,
+            3 => 1.08,
+            _ => 1.0,
+        };
+        return body_median * ratio;
+    }
+    raw
+}
+
+fn merge_flow_frames(
+    frames: &[Frame],
+    anchor_frames: &[Frame],
+    layout: &LayoutSkeleton,
+) -> Vec<Frame> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let mut merged: Vec<Frame> = Vec::new();
+    for frame in frames {
+        if merged.is_empty() {
+            merged.push(frame.clone());
+            continue;
+        }
+        let prev_idx = merged.len() - 1;
+        let prev = merged[prev_idx].clone();
+        let same_page = prev.page == frame.page;
+        let overlap = prev.rect.horizontal_overlap(&frame.rect);
+        let min_width = prev.rect.width().min(frame.rect.width());
+        let gap = frame.rect.y0 - prev.rect.y1;
+        let candidate = Rect::new(
+            prev.rect.x0.min(frame.rect.x0),
+            prev.rect.y0.min(frame.rect.y0),
+            prev.rect.x1.max(frame.rect.x1),
+            prev.rect.y1.max(frame.rect.y1),
+        );
+        let mut blocked = false;
+        if same_page {
+            'outer: for (opage, orect) in anchor_frames
+                .iter()
+                .map(|f| (f.page, &f.rect))
+                .chain(layout.floats.iter().map(|f| (f.page, &f.rect)))
+            {
+                if opage != frame.page {
+                    continue;
+                }
+                if orect.horizontal_overlap(&candidate) <= 1.0 {
+                    continue;
+                }
+                if orect.y0 >= prev.rect.y0 - 1.0 && orect.y1 <= frame.rect.y1 + 1.0 {
+                    if orect.vertical_overlap(&candidate) > 1.0 {
+                        blocked = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let max_width = prev.rect.width().max(frame.rect.width());
+        let page_width = layout
+            .page_sizes
+            .get(&frame.page)
+            .map(|s| s.0)
+            .unwrap_or(595.276);
+        let width_ratio = if min_width > 0.0 {
+            max_width / min_width
+        } else {
+            f64::INFINITY
+        };
+        let aligned = (prev.rect.x0 - frame.rect.x0).abs() <= 24.0
+            || (prev.rect.x1 - frame.rect.x1).abs() <= 24.0;
+        let column_like = max_width <= 0.75 * page_width;
+        let gap_lim = 60.0f64.max(0.8 * prev.rect.height().min(frame.rect.height()));
+        let can_merge = same_page
+            && min_width > 0.0
+            && overlap >= 0.70 * min_width
+            && (-gap_lim <= gap && gap <= 24.0)
+            && aligned
+            && (width_ratio <= 1.8 || column_like)
+            && !blocked;
+        if can_merge {
+            let target = &mut merged[prev_idx];
+            target.rect = candidate;
+            target.block_ids.extend(frame.block_ids.iter().cloned());
+            target.order = target.order.min(frame.order);
+        } else {
+            merged.push(frame.clone());
+        }
+    }
+    merged
+}
+
+struct Ctx {
+    measurer: Measurer,
+    scale: f64,
+    allow_extension: bool,
+    cjk: bool,
+    body_median: f64,
+    ext_next: u32,
+    extension_pages: Vec<u32>,
+    min_font_ratio: Option<f64>,
+    shrunken: HashSet<String>,
+}
+
+impl Ctx {
+    fn note_shrink(&mut self, unit_id: &str, ratio: f64) {
+        if ratio < 0.999 {
+            self.shrunken.insert(unit_id.to_string());
+        }
+        self.min_font_ratio = Some(match self.min_font_ratio {
+            Some(m) => m.min(ratio),
+            None => ratio,
+        });
+    }
+
+    fn add_extension_frames(
+        &mut self,
+        pool: &mut Vec<Frame>,
+        layout: &LayoutSkeleton,
+        full_width: bool,
+    ) {
+        let page = self.ext_next;
+        self.ext_next += 1;
+        self.extension_pages.push(page);
+        let cols = &layout.template_columns;
+        if full_width {
+            let (x0, x1) = if !cols.is_empty() {
+                (
+                    cols.iter().map(|c| c.0).fold(f64::INFINITY, f64::min),
+                    cols.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max),
+                )
+            } else {
+                let page_w = layout.page_sizes.get(&1).map(|s| s.0).unwrap_or(595.276);
+                (0.07 * page_w, 0.93 * page_w)
+            };
+            pool.push(Frame {
+                frame_id: format!("ext_p{}_anchor", page),
+                page,
+                column: -1,
+                rect: Rect::new(x0, layout.template_top, x1, layout.template_bottom),
+                order: 1_000_000_000 + pool.len() as i64,
+                block_ids: Vec::new(),
+            });
+            return;
+        }
+        for (idx, &(x0, x1)) in cols.iter().enumerate() {
+            pool.push(Frame {
+                frame_id: format!("ext_p{}_f{}", page, idx),
+                page,
+                column: idx as i32,
+                rect: Rect::new(x0, layout.template_top, x1, layout.template_bottom),
+                order: 1_000_000_000 + pool.len() as i64,
+                block_ids: Vec::new(),
+            });
+        }
+    }
+}
+
+struct Stream {
+    pool: Vec<Frame>,
+    fi: usize,
+    cursor_y: f64,
+}
+
+impl Stream {
+    fn ensure_first(
+        &mut self,
+        ctx: &mut Ctx,
+        layout: &LayoutSkeleton,
+        anchor_stream: bool,
+    ) -> bool {
+        if !self.pool.is_empty() {
+            return true;
+        }
+        if !ctx.allow_extension {
+            return false;
+        }
+        ctx.add_extension_frames(&mut self.pool, layout, anchor_stream);
+        if !self.pool.is_empty() {
+            self.cursor_y = self.pool[0].rect.y0;
+            return true;
+        }
+        false
+    }
+
+    fn advance(&mut self, ctx: &mut Ctx, layout: &LayoutSkeleton, anchor_stream: bool) -> bool {
+        self.fi += 1;
+        if self.fi < self.pool.len() {
+            self.cursor_y = self.pool[self.fi].rect.y0;
+            return true;
+        }
+        if ctx.allow_extension {
+            let before = self.pool.len();
+            ctx.add_extension_frames(&mut self.pool, layout, anchor_stream);
+            if self.pool.len() > before && self.fi < self.pool.len() {
+                self.cursor_y = self.pool[self.fi].rect.y0;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn make_line(
+    ctx: &Ctx,
+    unit_id: &str,
+    page: u32,
+    rect: Rect,
+    text: String,
+    font_size: f64,
+    style: &str,
+    justify: bool,
+    char_spacing: f64,
+) -> PlacedLine {
+    let runs = styled_runs(&text, style, &ctx.measurer.typography);
+    PlacedLine {
+        unit_id: unit_id.to_string(),
+        page,
+        rect,
+        text,
+        font_size,
+        style: style.to_string(),
+        justify,
+        char_spacing,
+        runs,
+    }
+}
+
+fn run_stream(
+    ctx: &mut Ctx,
+    stream_units: &[&TranslationUnit],
+    base_frames: &[Frame],
+    layout: &LayoutSkeleton,
+    anchor_stream: bool,
+) -> (Vec<PlacedLine>, Vec<String>, bool) {
+    let mut st = Stream {
+        pool: base_frames.to_vec(),
+        fi: 0,
+        cursor_y: base_frames.first().map(|f| f.rect.y0).unwrap_or(0.0),
+    };
+    let mut lines: Vec<PlacedLine> = Vec::new();
+    let mut overflow_units: Vec<String> = Vec::new();
+
+    if !stream_units.is_empty() && !st.ensure_first(ctx, layout, anchor_stream) {
+        return (
+            lines,
+            stream_units.iter().map(|u| u.unit_id.clone()).collect(),
+            true,
+        );
+    }
+
+    let mut initial_block_frame: HashMap<String, usize> = HashMap::new();
+    for (idx, frame) in st.pool.iter().enumerate() {
+        for bid in &frame.block_ids {
+            initial_block_frame.entry(bid.clone()).or_insert(idx);
+        }
+    }
+
+    let mut stop = false;
+    'units: for unit_idx in 0..stream_units.len() {
+        let unit = stream_units[unit_idx];
+        let target_frame = unit
+            .block_ids
+            .iter()
+            .find_map(|b| initial_block_frame.get(b).copied());
+        if let Some(tf) = target_frame {
+            if (anchor_stream || tf > st.fi) && tf < st.pool.len() {
+                st.fi = tf;
+                st.cursor_y = st.pool[tf].rect.y0;
+            }
+        }
+        let mut text = unit.target_text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let has_next_unit = stream_units[unit_idx + 1..]
+            .iter()
+            .any(|u| !u.target_text.trim().is_empty());
+        let style = unit_style(unit);
+        let mut raw_fs = effective_font_size(unit, ctx.body_median);
+        if ctx.cjk {
+            raw_fs = raw_fs.max(cjk_min_font(&style));
+        }
+        let base_fs = (raw_fs * ctx.scale).max(4.0);
+        let line_factor = if ctx.cjk {
+            cjk_line_factor(&style)
+        } else {
+            1.32
+        };
+        let mut fs = base_fs;
+        let mut first_line_done = false;
+        let indent_enabled =
+            ctx.cjk && style == "body" && unit.kind == "paragraph" && unit.role != "abstract_body";
+
+        let anchor_min: Option<f64> = if anchor_stream {
+            Some(if ctx.cjk {
+                0.72
+            } else if unit.role == "abstract_body" {
+                0.65
+            } else {
+                0.55
+            })
+        } else if ["title", "heading", "caption"].contains(&unit.kind.as_str()) {
+            Some(0.55)
+        } else {
+            None
+        };
+
+        // Multi-frame caption chain.
+        let mut chain: Vec<usize> = Vec::new();
+        if anchor_stream && unit.block_ids.len() > 1 {
+            let unit_blocks: HashSet<&String> = unit.block_ids.iter().collect();
+            chain = st
+                .pool
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.block_ids.iter().any(|b| unit_blocks.contains(b)))
+                .map(|(i, _)| i)
+                .collect();
+        }
+        if chain.len() >= 2 {
+            let chain_frames: Vec<Frame> = chain.iter().map(|&i| st.pool[i].clone()).collect();
+            let chain_width = chain_frames
+                .iter()
+                .map(|f| f.rect.width())
+                .fold(f64::INFINITY, f64::min);
+            let min_k = if ctx.cjk { 0.72 } else { 0.55 };
+            let mut chosen_fs: Option<f64> = None;
+            let mut all_lines: Vec<String> = Vec::new();
+            let mut k = 1.0f64;
+            while k >= min_k - 1e-6 {
+                let cand_fs = (base_fs * k).max(4.0);
+                let cand_lh = cand_fs * line_factor;
+                let candidate_lines =
+                    wrap_text(&text, chain_width, cand_fs, &mut ctx.measurer, &style, 0.0);
+                let total_capacity: usize = chain_frames
+                    .iter()
+                    .map(|cf| (((cf.rect.height() + 0.5) / cand_lh) as i64).max(0) as usize)
+                    .sum();
+                if candidate_lines.len() <= total_capacity {
+                    chosen_fs = Some(cand_fs);
+                    all_lines = candidate_lines;
+                    break;
+                }
+                k -= 0.03;
+            }
+            let chosen = match chosen_fs {
+                Some(v) => v,
+                None => {
+                    let v = (base_fs * min_k).max(4.0);
+                    all_lines = wrap_text(&text, chain_width, v, &mut ctx.measurer, &style, 0.0);
+                    v
+                }
+            };
+            ctx.note_shrink(&unit.unit_id, chosen / base_fs);
+            let chain_lh = chosen * line_factor;
+            let capacities: Vec<usize> = chain_frames
+                .iter()
+                .map(|cf| (((cf.rect.height() + 0.5) / chain_lh) as i64).max(0) as usize)
+                .collect();
+            let mut counts = vec![0usize; chain_frames.len()];
+            let mut remaining = all_lines.len();
+            for idx in 0..chain_frames.len() {
+                let cap_after: usize = capacities[idx + 1..].iter().sum();
+                let min_needed = remaining.saturating_sub(cap_after);
+                let remaining_frames = chain_frames.len() - idx;
+                let target = (remaining + remaining_frames - 1) / remaining_frames;
+                let take = capacities[idx].min(min_needed.max(target)).min(remaining);
+                counts[idx] = take;
+                remaining -= take;
+            }
+            if remaining > 0 {
+                overflow_units.push(unit.unit_id.clone());
+                stop = true;
+                break 'units;
+            }
+            let mut cursor = 0usize;
+            for (cf, &count) in chain_frames.iter().zip(counts.iter()) {
+                let mut y = cf.rect.y0;
+                for line in &all_lines[cursor..cursor + count] {
+                    let width = ctx
+                        .measurer
+                        .width(line, chosen, &style)
+                        .min(cf.rect.width());
+                    lines.push(make_line(
+                        ctx,
+                        &unit.unit_id,
+                        cf.page,
+                        Rect::new(cf.rect.x0, y, cf.rect.x0 + width, y + chain_lh),
+                        line.clone(),
+                        chosen,
+                        &style,
+                        false,
+                        0.0,
+                    ));
+                    y += chain_lh;
+                }
+                cursor += count;
+            }
+            if has_next_unit {
+                st.fi = chain[chain.len() - 1];
+            }
+            continue 'units;
+        }
+
+        let heading_level = unit.heading_level.filter(|&l| l > 0).unwrap_or(1);
+        if ctx.cjk && style == "heading" && st.fi < st.pool.len() {
+            let frame = st.pool[st.fi].clone();
+            if st.cursor_y > frame.rect.y0 + 1.0 {
+                let gap_factor = match heading_level {
+                    1 => 0.70,
+                    2 => 0.55,
+                    3 => 0.40,
+                    _ => 0.30,
+                };
+                let gap = gap_factor * base_fs;
+                if st.cursor_y + gap + base_fs * line_factor <= frame.rect.y1 + 0.5 {
+                    st.cursor_y += gap;
+                }
+            }
+        }
+
+        // Make sure a frame can host the first line at base size.
+        loop {
+            if st.fi >= st.pool.len() {
+                if ctx.allow_extension {
+                    let before = st.pool.len();
+                    ctx.add_extension_frames(&mut st.pool, layout, anchor_stream);
+                    if st.pool.len() > before && st.fi < st.pool.len() {
+                        st.cursor_y = st.pool[st.fi].rect.y0;
+                        break;
+                    }
+                }
+                overflow_units.push(unit.unit_id.clone());
+                stop = true;
+                break;
+            }
+            let frame = st.pool[st.fi].clone();
+            if anchor_min.is_some() {
+                break;
+            }
+            if st.cursor_y + fs * line_factor > frame.rect.y1 + 0.05 {
+                if !st.advance(ctx, layout, anchor_stream) {
+                    overflow_units.push(unit.unit_id.clone());
+                    stop = true;
+                }
+                break;
+            }
+            break;
+        }
+        if stop {
+            break 'units;
+        }
+
+        if let Some(amin) = anchor_min {
+            let mut attempts = 0;
+            while attempts < 3 && st.fi < st.pool.len() {
+                let frame = st.pool[st.fi].clone();
+                let avail = frame.rect.y1 - st.cursor_y;
+                let mut fitted: Option<f64> = None;
+                let mut k = 1.0f64;
+                while k >= amin - 1e-6 {
+                    let cand_fs = (base_fs * k).max(4.0);
+                    let cand_lh = cand_fs * line_factor;
+                    let n_lines = wrap_text(
+                        &text,
+                        frame.rect.width(),
+                        cand_fs,
+                        &mut ctx.measurer,
+                        &style,
+                        0.0,
+                    )
+                    .len();
+                    if (n_lines as f64) * cand_lh <= avail + 0.05 {
+                        fitted = Some(cand_fs);
+                        break;
+                    }
+                    k -= 0.03;
+                }
+                if let Some(v) = fitted {
+                    fs = v;
+                    break;
+                }
+                if st.cursor_y > frame.rect.y0 + 1.0 && st.advance(ctx, layout, anchor_stream) {
+                    attempts += 1;
+                    continue;
+                }
+                if anchor_stream
+                    && st.fi + 1 < st.pool.len()
+                    && st.advance(ctx, layout, anchor_stream)
+                {
+                    attempts += 1;
+                    continue;
+                }
+                break;
+            }
+            ctx.note_shrink(&unit.unit_id, fs / base_fs);
+        }
+
+        let mut line_h = fs * line_factor;
+
+        // Short flow paragraph: shrink slightly inside current slot vs spilling.
+        if !anchor_stream && st.fi < st.pool.len() {
+            let probe_frame = st.pool[st.fi].clone();
+            let probe_indent =
+                if indent_enabled && !first_line_done && probe_frame.rect.width() >= 4.0 * fs {
+                    2.0 * fs
+                } else {
+                    0.0
+                };
+            let probe_avail = probe_frame.rect.y1 - st.cursor_y;
+            let probe_lines = wrap_text(
+                &text,
+                probe_frame.rect.width(),
+                fs,
+                &mut ctx.measurer,
+                &style,
+                probe_indent,
+            );
+            if !probe_lines.is_empty()
+                && probe_lines.len() <= 6
+                && (probe_lines.len() as f64) * line_h > probe_avail + 0.05
+            {
+                let mut k = 0.97f64;
+                while k >= 0.75 - 1e-6 {
+                    let cand_fs = (fs * k).max(4.0);
+                    let cand_lh = cand_fs * line_factor;
+                    let cand_indent = if indent_enabled
+                        && !first_line_done
+                        && probe_frame.rect.width() >= 4.0 * cand_fs
+                    {
+                        2.0 * cand_fs
+                    } else {
+                        0.0
+                    };
+                    let cand_lines = wrap_text(
+                        &text,
+                        probe_frame.rect.width(),
+                        cand_fs,
+                        &mut ctx.measurer,
+                        &style,
+                        cand_indent,
+                    );
+                    if (cand_lines.len() as f64) * cand_lh <= probe_avail + 0.05 {
+                        fs = cand_fs;
+                        line_h = cand_lh;
+                        break;
+                    }
+                    k -= 0.03;
+                }
+                ctx.note_shrink(&unit.unit_id, fs / base_fs);
+            }
+        }
+
+        let after_gap = if ctx.cjk {
+            if style == "heading" {
+                let f = match heading_level {
+                    1 => 0.50,
+                    2 => 0.42,
+                    3 => 0.35,
+                    _ => 0.30,
+                };
+                fs * f
+            } else {
+                fs * if style == "body" { 0.5 } else { 0.35 }
+            }
+        } else {
+            fs * 0.28
+        };
+
+        while !text.is_empty() {
+            loop {
+                if st.fi >= st.pool.len() {
+                    if ctx.allow_extension {
+                        let before = st.pool.len();
+                        ctx.add_extension_frames(&mut st.pool, layout, anchor_stream);
+                        if st.pool.len() > before && st.fi < st.pool.len() {
+                            st.cursor_y = st.pool[st.fi].rect.y0;
+                            break;
+                        }
+                    }
+                    overflow_units.push(unit.unit_id.clone());
+                    stop = true;
+                    break;
+                }
+                let frame = &st.pool[st.fi];
+                if st.cursor_y + line_h > frame.rect.y1 + 0.05 {
+                    if !st.advance(ctx, layout, anchor_stream) {
+                        overflow_units.push(unit.unit_id.clone());
+                        stop = true;
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if stop {
+                break;
+            }
+            let frame = st.pool[st.fi].clone();
+            let indent = if indent_enabled && !first_line_done && frame.rect.width() >= 4.0 * fs {
+                2.0 * fs
+            } else {
+                0.0
+            };
+            let wrapped = wrap_text(
+                &text,
+                frame.rect.width(),
+                fs,
+                &mut ctx.measurer,
+                &style,
+                indent,
+            );
+            if wrapped.is_empty() {
+                text = String::new();
+                break;
+            }
+            let mut consumed = 0usize;
+            for line in &wrapped {
+                if st.cursor_y + line_h > frame.rect.y1 + 0.05 {
+                    break;
+                }
+                let line_indent = if !first_line_done { indent } else { 0.0 };
+                let max_line_width = (frame.rect.width() - line_indent).max(1.0);
+                let width = ctx.measurer.width(line, fs, &style).min(max_line_width);
+                let continues = consumed < wrapped.len() - 1;
+                let plain = strip_rich_tags(line);
+                let is_cjk_line = ctx.cjk && plain.chars().any(is_cjk);
+                let mut justify = false;
+                let mut char_spacing = 0.0f64;
+                let available = max_line_width;
+                if is_cjk_line
+                    && (style == "body" || style == "caption")
+                    && continues
+                    && available > 0.0
+                {
+                    let extra = available - width;
+                    if extra > 0.0 && extra <= (0.12 * available).max(2.2 * fs) {
+                        char_spacing = extra / (plain.chars().count().max(1) as f64);
+                        justify = true;
+                    }
+                }
+                let mut x0 = frame.rect.x0 + line_indent;
+                if style == "title" && width <= frame.rect.width() {
+                    x0 = frame.rect.x0 + ((frame.rect.width() - width) / 2.0).max(0.0);
+                }
+                lines.push(make_line(
+                    ctx,
+                    &unit.unit_id,
+                    frame.page,
+                    Rect::new(x0, st.cursor_y, x0 + width, st.cursor_y + line_h),
+                    line.clone(),
+                    fs,
+                    &style,
+                    justify,
+                    char_spacing,
+                ));
+                st.cursor_y += line_h;
+                consumed += 1;
+                first_line_done = true;
+            }
+            if consumed == wrapped.len() {
+                text = String::new();
+                st.cursor_y += after_gap;
+                if anchor_stream {
+                    if has_next_unit {
+                        st.advance(ctx, layout, anchor_stream);
+                    }
+                } else if st.fi < st.pool.len()
+                    && st.pool[st.fi].column == -1
+                    && st.fi + 1 < st.pool.len()
+                {
+                    st.advance(ctx, layout, anchor_stream);
+                }
+            } else {
+                text = join_wrapped(&wrapped[consumed..]);
+                if !st.advance(ctx, layout, anchor_stream) {
+                    overflow_units.push(unit.unit_id.clone());
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if stop {
+            break 'units;
+        }
+    }
+    (lines, overflow_units, stop)
+}
+
+fn typeset_units_inner(
+    units: &[TranslationUnit],
+    layout: &LayoutSkeleton,
+    measurer: &mut Measurer,
+    scale: f64,
+    allow_extension: bool,
+    cjk: bool,
+) -> TypesetResult {
+    let mut role_by_id: HashMap<&str, &str> = HashMap::new();
+    for b in &layout.blocks {
+        role_by_id.insert(&b.block_id, &b.role);
+    }
+    let mut body_sizes: Vec<f64> = layout
+        .blocks
+        .iter()
+        .filter(|b| role_in(&b.role, BODY_ROLES) && b.font_size > 0.0)
+        .map(|b| b.font_size)
+        .collect();
+    let body_median = if body_sizes.is_empty() {
+        10.0
+    } else {
+        body_sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = body_sizes.len();
+        if n % 2 == 1 {
+            body_sizes[n / 2]
+        } else {
+            (body_sizes[n / 2 - 1] + body_sizes[n / 2]) / 2.0
+        }
+    };
+
+    let frame_is_anchor = |f: &Frame| -> bool {
+        !f.block_ids.is_empty()
+            && f.block_ids.iter().all(|bid| {
+                ANCHOR_ROLES.contains(&role_by_id.get(bid.as_str()).copied().unwrap_or("unknown"))
+            })
+    };
+    let anchor_frames: Vec<Frame> = layout
+        .frames
+        .iter()
+        .filter(|f| frame_is_anchor(f))
+        .cloned()
+        .collect();
+    let raw_flow_frames: Vec<Frame> = layout
+        .frames
+        .iter()
+        .filter(|f| !frame_is_anchor(f))
+        .cloned()
+        .collect();
+    let flow_frames = merge_flow_frames(&raw_flow_frames, &anchor_frames, layout);
+    let anchor_block_ids: HashSet<String> = anchor_frames
+        .iter()
+        .flat_map(|f| f.block_ids.iter().cloned())
+        .collect();
+
+    let anchor_units: Vec<&TranslationUnit> = units
+        .iter()
+        .filter(|u| is_anchor_unit(u, &anchor_block_ids))
+        .collect();
+    let flow_units: Vec<&TranslationUnit> = units
+        .iter()
+        .filter(|u| !is_anchor_unit(u, &anchor_block_ids))
+        .collect();
+
+    let mut ctx = Ctx {
+        measurer: Measurer::new(&measurer.typography),
+        scale,
+        allow_extension,
+        cjk,
+        body_median,
+        ext_next: layout.page_count() + 1,
+        extension_pages: Vec::new(),
+        min_font_ratio: None,
+        shrunken: HashSet::new(),
+    };
+    // Carry over the caller's width cache by moving it in (swap).
+    ctx.measurer.cache = std::mem::take(&mut measurer.cache);
+
+    let (anchor_lines, anchor_over, anchor_stop) =
+        run_stream(&mut ctx, &anchor_units, &anchor_frames, layout, true);
+    let (flow_lines, flow_over, flow_stop) =
+        run_stream(&mut ctx, &flow_units, &flow_frames, layout, false);
+
+    let shrunken_units = ctx.shrunken.len();
+    let min_font_ratio = if anchor_lines.is_empty() && flow_lines.is_empty() {
+        None
+    } else {
+        Some(ctx.min_font_ratio.unwrap_or(1.0))
+    };
+    measurer.cache = std::mem::take(&mut ctx.measurer.cache);
+
+    let overflow_units = anchor_over.len() + flow_over.len();
+    let mut frames = anchor_frames.clone();
+    frames.extend(flow_frames.iter().cloned());
+    TypesetResult {
+        lines: [anchor_lines, flow_lines].concat(),
+        scale,
+        extension_pages: ctx.extension_pages,
+        overflow: overflow_units > 0 || anchor_stop || flow_stop,
+        overflow_units,
+        frames,
+        min_font_ratio,
+        shrunken_units,
+    }
+}
+
+pub fn typeset_units(
+    units: &[TranslationUnit],
+    layout: &LayoutSkeleton,
+    typography: &Typography,
+    cjk: bool,
+) -> Result<TypesetResult, String> {
+    let mut measurer = Measurer::new(typography);
+    Ok(typeset_units_inner(
+        units,
+        layout,
+        &mut measurer,
+        1.0,
+        false,
+        cjk,
+    ))
+}
+
+pub fn fit_typeset(
+    units: &[TranslationUnit],
+    layout: &LayoutSkeleton,
+    typography: &Typography,
+    cjk: bool,
+) -> Result<TypesetResult, String> {
+    let _ = typography.specs();
+    let mut measurer = Measurer::new(typography);
+    for &scale in &FIT_SCALES {
+        let result = typeset_units_inner(units, layout, &mut measurer, scale, false, cjk);
+        if !result.overflow {
+            return Ok(result);
+        }
+    }
+    Ok(typeset_units_inner(
+        units,
+        layout,
+        &mut measurer,
+        *FIT_SCALES.last().unwrap(),
+        true,
+        cjk,
+    ))
+}

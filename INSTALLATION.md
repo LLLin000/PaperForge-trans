@@ -8,7 +8,15 @@ Download the `PaperForge-trans-v<version>-<os>-<arch>.zip` asset from [GitHub Re
 paperforge-trans --version
 ```
 
-There is no PyPI package. For development, use Python 3.11+, install the sibling PaperForge-ocr repository first, then install this repository editable:
+There is no PyPI package. The current engine and CLI are Rust (`rust/`, root `Cargo.toml`):
+
+```sh
+cargo build --release
+cargo test
+./target/release/paperforge-trans --version
+```
+
+OCR remains Python via PaperForge-ocr: the Rust CLI searches `PAPERFORGE_OCR_BIN`, a `paperforge-ocr(.exe)` sidecar next to the binary, `paperforge-ocr` on `PATH`, or falls back to `python -m paperforge_ocr.cli`. For the Python reference implementation, install the sibling PaperForge-ocr repository first, then:
 
 ```sh
 python -m pip install -e ../PaperForge-ocr

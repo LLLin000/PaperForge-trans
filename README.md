@@ -1,6 +1,6 @@
 # PaperForge-trans
 
-基于 [PaperForge-ocr](https://github.com/LLLin000/PaperForge-ocr) 的**版式保持学术论文翻译引擎**：不复制 OCR/版面引擎；输入 PDF 后可自动调用 PaperForge-ocr 解析并生成 `DocumentBundle`，再用“版式骨架 + 双流重排”处理中英长度差，保持图/表原位、双栏顺排；也可复用已有 bundle。核心交付是 Python 引擎与 CLI。
+基于 [PaperForge-ocr](https://github.com/LLLin000/PaperForge-ocr) 的**版式保持学术论文翻译引擎**：不复制 OCR/版面引擎；输入 PDF 后可自动调用 PaperForge-ocr 解析并生成 `DocumentBundle`，再用“版式骨架 + 双流重排”处理中英长度差，保持图/表原位、双栏顺排；也可复用已有 bundle。核心交付是 Rust 引擎（`rust/`，Cargo）与 CLI；`src/paperforge_trans/` 保留为 Python 参考实现，用于基线与兼容回归。
 
 ## 核心思路
 
@@ -10,7 +10,7 @@
   - `anchor stream`（标题/摘要/图注）留在自己的区域，有界缩字适配；
   - `flow stream`（正文/小标题）按栏矩形连续排版，段落可跨栏、跨页续排。
 - **长度策略**：EN→ZH 通常变短（自然留白）；ZH→EN 先全局缩字（下限 0.85），仍溢出则追加续页；图、表位置不动。
-- **无 PyMuPDF**：阅读/预览走 PaperForge-ocr 的 `PdfiumBackend`（pypdfium2）；合成走 ReportLab 透明 overlay + pypdf 合并，原页矢量内容保持不动。
+- **无 PyMuPDF**：Rust 引擎用 `lopdf` 剥离原文本、`printpdf` 生成透明文本 overlay 再合并，原页矢量/背景不动；预览走 Pdfium（`pdfium-render`，加载失败时回退 pypdfium2），无需 PyMuPDF。
 - **中文排版舒适度**：正文宋体（STSong/Noto Serif SC）+ 西文/数字 Times New Roman + 标题粗黑体；正文最小 9pt、1.5 倍行距、首行缩进 2 字符、段后留白；标题/小标题优先匹配源 PDF 字号，缺失层级时按 `heading_level` 相对本文正文中位字号动态推导；图注/脚注独立锚定；上/下标真实缩放位移。
 - **按角色翻译 + 并行**：标题、小标题、摘要、正文、图注各自专用提示与上下文；正文同章节连续段落按 `<p>` 标签成批送入翻译再拆回；图注保持独立、同 owner 跨栏/跨页续注合并并均衡排版；图/表资产、图内文字和表注归属直接消费 PaperForge-ocr 的 figure/table 元数据；公式/图表永不翻译遮盖，保持原矢量位置；多任务 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS` 默认 4）。支持本地 Ollama（Hy-MT2）或任何 OpenAI 兼容翻译 API。
 - **公式与特殊字符**：行内 `$...$`/`\(...\)` 用占位符保护后恢复为 Unicode 富文本（`\frac`→`/`、`\sqrt`→`√`、上下标→`<sup>/<sub>`、`ℝ/∈/⌊⌋/希腊字母` 等）；Times 缺字自动回退到 Cambria/宋体；脚注锚定页面底部独立区域；跨栏图注按 `owner_id` 合并。
@@ -49,15 +49,15 @@ OCR 服务会将 PDF 上传到对应服务端；具体条款与配额由服务�
 
 ### 源码 / CLI 开发
 
-需要 Python 3.11+。先安装同级的 PaperForge-ocr 源码，再以 editable 方式安装本仓库：
+当前分支的引擎与 CLI 是 Rust（`rust/` + 根目录 `Cargo.toml`）：
 
 ```powershell
-pip install -e ../PaperForge-ocr
-pip install -e ".[dev]"
-paperforge-trans setup
+cargo build --release
+cargo test
+target/release/paperforge-trans.exe setup
 ```
 
-核心依赖包括 `paperforge-ocr`、`requests`、`reportlab`（BSD）和 `pypdf`（BSD）；不需要 PyMuPDF。
+OCR 仍由 PaperForge-ocr（Python）负责：Rust CLI 自动查找 `PAPERFORGE_OCR_BIN`、同目录 `paperforge-ocr(.exe)`、PATH 中的 `paperforge-ocr`，或回退到 `python -m paperforge_ocr.cli`。预览优先用 `pdfium-render` 动态加载 Pdfium（自动查找 `PAPERFORGE_TRANS_PDFIUM`、同目录库、pypdfium2 的 `pdfium.dll/libpdfium`），加载失败时回退 Python pypdfium2。Python 参考实现（`src/paperforge_trans/`）保留用于基线对比；其开发依赖为 `paperforge-ocr`、`requests`、`reportlab`、`pypdf`。
 
 ### 构建发布包（Rust packager）
 
@@ -68,6 +68,8 @@ python -m pip install -e ../PaperForge-ocr pyinstaller setuptools
 cargo run --manifest-path packager/Cargo.toml --release --locked -- `
   --ocr-src ../PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
 ```
+
+> 注：现有 `packager/` 仍冻结 Python 参考 CLI；Rust 二进制与 OCR 运行时的发布打包尚未切换。
 
 字体缺失时会自动调用 `scripts/fetch_fonts.py` 下载。输出 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含顶层 `paperforge-trans(.exe)`、`_internal/`、`fonts/`、README 与许可。发行流程见 `.github/workflows/release.yml`；推送 `v*.*.*` tag 会在 Windows x86_64、Linux x86_64、macOS arm64/x86_64 构建并创建 GitHub Release。独立 Rune GUI 保留为实验代码（`gui/`），不随 Release 发布；后续接入 PaperForge 时重新设计界面。
 
@@ -114,6 +116,8 @@ OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默�
 ## 测试
 
 ```powershell
+cargo test
+# Python 参考实现回归：
 python -m pytest -q
 ```
 

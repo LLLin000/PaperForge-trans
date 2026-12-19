@@ -1,0 +1,1040 @@
+//! Vector-preserving PDF composition (port of `compose.py`).
+//!
+//! 1. Strip source text-show operators intersecting translated block rects
+//!    from the original content streams (images, vector paths and coloured
+//!    backgrounds are untouched; no opaque mask is drawn).
+//! 2. Build a transparent printpdf overlay with only the typeset target text.
+//! 3. Merge each overlay page into the source document (lopdf) as a Form
+//!    XObject with recursively remapped resources; append overflow pages.
+//!
+//! Coordinates: layout space is displayed-page, top-left origin. Overlay
+//! content is emitted in unrotated PDF user space; the /Rotate transform is
+//! applied around the line origin exactly as the Python/ReportLab version.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use lopdf::content::Content;
+use lopdf::content::Operation;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use printpdf::{
+    Color, CurTransMat, Mm, Op, ParsedFont, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions,
+    Pt, Rgb, TextItem,
+};
+
+use crate::models::{is_translatable, LayoutSkeleton, Rect};
+use crate::typeset::{styled_runs, FontSpec, RichRun, Script, TypesetResult, Typography};
+
+const SCRIPT_SCALE: f64 = 0.64;
+const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+const DEFAULT_PAGE: (f64, f64) = (595.276, 790.866);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageGeometry {
+    width: f64,
+    height: f64,
+    rotation: i32,
+    left: f64,
+    bottom: f64,
+}
+
+fn map_layout_point(x: f64, y: f64, g: &PageGeometry) -> (f64, f64) {
+    match g.rotation.rem_euclid(360) {
+        90 => (g.left + y, g.bottom + x),
+        180 => (g.left + g.width - x, g.bottom + y),
+        270 => (g.left + g.width - y, g.bottom + g.height - x),
+        _ => (g.left + x, g.bottom + g.height - y),
+    }
+}
+
+fn map_layout_rect(r: &Rect, g: &PageGeometry) -> [f64; 4] {
+    let (x0, y0) = map_layout_point(r.x0, r.y0, g);
+    let (x1, y1) = map_layout_point(r.x1, r.y1, g);
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+}
+
+// --- lopdf helpers ---------------------------------------------------------
+
+fn obj_f64(doc: &Document, obj: &Object) -> Option<f64> {
+    match obj {
+        Object::Integer(v) => Some(*v as f64),
+        Object::Real(v) => Some(*v as f64),
+        Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| obj_f64(doc, o)),
+        _ => None,
+    }
+}
+
+/// Inherited dict lookup: page key, else walk /Parent chain.
+fn inherited<'a>(doc: &'a Document, page_id: ObjectId, key: &[u8]) -> Option<&'a Object> {
+    let mut cur = page_id;
+    for _ in 0..64 {
+        let dict = doc.get_dictionary(cur).ok()?;
+        if let Ok(v) = dict.get(key) {
+            return Some(v);
+        }
+        cur = dict.get(b"Parent").and_then(Object::as_reference).ok()?;
+    }
+    None
+}
+
+fn page_geometry(doc: &Document, page_id: ObjectId) -> Result<PageGeometry, String> {
+    let mb = inherited(doc, page_id, b"MediaBox")
+        .and_then(|o| match o {
+            Object::Array(a) => Some(a.clone()),
+            Object::Reference(id) => match doc.get_object(*id) {
+                Ok(Object::Array(a)) => Some(a.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| "page has no MediaBox".to_string())?;
+    let nums: Vec<f64> = mb.iter().map(|o| obj_f64(doc, o).unwrap_or(0.0)).collect();
+    if nums.len() < 4 {
+        return Err("degenerate MediaBox".into());
+    }
+    let rotation = inherited(doc, page_id, b"Rotate")
+        .and_then(|o| obj_f64(doc, o))
+        .map(|v| v as i32)
+        .unwrap_or(0)
+        .rem_euclid(360);
+    Ok(PageGeometry {
+        width: nums[2] - nums[0],
+        height: nums[3] - nums[1],
+        rotation,
+        left: nums[0],
+        bottom: nums[1],
+    })
+}
+
+fn real(v: f64) -> Object {
+    Object::Real(v as f32)
+}
+
+// --- content-stream text stripping (port of _strip_text_intersecting) ------
+
+fn mat_mul(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
+    let [a1, b1, c1, d1, e1, f1] = m1;
+    let [a2, b2, c2, d2, e2, f2] = m2;
+    [
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    ]
+}
+
+fn mat_translate(tx: f64, ty: f64) -> [f64; 6] {
+    [1.0, 0.0, 0.0, 1.0, tx, ty]
+}
+
+fn apply_mat(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn as_float(obj: &Object, default: f64) -> f64 {
+    match obj {
+        Object::Integer(v) => *v as f64,
+        Object::Real(v) => *v as f64,
+        _ => default,
+    }
+}
+
+fn operand_text(obj: &Object) -> String {
+    match obj {
+        Object::String(bytes, _) => decode_pdf_bytes(bytes),
+        _ => String::new(),
+    }
+}
+
+/// Best-effort decode for width estimation only (never emitted).
+/// ponytail: 2-byte CID strings count as 2 chars; BBox pad absorbs the error.
+fn decode_pdf_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    bytes.iter().map(|b| *b as char).collect()
+}
+
+fn char_weight(ch: char) -> f64 {
+    if ch.is_whitespace() {
+        return 0.30;
+    }
+    let c = ch as u32;
+    if (0x2010..=0x2027).contains(&c)
+        || (0x3000..=0x303F).contains(&c)
+        || (0x3040..=0x30FF).contains(&c)
+        || (0x3400..=0x4DBF).contains(&c)
+        || (0x4E00..=0x9FFF).contains(&c)
+        || (0xAC00..=0xD7AF).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xFF00..=0xFFEF).contains(&c)
+    {
+        return 1.0;
+    }
+    if ch.is_uppercase() {
+        return 0.62;
+    }
+    0.50
+}
+
+fn text_units(text: &str) -> f64 {
+    text.chars().map(char_weight).sum()
+}
+
+fn show_operand_text(operands: &[Object], op: &str) -> String {
+    match op {
+        "Tj" | "'" => operands.first().map(operand_text).unwrap_or_default(),
+        "\"" => operands.get(2).map(operand_text).unwrap_or_default(),
+        "TJ" => match operands.first() {
+            Some(Object::Array(items)) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Object::String(..) => Some(operand_text(i)),
+                    _ => None,
+                })
+                .collect(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn text_bbox(
+    text: &str,
+    tm: [f64; 6],
+    ctm: [f64; 6],
+    font_size: f64,
+    h_scale: f64,
+    rise: f64,
+) -> Option<[f64; 4]> {
+    if text.is_empty() {
+        return None;
+    }
+    let advance = text_units(text) * font_size * h_scale;
+    let m = mat_mul(ctm, tm);
+    let pts = [
+        apply_mat(m, 0.0, rise),
+        apply_mat(m, advance, rise),
+        apply_mat(m, 0.0, rise + font_size),
+        apply_mat(m, advance, rise + font_size),
+    ];
+    let (mut x0, mut y0) = pts[0];
+    let (mut x1, mut y1) = pts[0];
+    for p in pts {
+        x0 = x0.min(p.0);
+        y0 = y0.min(p.1);
+        x1 = x1.max(p.0);
+        y1 = y1.max(p.1);
+    }
+    Some([x0, y0, x1, y1])
+}
+
+fn bbox_hits(bbox: [f64; 4], rects: &[[f64; 4]]) -> bool {
+    let (x0, y0, x1, y1) = (bbox[0] - 1.0, bbox[1] - 1.0, bbox[2] + 1.0, bbox[3] + 1.0);
+    rects
+        .iter()
+        .any(|r| x1 > r[0] && x0 < r[2] && y1 > r[1] && y0 < r[3])
+}
+
+fn operands6(operands: &[Object]) -> Option<[f64; 6]> {
+    if operands.len() < 6 {
+        return None;
+    }
+    Some(std::array::from_fn(|i| as_float(&operands[i], 0.0)))
+}
+
+/// Pure port of the Python loop. Returns (kept operations, removed count).
+fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>, usize) {
+    if rects.is_empty() {
+        return (ops, 0);
+    }
+    let mut ctm = IDENTITY;
+    let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+    let mut tm = IDENTITY;
+    let mut tlm = IDENTITY;
+    let (mut font_size, mut h_scale, mut char_spacing, mut word_spacing, mut leading, mut rise) =
+        (1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut in_text = false;
+    let mut removed = 0usize;
+    let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
+
+    for op in ops {
+        let operator = op.operator.as_str();
+        match operator {
+            "q" => ctm_stack.push(ctm),
+            "Q" => {
+                if let Some(m) = ctm_stack.pop() {
+                    ctm = m;
+                }
+            }
+            "cm" => {
+                if let Some(m) = operands6(&op.operands) {
+                    ctm = mat_mul(ctm, m);
+                }
+            }
+            "BT" => {
+                in_text = true;
+                tm = IDENTITY;
+                tlm = IDENTITY;
+                out.push(op);
+                continue;
+            }
+            "ET" => {
+                in_text = false;
+                out.push(op);
+                continue;
+            }
+            _ => {}
+        }
+        if !in_text {
+            out.push(op);
+            continue;
+        }
+        match operator {
+            "Tf" => {
+                if op.operands.len() >= 2 {
+                    font_size = as_float(&op.operands[1], 1.0).abs();
+                }
+                out.push(op);
+            }
+            "Tm" => {
+                if let Some(m) = operands6(&op.operands) {
+                    tm = m;
+                    tlm = m;
+                }
+                out.push(op);
+            }
+            "Td" | "TD" => {
+                if op.operands.len() >= 2 {
+                    let (tx, ty) = (
+                        as_float(&op.operands[0], 0.0),
+                        as_float(&op.operands[1], 0.0),
+                    );
+                    tlm = mat_mul(tlm, mat_translate(tx, ty));
+                    tm = tlm;
+                    if operator == "TD" {
+                        leading = -ty;
+                    }
+                }
+                out.push(op);
+            }
+            "T*" => {
+                tlm = mat_mul(tlm, mat_translate(0.0, -leading));
+                tm = tlm;
+                out.push(op);
+            }
+            "TL" => {
+                if let Some(v) = op.operands.first() {
+                    leading = as_float(v, 0.0);
+                }
+                out.push(op);
+            }
+            "Tc" => {
+                if let Some(v) = op.operands.first() {
+                    char_spacing = as_float(v, 0.0);
+                }
+                out.push(op);
+            }
+            "Tw" => {
+                if let Some(v) = op.operands.first() {
+                    word_spacing = as_float(v, 0.0);
+                }
+                out.push(op);
+            }
+            "Tz" => {
+                if let Some(v) = op.operands.first() {
+                    h_scale = as_float(v, 100.0) / 100.0;
+                }
+                out.push(op);
+            }
+            "Ts" => {
+                if let Some(v) = op.operands.first() {
+                    rise = as_float(v, 0.0);
+                }
+                out.push(op);
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                if operator == "'" || operator == "\"" {
+                    if operator == "\"" && op.operands.len() >= 2 {
+                        word_spacing = as_float(&op.operands[0], 0.0);
+                        char_spacing = as_float(&op.operands[1], 0.0);
+                    }
+                    tlm = mat_mul(tlm, mat_translate(0.0, -leading));
+                    tm = tlm;
+                }
+                let text = show_operand_text(&op.operands, operator);
+                let hit = text_bbox(&text, tm, ctm, font_size, h_scale, rise)
+                    .map(|b| bbox_hits(b, rects))
+                    .unwrap_or(false);
+                if hit {
+                    removed += 1;
+                    match operator {
+                        "'" => out.push(Operation::new("T*", vec![])),
+                        "\"" => {
+                            if op.operands.len() >= 2 {
+                                out.push(Operation::new("Tw", vec![op.operands[0].clone()]));
+                                out.push(Operation::new("Tc", vec![op.operands[1].clone()]));
+                            }
+                            out.push(Operation::new("T*", vec![]));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    out.push(op);
+                }
+                let advance = text_units(&text) * font_size * h_scale
+                    + char_spacing * (text.chars().count().saturating_sub(1) as f64)
+                    + word_spacing * (text.matches(' ').count() as f64);
+                tm = mat_mul(tm, mat_translate(advance, 0.0));
+            }
+            _ => out.push(op),
+        }
+    }
+    (out, removed)
+}
+
+fn strip_page_text(doc: &mut Document, page_id: ObjectId, rects: &[[f64; 4]]) -> usize {
+    if rects.is_empty() {
+        return 0;
+    }
+    let content = match doc.get_and_decode_page_content(page_id) {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    let (kept, removed) = strip_operations(content.operations, rects);
+    if removed == 0 {
+        return 0;
+    }
+    let encoded = match (Content { operations: kept }).encode() {
+        Ok(b) => b,
+        Err(_) => return 0,
+    };
+    let id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), encoded)));
+    if let Ok(page) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+        page.set("Contents", Object::Reference(id));
+    }
+    removed
+}
+
+// --- overlay drawing -------------------------------------------------------
+
+struct FontCache {
+    parsed: HashMap<(PathBuf, u32), ParsedFont>,
+    ids: HashMap<(PathBuf, u32), printpdf::FontId>,
+}
+
+impl FontCache {
+    fn id_for(
+        &mut self,
+        doc: &mut PdfDocument,
+        spec: &FontSpec,
+    ) -> Result<printpdf::FontId, String> {
+        let key = (spec.path.clone(), spec.index);
+        if let Some(id) = self.ids.get(&key) {
+            return Ok(id.clone());
+        }
+        let font = self.parsed.remove(&key).or_else(|| {
+            let bytes = std::fs::read(&spec.path)
+                .map_err(|e| format!("cannot read font {}: {e}", spec.path.display()))
+                .ok()?;
+            let mut warnings = Vec::new();
+            ParsedFont::from_bytes(&bytes, spec.index as usize, &mut warnings)
+        });
+        let font = font.ok_or_else(|| {
+            format!(
+                "cannot parse font {} (index {})",
+                spec.path.display(),
+                spec.index
+            )
+        })?;
+        let id = doc.add_font(&font);
+        self.parsed.insert(key.clone(), font);
+        self.ids.insert(key, id.clone());
+        Ok(id)
+    }
+}
+
+fn line_runs<'a>(
+    line: &'a crate::typeset::PlacedLine,
+    typography: &'a Typography,
+    owned: &'a mut Vec<RichRun>,
+) -> &'a [RichRun] {
+    if !line.runs.is_empty() {
+        return &line.runs;
+    }
+    if owned.is_empty() {
+        *owned = styled_runs(&line.text, &line.style, typography);
+    }
+    owned
+}
+
+fn draw_line(
+    fonts: &mut FontCache,
+    doc: &mut PdfDocument,
+    line: &crate::typeset::PlacedLine,
+    typography: &Typography,
+    geom: &PageGeometry,
+) -> Result<Vec<Op>, String> {
+    let fs = line.font_size;
+    let line_h = line.rect.height().max(1.0);
+    let baseline_top = line.rect.y0 + (line_h - fs) / 2.0 + 0.88 * fs;
+    let (ox, oy) = map_layout_point(line.rect.x0, baseline_top, geom);
+    let rot = geom.rotation.rem_euclid(360);
+
+    let mut fallback_buf: Vec<RichRun> = Vec::new();
+    // Clone the small run list so borrow of `line` ends before font cache use.
+    let runs: Vec<RichRun> = line_runs(line, typography, &mut fallback_buf).to_vec();
+    if runs.iter().all(|r| r.text.is_empty()) {
+        return Ok(Vec::new());
+    }
+
+    let mut ops = vec![
+        Op::SaveGraphicsState,
+        Op::SetTransformationMatrix {
+            matrix: if rot != 0 {
+                CurTransMat::TranslateRotate(Pt(ox as f32), Pt(oy as f32), rot as f32)
+            } else {
+                CurTransMat::Translate(Pt(ox as f32), Pt(oy as f32))
+            },
+        },
+        Op::StartTextSection,
+    ];
+    // NOTE: runs advance the text pen automatically; char spacing via Tc.
+    for run in &runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let id = fonts.id_for(doc, &run.font)?;
+        let script = run.script;
+        let scale = if script.is_some() { SCRIPT_SCALE } else { 1.0 };
+        let dy = match script {
+            Some(Script::Sup) => 0.34 * fs,
+            Some(Script::Sub) => -0.20 * fs,
+            None => 0.0,
+        };
+        if line.char_spacing != 0.0 {
+            ops.push(Op::SetCharacterSpacing {
+                multiplier: line.char_spacing as f32,
+            });
+        }
+        ops.push(Op::SetLineOffset {
+            multiplier: dy as f32,
+        });
+        ops.push(Op::SetFont {
+            font: PdfFontHandle::External(id),
+            size: Pt((fs * scale) as f32),
+        });
+        ops.push(Op::ShowText {
+            items: vec![TextItem::Text(run.text.clone())],
+        });
+    }
+    ops.push(Op::EndTextSection);
+    ops.push(Op::RestoreGraphicsState);
+    Ok(ops)
+}
+
+fn build_overlay(
+    total_pages: u32,
+    geoms: &BTreeMap<u32, PageGeometry>,
+    typeset: &TypesetResult,
+    typography: &Typography,
+) -> Result<Vec<u8>, String> {
+    let mut doc = PdfDocument::new("paperforge-trans overlay");
+    let mut fonts = FontCache {
+        parsed: HashMap::new(),
+        ids: HashMap::new(),
+    };
+    let mut by_page: BTreeMap<u32, Vec<&crate::typeset::PlacedLine>> = BTreeMap::new();
+    for line in &typeset.lines {
+        by_page.entry(line.page).or_default().push(line);
+    }
+    for page_no in 1..=total_pages {
+        let geom = geoms.get(&page_no).copied().unwrap_or(PageGeometry {
+            width: DEFAULT_PAGE.0,
+            height: DEFAULT_PAGE.1,
+            rotation: 0,
+            left: 0.0,
+            bottom: 0.0,
+        });
+        let mut ops = vec![Op::SetFillColor {
+            col: Color::Rgb(Rgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                icc_profile: None,
+            }),
+        }];
+        if let Some(lines) = by_page.get(&page_no) {
+            for line in lines {
+                ops.extend(draw_line(&mut fonts, &mut doc, line, typography, &geom)?);
+            }
+        }
+        doc.pages.push(PdfPage::new(
+            Mm::from(Pt(geom.width as f32)),
+            Mm::from(Pt(geom.height as f32)),
+            ops,
+        ));
+    }
+    let mut warnings = Vec::new();
+    let opts = PdfSaveOptions {
+        subset_fonts: true,
+        ..Default::default()
+    };
+    let bytes = doc.save(&opts, &mut warnings);
+    if bytes.is_empty() {
+        return Err(format!(
+            "overlay generation failed: {}",
+            warnings
+                .iter()
+                .map(|w| w.msg.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    Ok(bytes)
+}
+
+// --- merging overlay into source -------------------------------------------
+
+fn copy_object(
+    src: &Document,
+    dst: &mut Document,
+    obj: &Object,
+    map: &mut HashMap<ObjectId, ObjectId>,
+) -> Object {
+    match obj {
+        Object::Reference(id) => {
+            if let Some(new_id) = map.get(id) {
+                return Object::Reference(*new_id);
+            }
+            let original = match src.get_object(*id) {
+                Ok(o) => o.clone(),
+                Err(_) => return Object::Null,
+            };
+            // Reserve first so cyclic references resolve to the new id.
+            let new_id = dst.add_object(Object::Null);
+            map.insert(*id, new_id);
+            let copied = copy_object_inner(src, dst, &original, map);
+            if let Ok(slot) = dst.get_object_mut(new_id) {
+                *slot = copied;
+            }
+            Object::Reference(new_id)
+        }
+        other => copy_object_inner(src, dst, other, map),
+    }
+}
+
+fn copy_object_inner(
+    src: &Document,
+    dst: &mut Document,
+    obj: &Object,
+    map: &mut HashMap<ObjectId, ObjectId>,
+) -> Object {
+    match obj {
+        Object::Reference(_) => copy_object(src, dst, obj, map),
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|i| copy_object(src, dst, i, map))
+                .collect(),
+        ),
+        Object::Dictionary(dict) => Object::Dictionary(
+            dict.iter()
+                .map(|(k, v)| (k.clone(), copy_object(src, dst, v, map)))
+                .collect::<Dictionary>(),
+        ),
+        Object::Stream(stream) => {
+            let mut dict: Dictionary = stream
+                .dict
+                .iter()
+                .map(|(k, v)| {
+                    // Length is recomputed by Stream::new; Filter kept (bytes stay coded).
+                    (k.clone(), copy_object(src, dst, v, map))
+                })
+                .collect();
+            dict.remove(b"Length");
+            Object::Stream(Stream::new(dict, stream.content.clone()))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Copies overlay page content+resources into `dst`; returns the Form XObject id.
+fn overlay_as_form(
+    overlay: &Document,
+    overlay_page: ObjectId,
+    dst: &mut Document,
+    geom: &PageGeometry,
+    map: &mut HashMap<ObjectId, ObjectId>,
+) -> Result<ObjectId, String> {
+    let content = overlay.get_page_content(overlay_page);
+    let resources = overlay
+        .get_dictionary(overlay_page)
+        .ok()
+        .and_then(|d| d.get(b"Resources").ok())
+        .map(|r| copy_object(overlay, dst, r, map))
+        .unwrap_or_else(|| Object::Dictionary(Dictionary::new()));
+    let mut dict = Dictionary::new();
+    dict.set("Type", Object::Name(b"XObject".to_vec()));
+    dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    dict.set(
+        "BBox",
+        vec![
+            real(geom.left),
+            real(geom.bottom),
+            real(geom.left + geom.width),
+            real(geom.bottom + geom.height),
+        ],
+    );
+    dict.set(
+        "Matrix",
+        Object::Array(
+            vec![1, 0, 0, 1, 0, 0]
+                .into_iter()
+                .map(Object::Integer)
+                .collect(),
+        ),
+    );
+    dict.set("Resources", resources);
+    Ok(dst.add_object(Object::Stream(Stream::new(dict, content))))
+}
+
+/// Page-local Resources = inherited entries (same doc) + overlay XObject entry.
+fn page_resources_with_xobject(
+    doc: &Document,
+    page_id: ObjectId,
+    name: &[u8],
+    form_id: ObjectId,
+) -> Dictionary {
+    let mut resources = match inherited(doc, page_id, b"Resources") {
+        Some(Object::Dictionary(d)) => d.clone(),
+        Some(Object::Reference(id)) => match doc.get_object(*id) {
+            Ok(Object::Dictionary(d)) => d.clone(),
+            _ => Dictionary::new(),
+        },
+        _ => Dictionary::new(),
+    };
+    let mut xobjects = match resources.get(b"XObject") {
+        Ok(Object::Dictionary(d)) => d.clone(),
+        Ok(Object::Reference(id)) => match doc.get_object(*id) {
+            Ok(Object::Dictionary(d)) => d.clone(),
+            _ => Dictionary::new(),
+        },
+        _ => Dictionary::new(),
+    };
+    xobjects.set(name, Object::Reference(form_id));
+    resources.set("XObject", Object::Dictionary(xobjects));
+    resources
+}
+
+fn pages_root(doc: &Document) -> Result<ObjectId, String> {
+    doc.catalog()
+        .map_err(|e| format!("missing catalog: {e}"))?
+        .get(b"Pages")
+        .and_then(Object::as_reference)
+        .map_err(|_| "catalog has no /Pages".to_string())
+}
+
+/// Public entry point (see crate pipeline).
+pub fn compose_pdf(
+    source_pdf: &Path,
+    output_pdf: &Path,
+    layout: &LayoutSkeleton,
+    typeset: &TypesetResult,
+    typography: &Typography,
+) -> Result<PathBuf, String> {
+    if !source_pdf.is_file() {
+        return Err(format!("source PDF not found: {}", source_pdf.display()));
+    }
+    let bytes = std::fs::read(source_pdf)
+        .map_err(|e| format!("cannot read {}: {e}", source_pdf.display()))?;
+    let mut doc = Document::load_mem(&bytes)
+        .or_else(|_| Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("")))
+        .map_err(|e| format!("cannot parse {}: {e}", source_pdf.display()))?;
+    if doc.is_encrypted() {
+        let _ = doc.decrypt("");
+    }
+
+    let src_pages = doc.get_pages();
+    let layout_pages = layout.page_count();
+    if layout_pages != 0 && layout_pages as usize != src_pages.len() {
+        return Err(format!(
+            "PDF page count ({}) does not match bundle layout ({layout_pages})",
+            src_pages.len()
+        ));
+    }
+    let source_count = src_pages.len() as u32;
+
+    let mut total_pages = source_count.max(layout_pages);
+    for line in &typeset.lines {
+        total_pages = total_pages.max(line.page);
+    }
+    for p in &typeset.extension_pages {
+        total_pages = total_pages.max(*p);
+    }
+
+    // Geometry: source pages from the PDF, overflow pages unrotated.
+    let mut geoms: BTreeMap<u32, PageGeometry> = BTreeMap::new();
+    for (page_no, page_id) in &src_pages {
+        geoms.insert(*page_no, page_geometry(&doc, *page_id)?);
+    }
+    for page_no in (source_count + 1)..=total_pages {
+        let (w, h) = layout
+            .page_sizes
+            .get(&page_no)
+            .copied()
+            .or_else(|| layout.page_sizes.get(&1).copied())
+            .unwrap_or(DEFAULT_PAGE);
+        geoms.insert(
+            page_no,
+            PageGeometry {
+                width: w,
+                height: h,
+                rotation: 0,
+                left: 0.0,
+                bottom: 0.0,
+            },
+        );
+    }
+
+    // 1) Strip translated source text.
+    let mut erase: BTreeMap<u32, Vec<Rect>> = BTreeMap::new();
+    for block in &layout.blocks {
+        if is_translatable(block) {
+            erase
+                .entry(block.page)
+                .or_default()
+                .push(block.rect.expand(1.5));
+        }
+    }
+    for (page_no, page_id) in &src_pages {
+        let geom = geoms[page_no];
+        let rects: Vec<[f64; 4]> = erase
+            .get(page_no)
+            .map(|rs| rs.iter().map(|r| map_layout_rect(r, &geom)).collect())
+            .unwrap_or_default();
+        strip_page_text(&mut doc, *page_id, &rects);
+    }
+
+    // 2) Transparent overlay.
+    let overlay_bytes = build_overlay(total_pages, &geoms, typeset, typography)?;
+    let overlay = Document::load_mem(&overlay_bytes)
+        .map_err(|e| format!("cannot parse generated overlay: {e}"))?;
+    let overlay_pages = overlay.get_pages();
+
+    // 3) Merge overlay pages as Form XObjects; append extension pages.
+    let mut copy_map: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let pages_id = pages_root(&doc)?;
+    let mut new_kids: Vec<Object> = Vec::new();
+    for page_no in 1..=total_pages {
+        let Some(overlay_page) = overlay_pages.get(&page_no) else {
+            continue;
+        };
+        let geom = geoms[&page_no];
+        let form_id = overlay_as_form(&overlay, *overlay_page, &mut doc, &geom, &mut copy_map)?;
+        let form_name = format!("PFOverlay{page_no}");
+        let do_content = format!("q /{form_name} Do Q\n").into_bytes();
+        if let Some(src_page_id) = src_pages.get(&page_no) {
+            let resources =
+                page_resources_with_xobject(&doc, *src_page_id, form_name.as_bytes(), form_id);
+            if let Ok(page) = doc
+                .get_object_mut(*src_page_id)
+                .and_then(Object::as_dict_mut)
+            {
+                page.set("Resources", Object::Dictionary(resources));
+            }
+            doc.add_page_contents(*src_page_id, do_content)
+                .map_err(|e| format!("cannot append overlay to page {page_no}: {e}"))?;
+        } else {
+            let content_id =
+                doc.add_object(Object::Stream(Stream::new(Dictionary::new(), do_content)));
+            let mut xobjects = Dictionary::new();
+            xobjects.set(form_name.as_bytes(), Object::Reference(form_id));
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pages_id));
+            page.set(
+                "MediaBox",
+                vec![
+                    real(geom.left),
+                    real(geom.bottom),
+                    real(geom.left + geom.width),
+                    real(geom.bottom + geom.height),
+                ],
+            );
+            page.set("Resources", Object::Dictionary(resources));
+            page.set("Contents", Object::Reference(content_id));
+            let page_id = doc.add_object(Object::Dictionary(page));
+            new_kids.push(Object::Reference(page_id));
+        }
+    }
+    if !new_kids.is_empty() {
+        let pages = doc
+            .get_object_mut(pages_id)
+            .and_then(Object::as_dict_mut)
+            .map_err(|e| format!("cannot update page tree: {e}"))?;
+        let mut kids = match pages.get(b"Kids") {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        kids.extend(new_kids);
+        pages.set("Kids", Object::Array(kids));
+        pages.set("Count", Object::Integer(total_pages as i64));
+    }
+
+    if let Some(parent) = output_pdf.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    doc.save(output_pdf)
+        .map_err(|e| format!("cannot write {}: {e}", output_pdf.display()))?;
+    Ok(output_pdf.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn geom(rotation: i32) -> PageGeometry {
+        PageGeometry {
+            width: 600.0,
+            height: 800.0,
+            rotation,
+            left: 10.0,
+            bottom: 20.0,
+        }
+    }
+
+    #[test]
+    fn rotation_mapping() {
+        // 0°: top-left layout origin -> top-left of user space (y flipped).
+        assert_eq!(map_layout_point(0.0, 0.0, &geom(0)), (10.0, 820.0));
+        assert_eq!(map_layout_point(100.0, 50.0, &geom(0)), (110.0, 770.0));
+        // 90°: (x, y_tl) -> (left + y, bottom + x)
+        assert_eq!(map_layout_point(100.0, 50.0, &geom(90)), (60.0, 120.0));
+        // 180°
+        assert_eq!(map_layout_point(100.0, 50.0, &geom(180)), (510.0, 70.0));
+        // 270°
+        assert_eq!(map_layout_point(100.0, 50.0, &geom(270)), (560.0, 720.0));
+    }
+
+    #[test]
+    fn rect_mapping_normalises() {
+        let r = Rect::new(100.0, 50.0, 200.0, 90.0);
+        assert_eq!(map_layout_rect(&r, &geom(180)), [410.0, 70.0, 510.0, 110.0]);
+    }
+
+    #[test]
+    fn char_weights() {
+        assert_eq!(char_weight(' '), 0.30);
+        assert_eq!(char_weight('中'), 1.0);
+        assert_eq!(char_weight('A'), 0.62);
+        assert_eq!(char_weight('a'), 0.50);
+    }
+
+    fn op(operator: &str, operands: Vec<Object>) -> Operation {
+        Operation::new(operator, operands)
+    }
+
+    #[test]
+    fn strip_removes_intersecting_show_only() {
+        let ops = vec![
+            op("BT", vec![]),
+            op(
+                "Tf",
+                vec![Object::Name(b"F1".to_vec()), Object::Integer(12)],
+            ),
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(100),
+                    Object::Integer(700),
+                ],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(
+                    b"Hello".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(100),
+                    Object::Integer(100),
+                ],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(
+                    b"Keep".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            op("ET", vec![]),
+        ];
+        let rects = [[90.0, 690.0, 200.0, 720.0]];
+        let (kept, removed) = strip_operations(ops, &rects);
+        assert_eq!(removed, 1);
+        let shown: Vec<String> = kept
+            .iter()
+            .filter(|o| o.operator == "Tj")
+            .map(|o| operand_text(&o.operands[0]))
+            .collect();
+        assert_eq!(shown, vec!["Keep".to_string()]);
+    }
+
+    #[test]
+    fn strip_quote_replaced_by_line_break() {
+        let mut ops = vec![
+            op("BT", vec![]),
+            op(
+                "Tf",
+                vec![Object::Name(b"F1".to_vec()), Object::Integer(10)],
+            ),
+            op("TL", vec![Object::Integer(14)]),
+        ];
+        ops.push(op(
+            "Tm",
+            vec![
+                Object::Integer(1),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(1),
+                Object::Integer(50),
+                Object::Integer(50),
+            ],
+        ));
+        ops.push(op(
+            "'",
+            vec![Object::String(
+                b"Gone".to_vec(),
+                lopdf::StringFormat::Literal,
+            )],
+        ));
+        ops.push(op("ET", vec![]));
+        let (kept, removed) = strip_operations(ops, &[[0.0, 0.0, 200.0, 100.0]]);
+        assert_eq!(removed, 1);
+        assert!(kept.iter().any(|o| o.operator == "T*"));
+        assert!(!kept.iter().any(|o| o.operator == "'"));
+    }
+}

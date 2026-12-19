@@ -1,0 +1,32 @@
+[package]
+name = "paperforge-trans"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Layout-preserving academic PDF translation engine (Rust core, PaperForge-ocr compatible)"
+license = "Apache-2.0"
+repository = "https://github.com/LLLin000/PaperForge-trans"
+
+[lib]
+name = "paperforge_trans"
+path = "rust/lib.rs"
+
+[[bin]]
+name = "paperforge-trans"
+path = "rust/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+lopdf = "0.47"
+printpdf = { version = "0.13.4", default-features = false, features = ["text_layout"] }
+png = "0.17"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "http2", "json", "native-tls-alpn"] }
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7543", "thread_safe"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+zhconv = "0.4"

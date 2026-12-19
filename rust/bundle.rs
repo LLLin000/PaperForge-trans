@@ -1,0 +1,1512 @@
+//! Read a PaperForge-ocr DocumentBundle into typed blocks + float regions.
+//!
+//! Port of `src/paperforge_trans/bundle.py`: L4 committed blocks
+//! (`derived/resolved_document.json` / `blocks.structured.jsonl`) provide
+//! roles, reading order and figure/table ownership; L2 native PDF evidence
+//! (`evidence/document_evidence.json`) provides per-block text spans, glyph
+//! geometry and font sizes. When evidence spans exist they are the geometric
+//! source of truth; provider text is the fallback / cleaner prose.
+//!
+//! Deviation from the Python original (bug fix, per its own comment): the
+//! structured-row bbox fallback checks `isinstance(..., dict)` but unpacks a
+//! plain list; in practice it never fires. Here list bboxes from
+//! `blocks.structured.jsonl` are honoured as provider-space coordinates.
+
+use crate::models::{role_in, Block, FloatRegion, Rect, BODY_ROLES, FLOAT_ROLES, TRANSLATE_ROLES};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug, Default)]
+pub struct LoadedBundle {
+    pub doc_id: String,
+    pub page_sizes: BTreeMap<u32, (f64, f64)>,
+    pub blocks: Vec<Block>,
+    pub floats: Vec<FloatRegion>,
+    pub warnings: Vec<String>,
+}
+
+const DEFAULT_PAGE: (f64, f64) = (595.276, 790.866);
+
+fn re_ctrl() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f]").unwrap());
+    &RE
+}
+fn re_sup_sub_tags() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)</?(?:sup|sub)>").unwrap());
+    &RE
+}
+fn re_word_spaces() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[ \t]+").unwrap());
+    &RE
+}
+fn re_caption_label() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*((?:fig(?:ure)?\.?|table)\s*[A-Za-z0-9一二三四五六七八九十]+)")
+            .unwrap()
+    });
+    &RE
+}
+fn re_footnote_unknown() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"^\s*(?:\$\s*\^\s*(?:\{[^}]*\}|[*∗†‡\d])\s*\$|[†‡*∗]|\\dagger|\\ddagger)",
+        )
+        .unwrap()
+    });
+    &RE
+}
+fn re_bullet() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\\bullet\b|^\s*[•·]").unwrap());
+    &RE
+}
+fn re_word3() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[A-Za-z]{3,}").unwrap());
+    &RE
+}
+fn re_author_institution() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:University|Universit[äé]|Institute|Institut|Department|Hospital|Laboratory|School|College|Center|Centre|Academy|Foundation)\b").unwrap()
+    });
+    &RE
+}
+fn re_sup_tag() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)<sup[^>]*>").unwrap());
+    &RE
+}
+fn re_sentence_sep() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[.!?。！？]\s").unwrap());
+    &RE
+}
+fn re_author_split() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r",|&|\band\b").unwrap());
+    &RE
+}
+
+// ---- Python-value helpers (serde_json::Value stands in for `Any`) ----
+
+fn get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.as_object().and_then(|m| m.get(key))
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// Python `a or b or c`: first truthy value, else the last one.
+fn or_chain<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
+    for v in vals {
+        if truthy(*v) {
+            return *v;
+        }
+    }
+    vals.last().copied().flatten()
+}
+
+fn py_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn to_f64(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// Python `int(v)` (truncates floats, rejects "3.0"); None on failure.
+fn to_int(v: Option<&Value>) -> Option<i64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().map(|f| f as i64),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        Some(Value::Bool(b)) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+fn int_or(v: Option<&Value>, default: i64) -> i64 {
+    // Python: int(v or default) inside try/except falls back on failure.
+    let cand = if truthy(v) { v } else { None };
+    to_int(cand).unwrap_or(default)
+}
+
+fn f64_or(v: Option<&Value>, default: f64) -> f64 {
+    to_f64(v).unwrap_or(default)
+}
+
+fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn take_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn median(mut xs: Vec<f64>) -> Option<f64> {
+    if xs.is_empty() {
+        return None;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = xs.len() / 2;
+    if xs.len() % 2 == 1 {
+        Some(xs[mid])
+    } else {
+        Some((xs[mid - 1] + xs[mid]) / 2.0)
+    }
+}
+
+// ---- text helpers ----
+
+fn sanitize_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{00AD}' => {}
+            _ => out.push(ch),
+        }
+    }
+    re_ctrl().replace_all(&out, "").into_owned()
+}
+
+fn looks_like_author_or_affiliation(text: &str) -> bool {
+    let plain = re_sup_sub_tags().replace_all(text, "").trim().to_string();
+    if plain.is_empty() {
+        return false;
+    }
+    // Case-sensitive: prose such as "segmentation foundation models" must not
+    // be mistaken for an institutional affiliation.
+    if re_author_institution().is_match(&plain) {
+        return true;
+    }
+    if plain.contains('@') || plain.contains('✉') {
+        return true;
+    }
+    let sup_count = re_sup_tag().find_iter(text).count();
+    if sup_count >= 2 && !re_sentence_sep().is_match(&plain) {
+        let names: Vec<&str> = re_author_split()
+            .split(&plain)
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if names.len() >= 2 && names.iter().all(|n| char_len(n) <= 60) {
+            return true;
+        }
+    }
+    false
+}
+
+fn weighted_median_size(items: &[(f64, i64)]) -> Option<f64> {
+    let total: i64 = items.iter().filter(|(_, w)| *w > 0).map(|(_, w)| w).sum();
+    if total <= 0 {
+        return None;
+    }
+    let mut sorted: Vec<(f64, i64)> = items.iter().copied().filter(|(_, w)| *w > 0).collect();
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut running: i64 = 0;
+    for (size, weight) in &sorted {
+        running += weight;
+        if (running as f64) >= total as f64 / 2.0 {
+            return Some(*size);
+        }
+    }
+    sorted.last().map(|(s, _)| *s)
+}
+
+// ---- span joining ----
+
+struct SpanEntry {
+    x0: f64,
+    x1: f64,
+    #[allow(dead_code)]
+    y0: f64,
+    #[allow(dead_code)]
+    y1: f64,
+    cy: f64,
+    size: f64,
+    text: String,
+    soft: bool,
+}
+
+struct LineGroup {
+    anchor: f64,
+    size: f64,
+    main: Vec<f64>,
+    items: Vec<SpanEntry>,
+}
+
+fn flush_pending(parts: &mut String, kind: &mut Option<&'static str>, pending: &mut String) {
+    if let Some(k) = *kind {
+        let content = pending.trim();
+        if !content.is_empty() {
+            parts.push('<');
+            parts.push_str(k);
+            parts.push('>');
+            parts.push_str(content);
+            parts.push_str("</");
+            parts.push_str(k);
+            parts.push('>');
+        }
+    }
+    *kind = None;
+    pending.clear();
+}
+
+fn join_spans(
+    spans: &[Value],
+    page_size: Option<(f64, f64)>,
+) -> (String, Option<Rect>, Option<f64>) {
+    if spans.is_empty() {
+        return (String::new(), None, None);
+    }
+    let mut prepared: Vec<SpanEntry> = Vec::new();
+    for span in spans {
+        let raw_text = py_str(get(span, "text"));
+        let soft_break = raw_text.ends_with('\u{2}');
+        let text = sanitize_text(&raw_text);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let bbox = match get(span, "bbox") {
+            Some(b) if b.is_object() => b.clone(),
+            _ => Value::Object(Default::default()),
+        };
+        let space = get(&bbox, "space")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pdf_user")
+            .to_string();
+        let (mut x0, mut y0, mut x1, mut y1) = match (
+            to_f64(get(&bbox, "x0")),
+            to_f64(get(&bbox, "y0")),
+            to_f64(get(&bbox, "x1")),
+            to_f64(get(&bbox, "y1")),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => continue,
+        };
+        if space == "page_normalized" {
+            if let Some((w, h)) = page_size {
+                x0 *= w;
+                x1 *= w;
+                y0 *= h;
+                y1 *= h;
+            }
+        }
+        let raw_size = to_f64(get(span, "size")).unwrap_or(0.0);
+        let size = if raw_size != 0.0 { raw_size } else { y1 - y0 };
+        prepared.push(SpanEntry {
+            x0,
+            x1,
+            y0,
+            y1,
+            cy: (y0 + y1) / 2.0,
+            size,
+            text,
+            soft: soft_break,
+        });
+    }
+    if prepared.is_empty() {
+        return (String::new(), None, None);
+    }
+
+    prepared.sort_by(|a, b| a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal));
+    let mut line_groups: Vec<LineGroup> = Vec::new();
+    for entry0 in prepared {
+        let (entry_cy, entry_size) = (entry0.cy, entry0.size);
+        let mut entry = Some(entry0);
+        let mut placed = false;
+        let start = line_groups.len().saturating_sub(3);
+        for gi in (start..line_groups.len()).rev() {
+            let (tol, anchor) = {
+                let g = &line_groups[gi];
+                (1.5f64.max(0.55 * entry_size.max(g.size)), g.anchor)
+            };
+            if (entry_cy - anchor).abs() <= tol {
+                let g = &mut line_groups[gi];
+                g.items.push(entry.take().unwrap());
+                g.size = g.size.max(entry_size);
+                if entry_size >= 0.7 * g.size {
+                    g.main.push(entry_cy);
+                    g.anchor = g.main.iter().sum::<f64>() / g.main.len() as f64;
+                }
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            line_groups.push(LineGroup {
+                anchor: entry_cy,
+                size: entry_size,
+                main: if entry_size > 0.0 {
+                    vec![entry_cy]
+                } else {
+                    Vec::new()
+                },
+                items: vec![entry.take().unwrap()],
+            });
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut soft_flags: Vec<bool> = Vec::new();
+    for group in &mut line_groups {
+        group
+            .items
+            .sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut parts = String::new();
+        let mut prev_x1: Option<f64> = None;
+        let em = group.size.max(1.0);
+        let main_cys: Vec<f64> = group
+            .items
+            .iter()
+            .filter(|e| e.size >= 0.75 * em)
+            .map(|e| e.cy)
+            .collect();
+        let main_cy = if main_cys.is_empty() {
+            group.anchor
+        } else {
+            main_cys.iter().sum::<f64>() / main_cys.len() as f64
+        };
+        let mut pending_kind: Option<&'static str> = None;
+        let mut pending_text = String::new();
+        for entry in &group.items {
+            let text = &entry.text;
+            let mut small_kind: Option<&'static str> = None;
+            if em >= 4.0 && entry.size <= 0.8 * em {
+                if entry.cy <= main_cy - 0.08 * em {
+                    small_kind = Some("sup");
+                } else if entry.cy >= main_cy + 0.10 * em {
+                    small_kind = Some("sub");
+                }
+            }
+            if let Some(kind) = small_kind {
+                if pending_kind.is_some() && pending_kind != Some(kind) {
+                    flush_pending(&mut parts, &mut pending_kind, &mut pending_text);
+                }
+                if pending_kind.is_some() {
+                    if let Some(px1) = prev_x1 {
+                        if entry.x0 - px1 > (0.35 * em).max(1.5) {
+                            flush_pending(&mut parts, &mut pending_kind, &mut pending_text);
+                        }
+                    }
+                }
+                if pending_kind.is_none() {
+                    pending_kind = Some(kind);
+                }
+                pending_text.push_str(text.trim());
+                prev_x1 = Some(prev_x1.map(|p| p.max(entry.x1)).unwrap_or(entry.x1));
+                continue;
+            }
+            flush_pending(&mut parts, &mut pending_kind, &mut pending_text);
+            if let Some(px1) = prev_x1 {
+                let gap = entry.x0 - px1;
+                if gap > (0.12 * em).max(0.35) && !parts.ends_with(' ') && !text.starts_with(' ') {
+                    parts.push(' ');
+                }
+            }
+            parts.push_str(text);
+            prev_x1 = Some(prev_x1.map(|p| p.max(entry.x1)).unwrap_or(entry.x1));
+        }
+        flush_pending(&mut parts, &mut pending_kind, &mut pending_text);
+        let cleaned = re_word_spaces().replace_all(&parts, " ").trim().to_string();
+        if !cleaned.is_empty() {
+            soft_flags.push(group.items.iter().any(|e| e.soft));
+            lines.push(cleaned);
+        }
+    }
+
+    let mut joined = String::new();
+    let mut prev_soft = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if joined.is_empty() {
+            joined = line.clone();
+        } else if prev_soft {
+            joined.push_str(line);
+        } else if joined.ends_with('-')
+            && line
+                .chars()
+                .next()
+                .map(|c| c.is_lowercase() || c.is_ascii_digit())
+                .unwrap_or(false)
+        {
+            joined.pop();
+            joined.push_str(line);
+        } else {
+            joined.push(' ');
+            joined.push_str(line);
+        }
+        prev_soft = soft_flags[idx];
+    }
+
+    // prepared was consumed into line_groups; union over group items.
+    let rects: Vec<Rect> = line_groups
+        .iter()
+        .flat_map(|g| g.items.iter().map(|e| Rect::new(e.x0, e.y0, e.x1, e.y1)))
+        .collect();
+    let union = if rects.is_empty() {
+        None
+    } else {
+        Some(Rect::from_union(&rects))
+    };
+    // ponytail: weight items rebuilt from groups (same entries, same result).
+    let weight_items: Vec<(f64, i64)> = line_groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter(|e| e.size > 0.0)
+        .map(|e| (e.size, char_len(e.text.trim()).max(1) as i64))
+        .collect();
+    let median_size = weighted_median_size(&weight_items);
+    (joined, union, median_size)
+}
+
+const MATH_SYMBOLS: &str = "=+-−×÷±≤≥≠≈∑∏∫√∞∂∇^_{}[]()<>|/\\";
+
+fn looks_like_formula(text: &str) -> bool {
+    let stripped = text.trim();
+    if stripped.is_empty() || char_len(stripped) > 240 {
+        return false;
+    }
+    let len = char_len(stripped);
+    let letters = stripped
+        .chars()
+        .filter(|c| c.is_alphabetic() && (*c as u32) < 0x4E00)
+        .count() as i64;
+    let math_count = stripped
+        .chars()
+        .filter(|c| MATH_SYMBOLS.contains(*c) || c.is_ascii_digit())
+        .count() as i64;
+    let has_op = ["=", "^", "_", "∫", "√", "∑"]
+        .iter()
+        .any(|op| stripped.contains(op));
+    math_count >= 3 && letters <= (8).max((len as f64 * 0.35) as i64) && has_op
+}
+
+// ---- file reading ----
+
+fn read_json_loose(path: &Path) -> Value {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or(Value::Object(Default::default())),
+        Err(_) => Value::Object(Default::default()),
+    }
+}
+
+fn read_json_strict(path: &Path) -> Result<Value, String> {
+    let s = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn provider_page_dims(rows: &[Value]) -> BTreeMap<u32, (f64, f64)> {
+    let mut dims = BTreeMap::new();
+    for row in rows {
+        let page = to_int(get(row, "page"));
+        let w = to_f64(get(row, "page_width"));
+        let h = to_f64(get(row, "page_height"));
+        if let (Some(p), Some(w), Some(h)) = (page, w, h) {
+            if p > 0 && w > 0.0 && h > 0.0 {
+                dims.entry(p as u32).or_insert((w, h));
+            }
+        }
+    }
+    dims
+}
+
+/// Page sizes from the PDF's own MediaBox dictionaries (std-only).
+/// Python used the pdfium backend; this handles the common uncompressed
+/// Page-object / inherited-Pages cases and otherwise falls back to {}.
+fn pdf_page_sizes(pdf_path: Option<&Path>) -> BTreeMap<u32, (f64, f64)> {
+    let mut sizes = BTreeMap::new();
+    let Some(path) = pdf_path else { return sizes };
+    let Ok(bytes) = std::fs::read(path) else {
+        return sizes;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+
+    fn mediaboxes(s: &str) -> Vec<(f64, f64)> {
+        // Find "[a b c d]" following /MediaBox.
+        let mut out = Vec::new();
+        let mut rest = s;
+        while let Some(idx) = rest.find("/MediaBox") {
+            let after = &rest[idx + "/MediaBox".len()..];
+            if let Some(open) = after.find('[') {
+                if after[..open]
+                    .trim()
+                    .chars()
+                    .all(|c| !c.is_alphabetic() || c == '/')
+                    || open <= 4
+                {
+                    if let Some(close_rel) = after[open..].find(']') {
+                        let inner = &after[open + 1..open + close_rel];
+                        let nums: Vec<f64> = inner
+                            .split_whitespace()
+                            .filter_map(|t| t.parse().ok())
+                            .collect();
+                        if nums.len() >= 4 {
+                            let w = nums[2] - nums[0];
+                            let h = nums[3] - nums[1];
+                            if w > 0.0 && h > 0.0 {
+                                out.push((w, h));
+                            }
+                        }
+                        rest = &after[open + close_rel + 1..];
+                        continue;
+                    }
+                }
+            }
+            rest = after;
+        }
+        out
+    }
+
+    // Split into indirect objects; pick /Type/Page objects in order.
+    let mut page_boxes: Vec<Option<(f64, f64)>> = Vec::new();
+    let mut pages_box: Option<(f64, f64)> = None;
+    let mut rest = text.as_ref();
+    while let Some(idx) = rest.find("obj") {
+        let after = &rest[idx + 3..];
+        let end = after.find("endobj").unwrap_or(after.len());
+        let obj = &after[..end];
+        let compact: String = obj.chars().filter(|c| !c.is_whitespace()).collect();
+        let boxes = mediaboxes(obj);
+        if compact.contains("/Type/Pages") || compact.contains("/Type\\u002fPages") {
+            if pages_box.is_none() {
+                if let Some(b) = boxes.first() {
+                    pages_box = Some(*b);
+                }
+            }
+        } else if compact.contains("/Type/Page") {
+            page_boxes.push(boxes.first().copied());
+        }
+        rest = &after[end..];
+    }
+    if !page_boxes.is_empty() {
+        for (i, b) in page_boxes.iter().enumerate() {
+            let size = b.or(pages_box);
+            if let Some((w, h)) = size {
+                sizes.insert((i + 1) as u32, (w, h));
+            }
+        }
+        if !sizes.is_empty() {
+            return sizes;
+        }
+    }
+    // Fallback: every MediaBox in order (inherited boxes may repeat).
+    let all = mediaboxes(&text);
+    if let Some(first) = all.first() {
+        // Only trust a single unambiguous box.
+        if all.iter().all(|b| *b == *first) {
+            sizes.insert(1, *first);
+        }
+    }
+    sizes
+}
+
+fn bbox_to_rect(
+    bbox: &Value,
+    page_pt: (f64, f64),
+    provider_dims: Option<(f64, f64)>,
+) -> Option<Rect> {
+    let x0 = to_f64(get(bbox, "x0"))?;
+    let y0 = to_f64(get(bbox, "y0"))?;
+    let x1 = to_f64(get(bbox, "x1"))?;
+    let y1 = to_f64(get(bbox, "y1"))?;
+    let space = get(bbox, "space")
+        .and_then(|v| v.as_str())
+        .unwrap_or("provider");
+    if space == "page_normalized" {
+        let (w, h) = page_pt;
+        return Some(Rect::new(x0 * w, y0 * h, x1 * w, y1 * h));
+    }
+    if space == "pdf_user" {
+        return Some(Rect::new(x0, y0, x1, y1));
+    }
+    let (w_pt, h_pt) = page_pt;
+    let (sx, sy) = match provider_dims {
+        Some((pw, ph)) if pw > 0.0 && ph > 0.0 => (w_pt / pw, h_pt / ph),
+        _ => (1.0, 1.0),
+    };
+    Some(Rect::new(x0 * sx, y0 * sy, x1 * sx, y1 * sy))
+}
+
+fn median_span_size(row: Option<&Value>) -> Option<f64> {
+    let row = row?;
+    let spans = get(row, "span_metadata")?.as_array()?;
+    let sizes: Vec<f64> = spans
+        .iter()
+        .filter_map(|s| to_f64(get(s, "size")))
+        .filter(|s| *s > 0.0)
+        .collect();
+    median(sizes)
+}
+
+fn normalize_block_id(value: Option<&Value>) -> String {
+    let text = py_str(value);
+    match text.rsplit_once(':') {
+        Some((_, tail)) => tail.to_string(),
+        None => text,
+    }
+}
+
+fn caption_label(kind: &str, item: &Value) -> String {
+    let number_key = if kind == "figure" {
+        "figure_number"
+    } else {
+        "table_number"
+    };
+    let mut number = get(item, number_key);
+    if number.is_none() {
+        number = get(item, "number");
+    }
+    if let Some(n) = number {
+        if !n.is_null() && !py_str(Some(n)).trim().is_empty() {
+            return format!(
+                "{} {}",
+                if kind == "figure" { "Figure" } else { "Table" },
+                py_str(Some(n))
+            );
+        }
+    }
+    let caption = or_chain(&[get(item, "caption_text"), get(item, "caption")])
+        .map(|v| py_str(Some(v)))
+        .unwrap_or_default();
+    if let Some(cap) = re_caption_label().captures(&caption) {
+        return cap[1].to_string();
+    }
+    String::new()
+}
+
+struct FloatMeta {
+    assets: Vec<(String, (String, i64, String))>, // insertion order, setdefault
+    caption_owners: HashMap<String, String>,
+    inner_ids: BTreeSet<String>,
+    caption_labels: HashMap<String, String>,
+}
+
+fn float_metadata(root: &Path, resolved: &Value) -> FloatMeta {
+    let mut meta = FloatMeta {
+        assets: Vec::new(),
+        caption_owners: HashMap::new(),
+        inner_ids: BTreeSet::new(),
+        caption_labels: HashMap::new(),
+    };
+    fn add_item(meta: &mut FloatMeta, kind: &str, item: &Value) {
+        if !item.is_object() {
+            return;
+        }
+        let ident = py_str(or_chain(&[
+            get(item, "figure_id"),
+            get(item, "table_id"),
+            get(item, "id"),
+        ]));
+        let page = int_or(
+            if truthy(get(item, "page")) {
+                get(item, "page")
+            } else {
+                None
+            },
+            0,
+        );
+        let label_raw = or_chain(&[get(item, "caption_text"), get(item, "caption")])
+            .map(|v| py_str(Some(v)))
+            .unwrap_or_default();
+        let label = take_chars(&label_raw, 80);
+        let clabel = caption_label(kind, item);
+        let assets: Vec<Value> = get(item, "asset_block_ids")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut captions: Vec<Value> = get(item, "caption_block_ids")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(legend) = get(item, "legend_block_id") {
+            if truthy(Some(legend)) && !captions.contains(legend) {
+                captions.push(legend.clone());
+            }
+        }
+        for bid in &assets {
+            let bid = py_str(Some(bid));
+            if !meta.assets.iter().any(|(k, _)| *k == bid) {
+                meta.assets
+                    .push((bid, (kind.to_string(), page, label.clone())));
+            }
+        }
+        for bid in &captions {
+            let bid = py_str(Some(bid));
+            if !ident.is_empty() {
+                meta.caption_owners
+                    .entry(bid.clone())
+                    .or_insert_with(|| ident.clone());
+            }
+            if !clabel.is_empty() {
+                meta.caption_labels
+                    .entry(bid)
+                    .or_insert_with(|| clabel.clone());
+            }
+        }
+        if let Some(inner) = get(item, "inner_text_block_ids").and_then(|v| v.as_array()) {
+            for bid in inner {
+                meta.inner_ids.insert(py_str(Some(bid)));
+            }
+        }
+    }
+    if let Some(figs) = get(resolved, "figures").and_then(|v| v.as_array()) {
+        for item in figs.clone() {
+            add_item(&mut meta, "figure", &item);
+        }
+    }
+    if let Some(tbls) = get(resolved, "tables").and_then(|v| v.as_array()) {
+        for item in tbls.clone() {
+            add_item(&mut meta, "table", &item);
+        }
+    }
+    let fig_inv = read_json_loose(&root.join("derived").join("figure_inventory.json"));
+    if let Some(items) = get(&fig_inv, "matched_figures").and_then(|v| v.as_array()) {
+        for item in items.clone() {
+            add_item(&mut meta, "figure", &item);
+        }
+    }
+    let tbl_inv = read_json_loose(&root.join("derived").join("table_inventory.json"));
+    if let Some(items) = get(&tbl_inv, "tables").and_then(|v| v.as_array()) {
+        for item in items.clone() {
+            add_item(&mut meta, "table", &item);
+        }
+    }
+    meta
+}
+
+fn structure_metadata(root: &Path) -> (HashMap<String, i64>, HashMap<String, String>) {
+    let data = read_json_loose(&root.join("exports").join("structure-tree.json"));
+    let mut levels: HashMap<String, i64> = HashMap::new();
+    let mut contexts: HashMap<String, String> = HashMap::new();
+
+    fn walk(
+        nodes: Option<&Value>,
+        parent_path: &[String],
+        levels: &mut HashMap<String, i64>,
+        contexts: &mut HashMap<String, String>,
+    ) {
+        let Some(nodes) = nodes.and_then(|v| v.as_array()) else {
+            return;
+        };
+        for node in nodes {
+            if !node.is_object() {
+                continue;
+            }
+            let title = py_str(get(node, "title")).trim().to_string();
+            let heading_bid = normalize_block_id(get(node, "block_id"));
+            let mut current_path: Vec<String> = parent_path.to_vec();
+            if !title.is_empty() {
+                current_path.push(title);
+            }
+            if !heading_bid.is_empty() {
+                if let Some(level) = to_int(get(node, "level")) {
+                    if level > 0 {
+                        levels.entry(heading_bid.clone()).or_insert(level);
+                    }
+                }
+                contexts
+                    .entry(heading_bid.clone())
+                    .or_insert_with(|| parent_path.join(" > "));
+            }
+            let children = get(node, "children");
+            let mut child_ids: BTreeSet<String> = BTreeSet::new();
+            if let Some(kids) = children.and_then(|v| v.as_array()) {
+                for child in kids {
+                    if child.is_object() {
+                        if let Some(bids) =
+                            get(child, "subtree_block_ids").and_then(|v| v.as_array())
+                        {
+                            for bid in bids {
+                                child_ids.insert(normalize_block_id(Some(bid)));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(bids) = get(node, "subtree_block_ids").and_then(|v| v.as_array()) {
+                for bid in bids {
+                    let norm = normalize_block_id(Some(bid));
+                    if norm.is_empty() || norm == heading_bid || child_ids.contains(&norm) {
+                        continue;
+                    }
+                    if !current_path.is_empty() {
+                        contexts
+                            .entry(norm)
+                            .or_insert_with(|| current_path.join(" > "));
+                    }
+                }
+            }
+            if let Some(bids) = get(node, "own_block_ids").and_then(|v| v.as_array()) {
+                for bid in bids {
+                    let norm = normalize_block_id(Some(bid));
+                    if !norm.is_empty() && norm != heading_bid && !current_path.is_empty() {
+                        contexts
+                            .entry(norm)
+                            .or_insert_with(|| current_path.join(" > "));
+                    }
+                }
+            }
+            walk(children, &current_path, levels, contexts);
+        }
+    }
+
+    walk(get(&data, "nodes"), &[], &mut levels, &mut contexts);
+    (levels, contexts)
+}
+
+fn manifest_doc_id(root: &Path) -> Option<String> {
+    let data = read_json_loose(&root.join("bundle.manifest.json"));
+    match get(&data, "doc_id") {
+        Some(v) if truthy(Some(v)) => Some(py_str(Some(v))),
+        _ => None,
+    }
+}
+
+pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedBundle, String> {
+    let root = bundle_dir;
+    if !root.is_dir() {
+        return Err(format!("Bundle directory not found: {}", root.display()));
+    }
+    let mut warnings: Vec<String> = Vec::new();
+
+    let resolved_path = root.join("derived").join("resolved_document.json");
+    let structured_path = root.join("derived").join("blocks.structured.jsonl");
+    let evidence_path = root.join("evidence").join("document_evidence.json");
+
+    let mut resolved = Value::Object(Default::default());
+    if resolved_path.is_file() {
+        resolved = read_json_strict(&resolved_path)?;
+        if !resolved.is_object() {
+            resolved = Value::Object(Default::default());
+        }
+    } else {
+        warnings.push(format!(
+            "missing {}; falling back to blocks.structured.jsonl",
+            resolved_path.display()
+        ));
+    }
+
+    let mut structured_rows: Vec<Value> = Vec::new();
+    if structured_path.is_file() {
+        let content = std::fs::read_to_string(&structured_path)
+            .map_err(|e| format!("{}: {e}", structured_path.display()))?;
+        for line in content.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                let v: Value = serde_json::from_str(line)
+                    .map_err(|e| format!("{}: {e}", structured_path.display()))?;
+                structured_rows.push(v);
+            }
+        }
+    }
+    let mut structured_by_id: HashMap<String, Value> = HashMap::new();
+    for row in &structured_rows {
+        if let Some(bid) = get(row, "block_id") {
+            structured_by_id
+                .entry(py_str(Some(bid)))
+                .or_insert_with(|| row.clone());
+        }
+    }
+
+    let mut evidence = Value::Object(Default::default());
+    if evidence_path.is_file() {
+        evidence = read_json_strict(&evidence_path)?;
+        if !evidence.is_object() {
+            evidence = Value::Object(Default::default());
+        }
+    }
+    let mut evidence_pages: BTreeMap<u32, Value> = BTreeMap::new();
+    if let Some(pages) = get(&evidence, "pages").and_then(|v| v.as_array()) {
+        for ev_page in pages {
+            if let Some(p) = to_int(get(ev_page, "page")) {
+                if p > 0 {
+                    evidence_pages.insert(p as u32, ev_page.clone());
+                }
+            }
+        }
+    }
+
+    let mut page_sizes: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+    for (page_no, ev_page) in &evidence_pages {
+        let w = f64_or(
+            if truthy(get(ev_page, "page_width_pt")) {
+                get(ev_page, "page_width_pt")
+            } else {
+                None
+            },
+            0.0,
+        );
+        let h = f64_or(
+            if truthy(get(ev_page, "page_height_pt")) {
+                get(ev_page, "page_height_pt")
+            } else {
+                None
+            },
+            0.0,
+        );
+        if w > 0.0 && h > 0.0 {
+            page_sizes.insert(*page_no, (w, h));
+        }
+    }
+    for (page_no, size) in pdf_page_sizes(pdf_path) {
+        page_sizes.entry(page_no).or_insert(size);
+    }
+
+    let provider_dims = provider_page_dims(&structured_rows);
+
+    let mut raw_blocks: Vec<Value> = get(&resolved, "blocks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if raw_blocks.is_empty() {
+        for row in &structured_rows {
+            if truthy(get(row, "block_id")) {
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    "block_id".into(),
+                    get(row, "block_id").cloned().unwrap_or(Value::Null),
+                );
+                m.insert(
+                    "page".into(),
+                    get(row, "page").cloned().unwrap_or(Value::Null),
+                );
+                let role = get(row, "role")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String("unknown".into()));
+                m.insert("role".into(), role);
+                m.insert(
+                    "text".into(),
+                    get(row, "text")
+                        .cloned()
+                        .unwrap_or_else(|| Value::String(String::new())),
+                );
+                m.insert(
+                    "bbox".into(),
+                    get(row, "bbox").cloned().unwrap_or(Value::Null),
+                );
+                let ro = or_chain(&[get(row, "reading_order"), get(row, "raw_order")])
+                    .cloned()
+                    .unwrap_or_else(|| Value::from(0));
+                m.insert("reading_order".into(), ro);
+                raw_blocks.push(Value::Object(m));
+            }
+        }
+    }
+
+    let doc_id = {
+        let from_resolved = get(&resolved, "doc_id").filter(|v| truthy(Some(*v)));
+        if let Some(v) = from_resolved {
+            py_str(Some(v))
+        } else if let Some(v) = manifest_doc_id(root) {
+            v
+        } else {
+            root.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        }
+    };
+    let meta = float_metadata(root, &resolved);
+    let (structure_levels, section_contexts) = structure_metadata(root);
+
+    // Ensure page sizes for every referenced page.
+    let mut max_page: i64 = 0;
+    for b in &raw_blocks {
+        max_page = max_page.max(if truthy(get(b, "page")) {
+            to_int(get(b, "page")).unwrap_or(0)
+        } else {
+            0
+        });
+    }
+    if let Some(figs) = get(&resolved, "figures").and_then(|v| v.as_array()) {
+        for f in figs {
+            max_page = max_page.max(if truthy(get(f, "page")) {
+                to_int(get(f, "page")).unwrap_or(0)
+            } else {
+                0
+            });
+        }
+    }
+    if let Some(m) = page_sizes.keys().max() {
+        max_page = max_page.max(*m as i64);
+    }
+    for page_no in 1..=max_page {
+        page_sizes.entry(page_no as u32).or_insert(DEFAULT_PAGE);
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    for raw in &raw_blocks {
+        let block_id = py_str(if truthy(get(raw, "block_id")) {
+            get(raw, "block_id")
+        } else {
+            None
+        });
+        if block_id.is_empty() {
+            continue;
+        }
+        let row = structured_by_id.get(&block_id);
+        let page_val = or_chain(&[get(raw, "page"), row.and_then(|r| get(r, "page"))]);
+        let page_opt = match page_val {
+            Some(v) if truthy(Some(v)) => to_int(Some(v)),
+            _ => Some(1),
+        };
+        let Some(page_i) = page_opt else { continue };
+        let page = page_i.max(0) as u32;
+        let page_pt = page_sizes.get(&page).copied().unwrap_or(DEFAULT_PAGE);
+
+        // bbox: resolved dict, else structured row (list in provider space
+        // per the Python comment; dict honoured too).
+        let mut rect: Option<Rect> = None;
+        match get(raw, "bbox") {
+            Some(b) if b.is_object() => {
+                rect = bbox_to_rect(b, page_pt, provider_dims.get(&page).copied());
+            }
+            _ => {
+                if let Some(r) = row {
+                    match get(r, "bbox") {
+                        Some(Value::Array(a)) if a.len() >= 4 => {
+                            let mut m = serde_json::Map::new();
+                            m.insert("space".into(), Value::String("provider".into()));
+                            for (i, k) in ["x0", "y0", "x1", "y1"].iter().enumerate() {
+                                m.insert((*k).into(), a[i].clone());
+                            }
+                            rect = bbox_to_rect(
+                                &Value::Object(m),
+                                page_pt,
+                                provider_dims.get(&page).copied(),
+                            );
+                        }
+                        Some(b) if b.is_object() => {
+                            rect = bbox_to_rect(b, page_pt, provider_dims.get(&page).copied());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let Some(mut rect) = rect else { continue };
+
+        let mut role = py_str(or_chain(&[
+            get(raw, "role"),
+            row.and_then(|r| get(r, "role")),
+        ]));
+        if role.is_empty() {
+            role = "unknown".to_string();
+        }
+        let provider_text = sanitize_text(&py_str(or_chain(&[
+            get(raw, "text"),
+            row.and_then(|r| get(r, "text")),
+        ])))
+        .trim()
+        .to_string();
+
+        let empty_obj = Value::Object(Default::default());
+        let ev_page = evidence_pages.get(&page).unwrap_or(&empty_obj);
+        let spans: Vec<Value> = get(ev_page, "spans_by_block")
+            .and_then(|m| m.as_object())
+            .and_then(|m| m.get(&block_id))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let (evidence_text, evidence_rect, evidence_size) = join_spans(&spans, Some(page_pt));
+
+        let mut text = provider_text.clone();
+        let mut has_evidence = false;
+        if !evidence_text.is_empty() {
+            has_evidence = true;
+            if let Some(er) = evidence_rect {
+                if er.width() > 0.0 && er.height() > 0.0 {
+                    rect = er;
+                }
+            }
+            if provider_text.is_empty() {
+                text = evidence_text.clone();
+            } else {
+                let ev_plain = re_sup_sub_tags()
+                    .replace_all(&evidence_text, "")
+                    .into_owned();
+                let ratio = char_len(&ev_plain) as f64 / (char_len(&provider_text).max(1) as f64);
+                let provider_has_latex =
+                    provider_text.contains('$') || provider_text.contains('\\');
+                let min_ratio = if provider_has_latex { 0.45 } else { 0.75 };
+                let lower = evidence_text.to_lowercase();
+                if min_ratio <= ratio
+                    && ratio <= 1.35
+                    && (provider_has_latex || !(lower.contains("<sup>") || lower.contains("<sub>")))
+                {
+                    text = provider_text.clone();
+                } else {
+                    text = evidence_text.clone();
+                    if !(0.75..=1.35).contains(&ratio) {
+                        warnings.push(format!(
+                            "block {block_id}: text reconciled from L2 evidence spans (provider={} chars, evidence={} chars)",
+                            char_len(&provider_text),
+                            char_len(&ev_plain)
+                        ));
+                    }
+                }
+            }
+        } else if role_in(&role, TRANSLATE_ROLES) && text.is_empty() {
+            warnings.push(format!("block {block_id}: translated role has no text"));
+        }
+
+        let font_size = if evidence_size.map(|s| s != 0.0).unwrap_or(false) {
+            evidence_size.unwrap()
+        } else if let Some(s) = median_span_size(row) {
+            if s != 0.0 {
+                s
+            } else {
+                10.0
+            }
+        } else {
+            10.0
+        };
+
+        let mut heading_level_v: Option<Value> = get(raw, "heading_level")
+            .filter(|value| !value.is_null())
+            .cloned();
+        if heading_level_v.is_none() {
+            if let Some(r) = row {
+                heading_level_v = get(r, "heading_level")
+                    .filter(|value| !value.is_null())
+                    .cloned();
+            }
+        }
+        if heading_level_v.is_none() {
+            if let Some(l) = structure_levels.get(&block_id) {
+                heading_level_v = Some(Value::from(*l));
+            }
+        }
+        let heading_level = heading_level_v
+            .as_ref()
+            .and_then(|v| to_int(Some(v)))
+            .map(|i| i.max(0) as u32);
+
+        let zone = py_str(or_chain(&[
+            get(raw, "zone"),
+            row.and_then(|r| get(r, "zone")),
+        ]));
+        let mut reading_order_v: Option<Value> = get(raw, "reading_order").cloned();
+        if reading_order_v.is_none() {
+            if let Some(r) = row {
+                reading_order_v =
+                    or_chain(&[get(r, "reading_order"), get(r, "raw_order")]).cloned();
+            }
+        }
+        let reading_order = match reading_order_v.as_ref() {
+            Some(v) if truthy(Some(v)) => to_int(Some(v)).unwrap_or(0),
+            _ => 0,
+        };
+
+        let span_lines = spans
+            .iter()
+            .filter(|s| !py_str(get(s, "text")).trim().is_empty())
+            .count();
+
+        // Recovery promotions (elif chain in Python).
+        let footnote_promote = role == "unknown"
+            && char_len(text.trim()) <= 1200
+            && re_footnote_unknown().is_match(&text)
+            && !(page == 1
+                && blocks.iter().any(|o: &Block| {
+                    o.role == "frontmatter_noise"
+                        && (o.font_size - font_size).abs() <= 0.5
+                        && (o.rect.y0 - rect.y0).abs() <= 18.0
+                }));
+        if footnote_promote {
+            role = "footnote".to_string();
+            warnings.push(format!(
+                "block {block_id}: promoted unknown role to footnote from marker/size"
+            ));
+        } else if role_in(&role, FLOAT_ROLES)
+            && matches!(role.as_str(), "formula" | "equation" | "display_equation")
+            && re_bullet().is_match(&text)
+            && re_word3().is_match(&text)
+        {
+            role = "body_paragraph".to_string();
+            warnings.push(format!(
+                "block {block_id}: promoted bullet-list formula to body_paragraph"
+            ));
+        } else if role == "unknown" && looks_like_formula(&text) {
+            role = "formula".to_string();
+            warnings.push(format!(
+                "block {block_id}: promoted unknown role to formula from L2 evidence"
+            ));
+        } else if role == "unknown"
+            && char_len(text.trim()) >= 120
+            && span_lines >= 2
+            && !text.to_lowercase().contains("doi.org")
+            && !text.to_lowercase().contains("http://")
+            && !text.to_lowercase().contains("https://")
+            && !looks_like_author_or_affiliation(&text)
+        {
+            let height_ratio = rect.center_y() / page_pt.1.max(1.0);
+            if (0.04..=0.94).contains(&height_ratio) {
+                role = "body_paragraph".to_string();
+                warnings.push(format!(
+                    "block {block_id}: promoted unknown role to body_paragraph from L2 evidence ({} chars, {span_lines} spans)",
+                    char_len(&text)
+                ));
+            }
+        }
+
+        if meta.inner_ids.contains(&block_id)
+            && !role_in(&role, FLOAT_ROLES)
+            && !matches!(role.as_str(), "figure_caption" | "table_caption")
+        {
+            role = "figure_inner_text".to_string();
+            warnings.push(format!(
+                "block {block_id}: protected as figure_inner_text by OCR metadata"
+            ));
+        }
+
+        let owner_id = {
+            let s = py_str(or_chain(&[
+                get(raw, "owner_id"),
+                row.and_then(|r| get(r, "owner_id")),
+            ]));
+            if s.is_empty() {
+                meta.caption_owners
+                    .get(&block_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                s
+            }
+        };
+        let caption_label = meta
+            .caption_labels
+            .get(&block_id)
+            .cloned()
+            .unwrap_or_default();
+        let section_context = section_contexts.get(&block_id).cloned().unwrap_or_default();
+
+        blocks.push(Block {
+            block_id,
+            page,
+            role,
+            text,
+            rect,
+            reading_order,
+            heading_level,
+            font_size,
+            zone,
+            has_evidence_spans: has_evidence,
+            owner_id,
+            caption_label,
+            section_context,
+        });
+    }
+
+    let body_sizes: Vec<f64> = blocks
+        .iter()
+        .filter(|b| role_in(&b.role, BODY_ROLES) && b.font_size > 0.0)
+        .map(|b| b.font_size)
+        .collect();
+    let body_median = median(body_sizes).unwrap_or(10.0);
+    for block in &mut blocks {
+        let stripped_len = char_len(block.text.trim());
+        if block.page <= 2
+            && block.role == "frontmatter_noise"
+            && (5..=300).contains(&stripped_len)
+            && !block.text.trim().contains('\n')
+            && !block.text.contains('@')
+            && !block.text.to_lowercase().contains("http")
+            && block.font_size >= 12.0f64.max(1.35 * body_median)
+            && (block.page == 1 || stripped_len >= 20)
+        {
+            block.role = "paper_title".to_string();
+            warnings.push(format!(
+                "block {}: promoted frontmatter_noise to paper_title (font {:.1}pt vs body {:.1}pt)",
+                block.block_id, block.font_size, body_median
+            ));
+        }
+    }
+
+    // On a page with a recognized title, long body-like blocks above the
+    // title are metadata/legal notices, not paper prose.
+    let mut title_by_page: HashMap<u32, usize> = HashMap::new();
+    for (i, b) in blocks.iter().enumerate() {
+        if b.role == "paper_title" {
+            title_by_page.insert(b.page, i);
+        }
+    }
+    for i in 0..blocks.len() {
+        let Some(&ti) = title_by_page.get(&blocks[i].page) else {
+            continue;
+        };
+        if ti == i {
+            continue;
+        }
+        let (ty0, demote) = {
+            let b = &blocks[i];
+            (
+                blocks[ti].rect.y0,
+                b.zone.eq_ignore_ascii_case("FRONTMATTER")
+                    && b.role == "body_paragraph"
+                    && b.rect.y0 < blocks[ti].rect.y0,
+            )
+        };
+        let _ = ty0;
+        if demote {
+            let bid = blocks[i].block_id.clone();
+            blocks[i].role = "frontmatter_noise".to_string();
+            warnings.push(format!(
+                "block {bid}: demoted frontmatter body above paper title"
+            ));
+        }
+    }
+
+    blocks.sort_by(|a, b| {
+        (a.reading_order, a.page)
+            .cmp(&(b.reading_order, b.page))
+            .then(
+                a.rect
+                    .y0
+                    .partial_cmp(&b.rect.y0)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(
+                a.rect
+                    .x0
+                    .partial_cmp(&b.rect.x0)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+
+    let mut floats: Vec<FloatRegion> = Vec::new();
+    if let Some(raws) = get(&resolved, "blocks").and_then(|v| v.as_array()) {
+        for raw in raws {
+            let block_id = py_str(if truthy(get(raw, "block_id")) {
+                get(raw, "block_id")
+            } else {
+                None
+            });
+            let Some(m) = blocks.iter().find(|b| b.block_id == block_id) else {
+                continue;
+            };
+            if !role_in(&m.role, FLOAT_ROLES) {
+                continue;
+            }
+            floats.push(FloatRegion {
+                float_id: block_id,
+                kind: m.role.replace("_asset", ""),
+                page: m.page,
+                rect: m.rect,
+                label: take_chars(&m.text, 80),
+            });
+        }
+    }
+    if let Some(figs) = get(&resolved, "figures").and_then(|v| v.as_array()) {
+        for fig in figs {
+            if get(fig, "page").map(|v| v.is_null()).unwrap_or(true) {
+                continue;
+            }
+            if let Some(bids) = get(fig, "asset_block_ids").and_then(|v| v.as_array()) {
+                for bid in bids.clone() {
+                    let bid_s = py_str(Some(&bid));
+                    let Some(m) = blocks.iter().find(|b| b.block_id == bid_s) else {
+                        continue;
+                    };
+                    let intersects = floats
+                        .iter()
+                        .any(|f| f.kind == "figure" && f.rect.intersection(&m.rect).is_some());
+                    if !intersects {
+                        let fid = py_str(or_chain(&[get(fig, "figure_id"), Some(&bid)]));
+                        floats.push(FloatRegion {
+                            float_id: fid,
+                            kind: "figure".to_string(),
+                            page: m.page,
+                            rect: m.rect,
+                            label: take_chars(&py_str(get(fig, "caption_text")), 80),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut existing_float_ids: BTreeSet<String> =
+        floats.iter().map(|f| f.float_id.clone()).collect();
+    let by_id: HashMap<String, Block> = blocks
+        .iter()
+        .map(|b| (b.block_id.clone(), b.clone()))
+        .collect();
+    for (bid, (kind, page, label)) in &meta.assets {
+        if existing_float_ids.contains(bid) {
+            continue;
+        }
+        let Some(m) = by_id.get(bid) else { continue };
+        if floats
+            .iter()
+            .any(|f| &f.kind == kind && f.rect.intersection(&m.rect).is_some())
+        {
+            continue;
+        }
+        floats.push(FloatRegion {
+            float_id: bid.clone(),
+            kind: kind.clone(),
+            page: if *page != 0 { *page as u32 } else { m.page },
+            rect: m.rect,
+            label: label.clone(),
+        });
+        existing_float_ids.insert(bid.clone());
+    }
+
+    Ok(LoadedBundle {
+        doc_id,
+        page_sizes,
+        blocks,
+        floats,
+        warnings,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_ligatures_and_ctrl() {
+        assert_eq!(sanitize_text("ﬁnd \u{ad}x\u{7}"), "find x");
+    }
+
+    #[test]
+    fn formula_detection() {
+        assert!(looks_like_formula("E = mc^2 + 3"));
+        assert!(!looks_like_formula(
+            "The quick brown fox jumps over the lazy dog repeatedly."
+        ));
+    }
+
+    #[test]
+    fn weighted_median_picks_majority_size() {
+        assert_eq!(weighted_median_size(&[(10.0, 5), (20.0, 5)]), Some(10.0));
+        assert_eq!(weighted_median_size(&[(10.0, 3), (20.0, 7)]), Some(20.0));
+    }
+}
