@@ -1,4 +1,4 @@
-> **实现状态（v0.1.1）**：生产引擎与 CLI 已迁移到 Rust（`rust/`，Cargo）。Rust 引擎用 `lopdf` 剥离原文本、`printpdf` 生成透明 overlay 合并，`pdfium-render`/捆绑 Pdfium 渲染预览；OCR 仍由 PaperForge-ocr 负责（发行包内置 `ocr/` sidecar）。下文保留 Python 参考实现期的设计记录；涉及 Python/ReportLab/pypdfium2 的段落仅作基线说明。
+> **实现状态（v0.1.3）**：生产引擎与 CLI 已迁移到 Rust（`rust/`，Cargo）。Rust 引擎用 `lopdf` 剥离原文本、`printpdf` 生成透明 overlay 合并，`pdfium-render`/捆绑 Pdfium 渲染预览；OCR 仍由 PaperForge-ocr 负责（发行包内置 `ocr/` sidecar）。下文保留 Python 参考实现期的设计记录；涉及 Python/ReportLab/pypdfium2 的段落仅作基线说明。
 
 # PaperForge-trans 设计：版式保持的论文翻译
 

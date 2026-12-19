@@ -3,9 +3,9 @@
 PaperForge-trans is an independent tool, but its **official external integration layer is `PaperForge-sdk`**:
 
 - Repository: https://github.com/LLLin000/PaperForge-sdk
-- SDK / protocol version: `0.1.0` (tag `v0.1.0`)
-- Protocol docs: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.0/docs/protocol.md
-- JSON Schema: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.0/protocol/paperforge-protocol-0.1.0.schema.json
+- SDK version: `0.1.1` (tag `v0.1.1`); protocol version: `0.1.0`
+- Protocol docs: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.1/docs/protocol.md
+- JSON Schema: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.1/protocol/paperforge-protocol-0.1.0.schema.json
 
 The SDK does **not** import this Python package. It invokes the stable
 `paperforge-trans` CLI and consumes JSONL events plus output files.
