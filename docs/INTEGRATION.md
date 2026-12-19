@@ -36,7 +36,7 @@ paperforge-trans doctor [--json]
 | 翻译生成 | `PAPERFORGE_TRANS_MAX_TOKENS` / `PAPERFORGE_TRANS_TEMPERATURE` | 输出上限与采样温度 |
 | PaddleOCR OCR | `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_API_TOKEN` | PaperForge-ocr 读取的 token |
 | PaddleOCR OCR | `PADDLEOCR_BASE_URL` / `PADDLEOCR_JOB_URL` | 可选服务 URL |
-| PaddleOCR OCR | `PADDLEOCR_MODEL` | 默认 `PaddleOCR-VL-1.6` |
+| PaddleOCR OCR | `PADDLEOCR_MODEL` | 默认 `PaddleOCR-VL-1.8` |
 | MinerU 云端 OCR | `MINERU_API_KEY` / `MINERU_API_URL` | token；Tasks v1/旧 v4 端点可选 |
 | MinerU 云端 OCR | `MINERU_API_PROTOCOL` | `auto`（默认）/ `v1` / `v4`；运行时可被 `api_protocol` 覆盖 |
 | 翻译切块 | `PAPERFORGE_TRANS_MAX_UNIT_CHARS` | 超长单块切分上限，默认 6000 |

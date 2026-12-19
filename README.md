@@ -110,7 +110,7 @@ paperforge-trans doctor --json
 
 产物：`out/translated.pdf`、`out/translation.json`、`out/layout.json`、`out/previews/page_*.png`。
 
-OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.6`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 4.x Python SDK / 3.x legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1，端点不可用时回退 v4；读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；MinerU 本地/云端限制取决于安装版本/API 配额。配置细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.8`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 4.x Python SDK / 3.x legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1，端点不可用时回退 v4；读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；MinerU 本地/云端限制取决于安装版本/API 配额。配置细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
 
 ## 测试
 
