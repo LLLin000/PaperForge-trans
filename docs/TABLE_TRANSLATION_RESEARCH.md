@@ -6,6 +6,9 @@ large private literature corpus. This branch does not yet wire table rendering
 into the production compose overlay; it establishes the geometry/confidence
 contract that the renderer must consume.
 
+Full state taxonomy and solution/decision matrix:
+[`TABLE_STATE_TAXONOMY.md`](TABLE_STATE_TAXONOMY.md).
+
 ## 1. Problem
 
 PaddleOCR returns table HTML (`rowspan`/`colspan`, inline LaTeX) but no
