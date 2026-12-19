@@ -74,7 +74,8 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
 - `translated.pdf` — absent with `--layout-only`; SDK role `translated_pdf`.
 - `layout.json` — SDK role `layout_json`.
 - `translation.json` — SDK role `translation_json`; authoritative fields consumed by SDK:
-  `schema_version`, `doc_id`, `source_pdf`, `source_lang`, `target_lang`, `provider`,
+  `schema_version`, `doc_id`, `source_pdf`, `bundle_dir` (actual OCR bundle path, including
+  auto-renamed `ocr_bundle_<hash>`), `source_lang`, `target_lang`, `provider`,
   `layout_scale`, `extension_pages`, `overflow`, `warnings`, `performance.total_ms`,
   `performance.stages`.
 - `previews/page_*.png` — SDK role `preview_png` (one artifact per file).
@@ -94,11 +95,15 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
 
 - SDK `ocr_token` is passed via child environment (`PADDLEOCR_ACCESS_TOKEN` /
   `PADDLEOCR_API_TOKEN` or `MINERU_API_KEY`) and requires `ocr_provider`.
+- SDK `api_key` is passed via child environment `PAPERFORGE_TRANS_API_KEY`, never as a
+  command-line argument. The CLI still accepts `--api-key` for direct human use, but
+  SDK/host integrations must prefer config or environment.
 - SDK `glossary` object values are written to a temporary JSON file and removed after the
   run; string values are treated as a path.
 - SDK `preview`, `preview_pages`, `layout_only`, `font_path`/`font`, `ocr_provider_config`,
   `source_lang`, `target_lang`, `bundle_dir`, `config_path`, `base_url`, `model`,
-  `api_key`, `provider` map to the corresponding CLI flags above.
+  `provider` map to the CLI flags above; `api_key` maps to the environment variable
+  `PAPERFORGE_TRANS_API_KEY`.
 
 ## Change checklist
 

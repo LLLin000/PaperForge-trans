@@ -81,3 +81,44 @@ fn setup_missing_paddle_token_is_usage_error() {
     assert!(!config.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doctor_not_ready_when_ocr_and_preview_runtime_missing() {
+    let dir = temp_dir("doctor-missing");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        r#"[translation]
+base_url = "http://127.0.0.1:11434/v1"
+model = "hy-mt2-translate:latest"
+api_key = ""
+
+[ocr]
+provider = "paddleocr"
+token = "dummy-token"
+"#,
+    )
+    .unwrap();
+    let output = Command::new(binary())
+        .args(["doctor", "--json", "--config"])
+        .arg(&config)
+        .env_remove("PAPERFORGE_OCR_BIN")
+        .env_remove("PAPERFORGE_TRANS_CONFIG")
+        .env_remove("PAPERFORGE_TRANS_FONT")
+        .env_remove("PAPERFORGE_TRANS_FONT_DIR")
+        .env_remove("PAPERFORGE_TRANS_PDFIUM")
+        .env("PAPERFORGE_TRANS_PYTHON", "definitely-not-a-python")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["checks"]["paperforge_ocr"], Value::Null);
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["ready_to_translate"], false);
+    let warnings = payload["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|warning| warning
+        .as_str()
+        .unwrap_or("")
+        .contains("PaperForge-ocr runtime")));
+    let _ = std::fs::remove_dir_all(&dir);
+}

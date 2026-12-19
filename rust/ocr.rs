@@ -92,16 +92,111 @@ fn invalidate(bundle_dir: &Path) {
     let _ = fs::remove_file(bundle_dir.join("derived").join("resolved_document.json"));
 }
 
+#[derive(Clone, Debug)]
+pub struct OcrProgram {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+}
+
+fn ocr_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "paperforge-ocr.exe"
+    } else {
+        "paperforge-ocr"
+    }
+}
+
+/// Ordered PaperForge-ocr launch candidates shared by `translate` and `doctor`.
+///
+/// The release archive places the frozen OCR CLI under `ocr/` beside the Rust
+/// binary; development installs use PATH or `python -m paperforge_ocr.cli`.
+pub fn ocr_program_candidates() -> Vec<OcrProgram> {
+    let mut programs: Vec<OcrProgram> = Vec::new();
+    let mut push = |program: PathBuf, prefix_args: Vec<String>| {
+        if !program.as_os_str().is_empty()
+            && !programs
+                .iter()
+                .any(|item| item.program == program && item.prefix_args == prefix_args)
+        {
+            programs.push(OcrProgram {
+                program,
+                prefix_args,
+            });
+        }
+    };
+
+    if let Ok(binary) = std::env::var("PAPERFORGE_OCR_BIN") {
+        let trimmed = binary.trim();
+        if !trimmed.is_empty() {
+            push(PathBuf::from(trimmed), Vec::new());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(directory) = exe.parent() {
+            let binary_name = ocr_binary_name();
+            for candidate in [
+                directory.join(binary_name),
+                directory.join("ocr").join(binary_name),
+            ] {
+                if candidate.is_file() {
+                    push(candidate, Vec::new());
+                }
+            }
+        }
+    }
+    push(PathBuf::from(ocr_binary_name()), Vec::new());
+    if let Ok(python) = std::env::var("PAPERFORGE_TRANS_PYTHON") {
+        let trimmed = python.trim();
+        if !trimmed.is_empty() {
+            push(
+                PathBuf::from(trimmed),
+                vec!["-m".into(), "paperforge_ocr.cli".into()],
+            );
+        }
+    }
+    push(
+        PathBuf::from("python"),
+        vec!["-m".into(), "paperforge_ocr.cli".into()],
+    );
+    push(
+        PathBuf::from("python3"),
+        vec!["-m".into(), "paperforge_ocr.cli".into()],
+    );
+    programs
+}
+
+/// Probe the first available OCR runtime; used by `doctor`.
+pub fn probe_ocr_version() -> Option<String> {
+    for candidate in ocr_program_candidates() {
+        let Ok(output) = Command::new(&candidate.program)
+            .args(&candidate.prefix_args)
+            .arg("--version")
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Some(if text.is_empty() {
+            "ok".to_string()
+        } else {
+            text
+        });
+    }
+    None
+}
+
 fn make_command(
-    program: &str,
-    base_args: Vec<String>,
+    program: &OcrProgram,
     pdf_path: &Path,
     bundle_dir: &Path,
     provider: &str,
     provider_config: Option<&Map<String, Value>>,
 ) -> Command {
-    let mut command = Command::new(program);
-    command.args(base_args);
+    let mut command = Command::new(&program.program);
+    command.args(&program.prefix_args);
     command.arg("parse").arg(pdf_path);
     command.arg("--bundle").arg(bundle_dir);
     command.arg("--pdf").arg(pdf_path);
@@ -135,66 +230,10 @@ pub fn ensure_bundle(
         )
     })?;
 
-    let mut attempts: Vec<Command> = Vec::new();
-    if let Ok(binary) = std::env::var("PAPERFORGE_OCR_BIN") {
-        if !binary.trim().is_empty() {
-            attempts.push(make_command(
-                binary.trim(),
-                Vec::new(),
-                pdf_path,
-                bundle_dir,
-                provider,
-                provider_config,
-            ));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(directory) = exe.parent() {
-            let sidecar = directory.join(if cfg!(windows) {
-                "paperforge-ocr.exe"
-            } else {
-                "paperforge-ocr"
-            });
-            if sidecar.is_file() {
-                attempts.push(make_command(
-                    sidecar.to_string_lossy().as_ref(),
-                    Vec::new(),
-                    pdf_path,
-                    bundle_dir,
-                    provider,
-                    provider_config,
-                ));
-            }
-        }
-    }
-    attempts.push(make_command(
-        "paperforge-ocr",
-        Vec::new(),
-        pdf_path,
-        bundle_dir,
-        provider,
-        provider_config,
-    ));
-    if let Ok(python) = std::env::var("PAPERFORGE_TRANS_PYTHON") {
-        if !python.trim().is_empty() {
-            attempts.push(make_command(
-                python.trim(),
-                vec!["-m".into(), "paperforge_ocr.cli".into()],
-                pdf_path,
-                bundle_dir,
-                provider,
-                provider_config,
-            ));
-        }
-    }
-    attempts.push(make_command(
-        "python",
-        vec!["-m".into(), "paperforge_ocr.cli".into()],
-        pdf_path,
-        bundle_dir,
-        provider,
-        provider_config,
-    ));
+    let attempts: Vec<Command> = ocr_program_candidates()
+        .iter()
+        .map(|program| make_command(program, pdf_path, bundle_dir, provider, provider_config))
+        .collect();
 
     let mut child = None;
     let mut spawn_error = String::new();

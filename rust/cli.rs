@@ -5,7 +5,7 @@ use crate::config::{
     validate_url, AppConfig, EffectiveSettings, ResolveOverrides, OCR_PROVIDERS,
 };
 use crate::models::TranslationUnit;
-use crate::ocr::CANCELLED;
+use crate::ocr::{probe_ocr_version, CANCELLED};
 use crate::pipeline::{load_glossary, transform, TransformRequest};
 use crate::translate::{MockProvider, OllamaProvider, OpenAICompatProvider, TranslationProvider};
 use crate::typeset::resolve_typography;
@@ -915,48 +915,6 @@ fn cmd_inspect(args: InspectArgs) -> Result<i32, String> {
     Ok(0)
 }
 
-fn probe_ocr() -> Option<String> {
-    if let Ok(binary) = std::env::var("PAPERFORGE_OCR_BIN") {
-        if !binary.trim().is_empty() {
-            if let Ok(output) = Command::new(binary.trim()).arg("--version").output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    return Some(if text.is_empty() {
-                        "ok".to_string()
-                    } else {
-                        text
-                    });
-                }
-            }
-        }
-    }
-    if let Ok(output) = Command::new("paperforge-ocr").arg("--version").output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            return Some(if text.is_empty() {
-                "ok".to_string()
-            } else {
-                text
-            });
-        }
-    }
-    let python = std::env::var("PAPERFORGE_TRANS_PYTHON").unwrap_or_else(|_| "python".to_string());
-    if let Ok(output) = Command::new(python)
-        .args(["-m", "paperforge_ocr.cli", "--version"])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            return Some(if text.is_empty() {
-                "ok".to_string()
-            } else {
-                text
-            });
-        }
-    }
-    None
-}
-
 fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
     let settings = resolve_settings(
         &ResolveOverrides {
@@ -968,9 +926,11 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
         args.config.as_deref(),
     )?;
     let mut checks = Map::new();
-    let ocr_probe = probe_ocr();
+    let ocr_probe = probe_ocr_version();
+    let preview_engine = crate::preview::preview_engine_available();
     checks.insert("paperforge_ocr".into(), json!(ocr_probe));
     checks.insert("rust_core".into(), json!(env!("CARGO_PKG_VERSION")));
+    checks.insert("preview_engine".into(), json!(preview_engine));
     let env_font = std::env::var("PAPERFORGE_TRANS_FONT")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -1043,6 +1003,24 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
     if !settings.config_exists {
         warnings.push("No config file yet; run: paperforge-trans setup".to_string());
     }
+    if ocr_probe.is_none() {
+        warnings.push(
+            "PaperForge-ocr runtime not found; use a complete release archive or install paperforge-ocr (the bundled copy lives under `ocr/`)."
+                .to_string(),
+        );
+    }
+    if font.is_none() {
+        warnings.push(
+            "No CJK-capable font found; install CJK fonts, bundle fonts under `fonts/`, or set PAPERFORGE_TRANS_FONT."
+                .to_string(),
+        );
+    }
+    if !preview_engine {
+        warnings.push(
+            "PDF preview engine (Pdfium) not found; install pypdfium2/pdfium, place the library beside the executable, set PAPERFORGE_TRANS_PDFIUM, or pass --no-preview."
+                .to_string(),
+        );
+    }
     if !ocr_provider_ready {
         let links = provider_help(&settings.ocr_provider)
             .iter()
@@ -1071,9 +1049,11 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
             output_target.display()
         ));
     }
-    let ready =
-        ocr_provider_ready && (local_endpoint || !settings.api_key.is_empty()) && output_writable;
-    let ok = ocr_probe.is_some() && font.is_some();
+    let ok = ocr_probe.is_some() && font.is_some() && preview_engine;
+    let ready = ok
+        && ocr_provider_ready
+        && (local_endpoint || !settings.api_key.is_empty())
+        && output_writable;
     let payload = json!({
         "ok": ok,
         "ready_to_translate": ready,

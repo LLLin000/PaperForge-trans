@@ -81,6 +81,10 @@ fn candidate_libraries() -> Vec<PathBuf> {
                 if path.is_file() {
                     paths.push(path);
                 }
+                // Frozen OCR sidecar (PyInstaller onedir) also carries Pdfium.
+                if let Some(found) = find_library_under(&parent.join("ocr"), name, 4) {
+                    paths.push(found);
+                }
             }
         }
     }
@@ -96,6 +100,33 @@ fn candidate_libraries() -> Vec<PathBuf> {
         paths.push(path);
     }
     paths
+}
+
+fn find_library_under(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            {
+                return Some(path);
+            }
+        } else if let Some(found) = find_library_under(&path, name, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Whether a Pdfium-backed preview engine can be initialized.
+pub fn preview_engine_available() -> bool {
+    pdfium().is_ok()
 }
 
 fn pdfium() -> Result<&'static Pdfium, String> {

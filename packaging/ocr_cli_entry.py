@@ -1,4 +1,4 @@
-from paperforge_trans.cli import main
+from paperforge_ocr.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

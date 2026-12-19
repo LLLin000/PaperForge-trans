@@ -1,3 +1,5 @@
+> **实现状态（v0.2.0）**：生产引擎与 CLI 已迁移到 Rust（`rust/`，Cargo）。Rust 引擎用 `lopdf` 剥离原文本、`printpdf` 生成透明 overlay 合并，`pdfium-render`/捆绑 Pdfium 渲染预览；OCR 仍由 PaperForge-ocr 负责（发行包内置 `ocr/` sidecar）。下文保留 Python 参考实现期的设计记录；涉及 Python/ReportLab/pypdfium2 的段落仅作基线说明。
+
 # PaperForge-trans 设计：版式保持的论文翻译
 
 本文回答两个问题：**在版式被完全理解的前提下，怎样翻译才能保持论文版式、又不受原文 block 框的束缚**；以及对应的工程分层、性能与依赖路线。入口流程为 PDF → PaperForge-ocr OCR → bundle（L1/L2/L4）→ 翻译 → typeset → compose；GUI 只选择 PDF，已有有效 bundle 会复用。

@@ -12,7 +12,7 @@
 - **长度策略**：EN→ZH 通常变短（自然留白）；ZH→EN 先全局缩字（下限 0.85），仍溢出则追加续页；图、表位置不动。
 - **无 PyMuPDF**：Rust 引擎用 `lopdf` 剥离原文本、`printpdf` 生成透明文本 overlay 再合并，原页矢量/背景不动；预览走 Pdfium（`pdfium-render`，加载失败时回退 pypdfium2），无需 PyMuPDF。
 - **中文排版舒适度**：正文宋体（STSong/Noto Serif SC）+ 西文/数字 Times New Roman + 标题粗黑体；正文最小 9pt、1.5 倍行距、首行缩进 2 字符、段后留白；标题/小标题优先匹配源 PDF 字号，缺失层级时按 `heading_level` 相对本文正文中位字号动态推导；图注/脚注独立锚定；上/下标真实缩放位移。
-- **按角色翻译 + 并行**：标题、小标题、摘要、正文、图注各自专用提示与上下文；正文同章节连续段落按 `<p>` 标签成批送入翻译再拆回；图注保持独立、同 owner 跨栏/跨页续注合并并均衡排版；图/表资产、图内文字和表注归属直接消费 PaperForge-ocr 的 figure/table 元数据；公式/图表永不翻译遮盖，保持原矢量位置；多任务 `ThreadPoolExecutor` 并发（`PAPERFORGE_TRANS_WORKERS` 默认 4）。支持本地 Ollama（Hy-MT2）或任何 OpenAI 兼容翻译 API。
+- **按角色翻译 + 并行**：标题、小标题、摘要、正文、图注各自专用提示与上下文；正文同章节连续段落按 `<p>` 标签成批送入翻译再拆回；图注保持独立、同 owner 跨栏/跨页续注合并并均衡排版；图/表资产、图内文字和表注归属直接消费 PaperForge-ocr 的 figure/table 元数据；公式/图表永不翻译遮盖，保持原矢量位置；多任务 Rust worker 并发（`PAPERFORGE_TRANS_WORKERS` 默认 4）。支持本地 Ollama（Hy-MT2）或任何 OpenAI 兼容翻译 API。
 - **公式与特殊字符**：行内 `$...$`/`\(...\)` 用占位符保护后恢复为 Unicode 富文本（`\frac`→`/`、`\sqrt`→`√`、上下标→`<sup>/<sub>`、`ℝ/∈/⌊⌋/希腊字母` 等）；Times 缺字自动回退到 Cambria/宋体；脚注锚定页面底部独立区域；跨栏图注按 `owner_id` 合并。
 - **性能记录**：每阶段耗时与效果写入 `translation.json.performance`（OCR 实际运行时先含 `ocr`，之后为 load/layout/units/translate/typography/typeset/compose/preview），CLI 输出 `perf:` 行，`--events` 事件带 `duration_ms`/`effect`；含缓存命中、批回退、重译、公式占位、缩字/溢出/续页统计。
 - **可接入 PaperForge**：`translation.json` 提供 source/target 单元、上下文、每行落点与样式，供双语 hover/定位；CLI `--events` 提供 JSONL 进度事件。
@@ -23,7 +23,7 @@
 
 ## 安装与首次配置（CLI）
 
-普通用户无需安装 Python：从 GitHub Releases 下载对应系统/架构的 `PaperForge-trans-v<version>-<os>-<arch>.zip`，解压后得到 `paperforge-trans(.exe)`、`_internal/`、`fonts/` 和许可文件。首次使用先运行交互式配置向导：
+普通用户无需安装 Python：从 GitHub Releases 下载对应系统/架构的 `PaperForge-trans-v<version>-<os>-<arch>.zip`，解压后得到 `paperforge-trans(.exe)`、根目录 Pdfium 动态库、`ocr/`（冻结的 PaperForge-ocr sidecar）、`fonts/` 和许可文件。首次使用先运行交互式配置向导：
 
 ```powershell
 paperforge-trans setup
@@ -57,21 +57,20 @@ cargo test
 target/release/paperforge-trans.exe setup
 ```
 
-OCR 仍由 PaperForge-ocr（Python）负责：Rust CLI 自动查找 `PAPERFORGE_OCR_BIN`、同目录 `paperforge-ocr(.exe)`、PATH 中的 `paperforge-ocr`，或回退到 `python -m paperforge_ocr.cli`。预览优先用 `pdfium-render` 动态加载 Pdfium（自动查找 `PAPERFORGE_TRANS_PDFIUM`、同目录库、pypdfium2 的 `pdfium.dll/libpdfium`），加载失败时回退 Python pypdfium2。Python 参考实现（`src/paperforge_trans/`）保留用于基线对比；其开发依赖为 `paperforge-ocr`、`requests`、`reportlab`、`pypdf`。
+OCR 仍由 PaperForge-ocr（Python）负责：Rust CLI 自动查找 `PAPERFORGE_OCR_BIN`、同目录或 `ocr/` 下的 `paperforge-ocr(.exe)`、PATH 中的 `paperforge-ocr`，或回退到 `python -m paperforge_ocr.cli`。预览优先用 `pdfium-render` 动态加载 Pdfium（自动查找 `PAPERFORGE_TRANS_PDFIUM`、同目录库、`ocr/` 内库、pypdfium2 的 `pdfium.dll/libpdfium`），加载失败时回退 Python pypdfium2；发布包会把 Pdfium 放在二进制旁。Python 参考实现（`src/paperforge_trans/`）保留用于基线对比；其开发依赖为 `paperforge-ocr`、`requests`、`reportlab`、`pypdf`。
 
 ### 构建发布包（Rust packager）
 
-发布包由 `packager/` 下的 Rust 工具构建：调用 PyInstaller 冻结 CLI、收集字体与许可、打 zip，并冒烟运行 `--version` 与 `doctor --json`。需要 Rust、Python 3.11+、PyInstaller：
+发布包由 `packager/` 下的 Rust 工具构建：主程序直接使用 `cargo build --release --locked` 产出的 Rust 二进制；PyInstaller 只用于冻结 `ocr/` 下的 PaperForge-ocr sidecar。packager 还会收集 Pdfium、字体与许可、打 zip，并在打包后跑 `--version`、`doctor --json`（校验 sidecar 与 Pdfium）和离线 mock 翻译/预览冒烟。需要 Rust、Python 3.11+、PyInstaller，以及可安装的 PaperForge-ocr 源码：
 
 ```powershell
 python -m pip install -e ../PaperForge-ocr pyinstaller setuptools
+cargo build --release --locked
 cargo run --manifest-path packager/Cargo.toml --release --locked -- `
   --ocr-src ../PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
 ```
 
-> 注：现有 `packager/` 仍冻结 Python 参考 CLI；Rust 二进制与 OCR 运行时的发布打包尚未切换。
-
-字体缺失时会自动调用 `scripts/fetch_fonts.py` 下载。输出 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含顶层 `paperforge-trans(.exe)`、`_internal/`、`fonts/`、README 与许可。发行流程见 `.github/workflows/release.yml`；推送 `v*.*.*` tag 会在 Windows x86_64、Linux x86_64、macOS arm64/x86_64 构建并创建 GitHub Release。独立 Rune GUI 保留为实验代码（`gui/`），不随 Release 发布；后续接入 PaperForge 时重新设计界面。
+版本号单一来自 `Cargo.toml`。字体缺失时会自动调用 `scripts/fetch_fonts.py` 下载。输出 `dist-desktop/PaperForge-trans-v<version>-<os>-<arch>.zip` 包含顶层 `paperforge-trans(.exe)`、`pdfium.dll`/`libpdfium.so`/`libpdfium.dylib`、`ocr/`（冻结 OCR CLI 及 `_internal/`）、`fonts/`、README、INSTALLATION 与许可。发行流程见 `.github/workflows/release.yml`；推送 `v*.*.*` tag 会在 Windows x86_64、Linux x86_64、macOS arm64/x86_64 构建并创建 GitHub Release。独立 Rune GUI 保留为实验代码（`gui/`），不随 Release 发布；后续接入 PaperForge 时重新设计界面。
 
 ## Agent / headless setup
 
@@ -80,7 +79,7 @@ Automated agents and scripts can use `paperforge-trans setup --non-interactive` 
 ## 快速开始
 
 ```powershell
-# 首次配置（交互式 TUI 向导；保存前测试翻译 API）
+# 首次配置（交互式终端向导；保存前测试翻译 API）
 paperforge-trans setup
 
 # 使用已保存配置
@@ -132,9 +131,8 @@ python benchmarks/run_benchmark.py --out .tmp_benchmark_ollama --provider ollama
 
 ## 已知限制
 
-- 阶段 1 用白色遮罩覆盖原文字而非删除内容流，原英文仍可能被文本抽取搜到；阶段 2 可在合并前做 pypdf 内容流文本移除。
-- 彩色底纹区域的遮罩色可后续采样；两端对齐尚未实现（当前左对齐）。
-- 上游 PaperForge-ocr 的跨栏文本合并、unknown 正文块、标题误标等缺口在本仓有带 warning 的恢复逻辑，根修应回到 PaperForge-ocr。
+- Rust 引擎从源 PDF 内容流剥离匹配的原文文本，再叠加透明文本 overlay；复杂图注/公式仍是 Unicode 重建而非完整 LaTeX 恢复。
+- 字体度量与 Python ReportLab 参考实现存在细微差异，个别行换行位置会漂移，差异已纳入多文献对比；上游 PaperForge-ocr 的跨栏文本合并、unknown 正文块、标题误标等缺口在本仓有带 warning 的恢复逻辑，根修应回到 PaperForge-ocr。
 - 独立 GUI 目前为实验代码，不随 Release 发布；后续接入 PaperForge 时重新设计。
 
 ## License

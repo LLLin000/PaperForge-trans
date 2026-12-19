@@ -65,13 +65,15 @@ OCR provider 配置、认证与适配均由 PaperForge-ocr 负责；trans 只传
 | `translated.pdf` | 版式保持的译文 PDF；原页矢量/图表不动，译文叠加；溢出时追加续页 |
 | `ocr_bundle/` | OCR 本次运行时生成的 PaperForge-ocr bundle；已有 bundle 复用时不复制 |
 | `layout.json` | 版式骨架：页尺寸、分栏数/栏带、frames、floats、blocks（含 role/bbox/reading_order/font_size）、warnings |
-| `translation.json` | 翻译映射：units（`unit_id`, `kind`, `role`, `block_ids`, `source_text`, `target_text`, `font_size`, `placed_lines[{page,bbox,text,font_size}]`）、frames、floats、scale、extension_pages、warnings |
-| `previews/page_NNN.png` | 通过 `PaperForge-ocr` 的 `PdfiumBackend` 渲染的预览 |
+| `translation.json` | 翻译映射：`bundle_dir`（本次实际使用的 OCR bundle，自动改名时也是真实路径）、units（`unit_id`, `kind`, `role`, `block_ids`, `source_text`, `target_text`, `font_size`, `placed_lines[{page,bbox,text,font_size}]`）、frames、floats、scale、extension_pages、warnings |
+| `previews/page_NNN.png` | 通过捆绑/系统 Pdfium (`pdfium-render`) 渲染的预览；开发环境无 Pdfium 时回退 pypdfium2 |
 | `.translation_cache.json` | 内容寻址缓存（provider + 语言 + glossary + kind + 原文 → 译文），断点续跑不重复计费 |
 
 `layout.json` 与 `translation.json` 均带 `schema_version: "0.1.0"`。
 
-## 3. Python API
+## 3. Python 参考 API 与 Rust API
+
+Python 实现保留为兼容基线，不是正式发行入口；正式接入请使用 CLI + `PaperForge-sdk`。
 
 ```python
 from paperforge_trans import TransformRequest, TransformResult, transform, MockProvider
@@ -92,10 +94,20 @@ result = transform(TransformRequest(
 
 可注入 `measurer`（实现 `width(text, font_size) -> float`）做自定义字体度量；`progress` 回调接收 `(event, payload)`。
 
+Rust crate 直接调用：
+
+```rust
+use paperforge_trans::{transform, TransformRequest};
+let mut request = TransformRequest::new("paper.pdf", "out/ocr_bundle", "out");
+request.provider = Some(std::sync::Arc::new(paperforge_trans::translate::MockProvider));
+request.ocr_provider = Some("paddleocr".into());
+let result = transform(&request, &mut |_event, _payload| {})?;
+```
+
 ## 4. 接入 PaperForge 宿主
 
 1. 宿主可传入已有 DocumentBundle（`--bundle <dir>`）以跳过 OCR；也可只传 PDF，由 trans 调用 PaperForge-ocr 并写入 `<output>/ocr_bundle`。
-2. 调用 `paperforge_trans.transform(...)`，或子进程调 CLI + `--events`；OCR 运行时先有 `ocr_start`、`ocr_progress`、`ocr_done` 事件。
+2. 调用 `paperforge_trans.transform(...)`（Rust/Python 参考），或通过 `PaperForge-sdk` / 子进程调 CLI + `--events`；OCR 运行时先有 `ocr_start`、`ocr_progress`、`ocr_done` 事件。
 3. 把 `translation.json` 读入宿主：
 - `performance`：每次运行的逐阶段耗时与效果指标：
   - `total_ms` 总耗时；

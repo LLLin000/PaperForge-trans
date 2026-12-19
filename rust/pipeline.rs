@@ -159,6 +159,7 @@ fn count_by(values: impl Iterator<Item = String>) -> Map<String, Value> {
 
 fn build_translation_payload(
     request: &TransformRequest,
+    bundle_dir: &Path,
     layout: &LayoutSkeleton,
     units: &[TranslationUnit],
     typeset: &crate::typeset::TypesetResult,
@@ -215,6 +216,7 @@ fn build_translation_payload(
         "schema_version": EQUIVALENT_SCHEMA_VERSION,
         "doc_id": layout.doc_id,
         "source_pdf": request.pdf_path.to_string_lossy(),
+        "bundle_dir": bundle_dir.to_string_lossy(),
         "source_lang": request.source_lang,
         "target_lang": request.target_lang,
         "provider": provider_name,
@@ -651,6 +653,7 @@ pub fn transform(
     });
     let payload = build_translation_payload(
         request,
+        &bundle_dir,
         &layout,
         &units,
         &typeset,

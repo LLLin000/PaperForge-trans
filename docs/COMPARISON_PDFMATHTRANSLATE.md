@@ -65,7 +65,7 @@
 
 - **我们的优势**：OCR 与版面解析分层清晰，直接复用 PaddleOCR/MinerU 的结构化产物；显式 flow/anchor 双流模型；行级 block→译文 bbox 映射方便 PaperForge 宿主定位；CLI 首次配置向导、取消、缓存续跑与 CJK 排版有针对性设计；同机实测速度更快，中文排版更符合中文学术阅读习惯。
 - **pdf2zh 的优势**：用户入口和功能面更广（双语 PDF、WebUI、Docker、Windows EXE、大量翻译服务、术语表、页范围、异步 API）；开箱即用体验更成熟。
-- **风险/差距**：翻译 provider 适配较少；暂无正式双语 PDF、WebUI、自动术语抽取、页范围、Docker；PDF 覆盖用白色遮罩，文本抽取仍可能搜到英文；复杂公式是 Unicode 重建而非完整 LaTeX；中文正文对齐/标题居中已补齐，但表格/图内文字仍不翻译。
+- **风险/差距**：翻译 provider 适配较少；暂无正式双语 PDF、WebUI、自动术语抽取、页范围、Docker；Rust 引擎已改为剥离匹配原文并叠加透明文本 overlay（不再使用白色遮罩）；复杂公式是 Unicode 重建而非完整 LaTeX；中文正文对齐/标题居中已补齐，但表格/图内文字仍不翻译。
 
 ## 建议借鉴顺序（保持 CLI-first）
 
