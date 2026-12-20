@@ -4,20 +4,29 @@ on:
   push:
   pull_request:
 
+env:
+  OCR_REF: v0.1.6
+  SDK_REF: v0.1.2
+
 jobs:
   python:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PaperForge-trans
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: PaperForge-trans
       - uses: actions/checkout@v4
         with:
           repository: LLLin000/PaperForge-ocr
-          ref: main
-          path: vendor/PaperForge-ocr
+          ref: ${{ env.OCR_REF }}
+          path: PaperForge-trans/vendor/PaperForge-ocr
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -29,24 +38,48 @@ jobs:
 
   rust:
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: PaperForge-trans
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: PaperForge-trans
+      - uses: actions/checkout@v4
+        with:
+          repository: LLLin000/PaperForge-sdk
+          ref: ${{ env.SDK_REF }}
+          path: PaperForge-sdk
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - run: python -m pip install --upgrade pip
       - run: python -m pip install pypdfium2 pillow
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
 
   packager:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PaperForge-trans
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: PaperForge-trans
+      - uses: actions/checkout@v4
+        with:
+          repository: LLLin000/PaperForge-sdk
+          ref: ${{ env.SDK_REF }}
+          path: PaperForge-sdk
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --manifest-path packager/Cargo.toml --locked

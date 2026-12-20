@@ -20,7 +20,7 @@ const FAMILIES: (&str, &str) = ("Noto Sans CJK SC, Inter", "DejaVu Sans Mono");
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--version") {
-        println!("paperforge-trans {}", env!("CARGO_PKG_VERSION"));
+        println!("paperforge-trans-gui {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let mut settings = settings::AppSettings::load();

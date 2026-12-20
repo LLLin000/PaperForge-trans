@@ -3,9 +3,9 @@
 PaperForge-trans is an independent tool, but its **official external integration layer is `PaperForge-sdk`**:
 
 - Repository: https://github.com/LLLin000/PaperForge-sdk
-- SDK version: `0.1.1` (tag `v0.1.1`); protocol version: `0.1.0`
-- Protocol docs: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.1/docs/protocol.md
-- JSON Schema: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.1/protocol/paperforge-protocol-0.1.0.schema.json
+- SDK version: `0.1.2` (tag `v0.1.2`); protocol version: `0.1.0`
+- Protocol docs: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.2/docs/protocol.md
+- JSON Schema: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.2/protocol/paperforge-protocol-0.1.0.schema.json
 
 The SDK does **not** import this Python package. It invokes the stable
 `paperforge-trans` CLI and consumes JSONL events plus output files.
@@ -30,22 +30,26 @@ The SDK does **not** import this Python package. It invokes the stable
 6. **Do not add a second SDK inside this repo.** The developer-facing SDK lives only in
    `PaperForge-sdk`; this repo owns translation runtime and CLI behavior.
 
-## Current SDK 0.1.0 contract
+## Current SDK 0.1.2 / protocol 0.1.0 contract
 
-Tool name: `trans`. Operation: `trans.translate`.
+Tool name: `trans`. Operations: `trans.translate`, `trans.doctor`.
 
-Command used by the SDK:
+Commands used by the SDK:
 
 ```text
 paperforge-trans translate <pdf> --output <dir> --events --cancel-stdin
-  [--provider openai|ollama|mock] [--base-url ...] [--model ...] [--api-key ...]
-  [--config <path>] [--ocr-provider paddleocr|mineru|mineru-api]
-  [--ocr-config <json>] [--from <lang>] [--to <lang>]
+  [--provider openai|ollama|mock] [--base-url ...] [--model ...]
+  [--config <path>] [--ocr-provider <name>]
+  [--ocr-config-file <path> | --ocr-config <json>] [--from <lang>] [--to <lang>]
   [--bundle <bundle_dir>] [--glossary <path>] [--font <path>]
   [--layout-only] [--no-preview] [--preview-pages 1,2]
+
+paperforge-trans doctor --json [--config <path>] [--base-url <url>] [--model <name>] [--output <dir>]
 ```
 
-Input: `input.path` (or `input.pdf`) PDF; `output_dir` is required.
+For `trans.translate`, `input.path` (or `input.pdf`) is the source PDF and `output_dir` is required.
+When `ocr_provider_config` is supplied and the CLI advertises `--ocr-config-file`, the SDK writes a temporary JSON file (cleaned up after the run) instead of passing secrets on the command line.
+For `trans.doctor`, optional options are `config_path`, `base_url`, `model`, and `output` (or `output_dir`).
 
 ### Events (stdout JSONL)
 
@@ -93,8 +97,13 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
 
 ### SDK option mapping notes
 
-- SDK `ocr_token` is passed via child environment (`PADDLEOCR_ACCESS_TOKEN` /
-  `PADDLEOCR_API_TOKEN` or `MINERU_API_KEY`) and requires `ocr_provider`.
+- OCR provider selection, credentials, and status belong to PaperForge-ocr
+  (`ocr.providers` / `ocr.doctor` operations in the SDK); trans accepts only
+  `--ocr-provider` / `--ocr-config` / `--ocr-config-file` as opaque pass-through.
+  **Migration note (`ocr_token` removed):** earlier experimental builds accepted an
+  `ocr_token` setting in GUI/config. That field has been removed from the trans contract
+  and SDK runner; configure OCR credentials exclusively via PaperForge-ocr environment
+  variables (`PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_API_TOKEN`, `MINERU_API_KEY`, etc.).
 - SDK `api_key` is passed via child environment `PAPERFORGE_TRANS_API_KEY`, never as a
   command-line argument. The CLI still accepts `--api-key` for direct human use, but
   SDK/host integrations must prefer config or environment.
@@ -104,6 +113,9 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
   `source_lang`, `target_lang`, `bundle_dir`, `config_path`, `base_url`, `model`,
   `provider` map to the CLI flags above; `api_key` maps to the environment variable
   `PAPERFORGE_TRANS_API_KEY`.
+- `paperforge-trans setup` writes translation settings only; use
+  `paperforge-ocr providers --json` / `paperforge-ocr doctor --json` for OCR
+  readiness and credentials.
 
 ## Change checklist
 

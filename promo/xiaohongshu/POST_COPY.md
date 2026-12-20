@@ -1,4 +1,4 @@
-# 小红书发帖文案（PaperForge-trans v0.1.2 · 中英双语）
+# 小红书发帖文案（PaperForge-trans v0.1.4 · 中英双语）
 
 ## 配图顺序（`promo/xiaohongshu/` · 4320×5760）
 
@@ -8,7 +8,7 @@
 4. `04_formulas.png` — 卖点 03：公式密集双栏，图表公式留在原位
 5. `05_long_captions.png` — 卖点 04：超长图注、多图页面锚定原位
 6. `06_mixed_pages.png` — 卖点 05：混合横竖页面、表格与脚注逐页处理
-7. `07_benchmark_cli.png` — 真实论文跑通 + CLI/TUI 配置流程
+7. `07_benchmark_cli.png` — 真实论文跑通 + CLI 首次配置流程
 
 ## 标题
 
@@ -40,7 +40,7 @@ paperforge-trans setup
 paperforge-trans translate paper.pdf --output out
 ```
 
-首次运行会进入 TUI 配置向导，测试 OpenAI-compatible 翻译 API（本地 Ollama 无需 API key），并配置 OCR 提供商：PaddleOCR、MinerU 本地或 MinerU Tasks API。配置保存到本机；也支持无头参数和 `INSTALLATION.md` 给 Agent 自动配置。
+首次运行会进入交互式配置向导，仅测试并保存 OpenAI-compatible 翻译 API（本地 Ollama 无需 API key）；OCR 提供商与凭据由 PaperForge-ocr 独立管理（支持 PaddleOCR、MinerU 本地或 MinerU Tasks API），通过环境变量配置或参数透传。也支持无头参数和 `INSTALLATION.md` 给 Agent 自动配置。
 
 边界说明：OCR 质量取决于上游；复杂公式的 Unicode 重建不等于完整 LaTeX 源码恢复；不同 PDF 的结构差异仍建议逐篇检查。页面图是实际运行产物，不是人工修图。
 
@@ -70,7 +70,7 @@ paperforge-trans setup
 paperforge-trans translate paper.pdf --output out
 ```
 
-`setup` launches a TUI wizard for an OpenAI-compatible translation API (local Ollama needs no API key) and OCR providers (PaddleOCR, local MinerU, or MinerU Tasks API). Config is saved locally; headless flags and `INSTALLATION.md` support agent-driven setup.
+`setup` runs an interactive CLI wizard for an OpenAI-compatible translation API (local Ollama needs no API key). OCR providers (PaddleOCR, local MinerU, or MinerU Tasks API) and credentials are managed separately by PaperForge-ocr via environment variables or pass-through flags. Config is saved locally; headless flags and `INSTALLATION.md` support agent-driven setup.
 
 Boundaries: OCR quality comes from the upstream provider; complex formulas are Unicode reconstruction, not full LaTeX source recovery; PDF-specific layout differences still deserve a visual check. The page images are real pipeline outputs, not retouched mockups.
 

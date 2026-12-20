@@ -8,6 +8,7 @@ venv/
 build/
 dist/
 dist-desktop/
+.tmp_*
 .tmp_*/
 gui/target/
 **/target/

@@ -5,7 +5,7 @@
 ```text
 paperforge-trans translate <pdf> --output <out_dir>
     [--bundle <ocr_bundle_dir>]
-    [--ocr-provider paddleocr|mineru|mineru-api] [--ocr-config JSON]
+    [--ocr-provider <name>] [--ocr-config JSON | --ocr-config-file <path>]
     --from en --to zh
     --provider openai|ollama|mock
     [--glossary glossary.json] [--font /path/to/font.ttf]
@@ -13,13 +13,13 @@ paperforge-trans translate <pdf> --output <out_dir>
     [--events] [--cancel-stdin]
 
 paperforge-trans inspect <ocr_bundle_dir> [--pdf source.pdf] [--json]
-paperforge-trans doctor [--json]
+paperforge-trans doctor [--json] [--config <path>] [--base-url <url>] [--model <name>] [--output <dir>]
 ```
 
 - `--bundle` 可选；默认 bundle 为 `<out_dir>/ocr_bundle`。当 `derived/resolved_document.json` 不存在时，调用 PaperForge-ocr 公共 OCR API 解析 PDF；已有可用 bundle 则复用并跳过 OCR。
-- `--ocr-provider` 默认 `paddleocr`；支持 `paddleocr`、`mineru`（本地 MinerU 4.x Python SDK / 3.x legacy CLI）及 `mineru-api`（默认 MinerU 4.x Tasks v1，`api_protocol` 可选 `auto|v1|v4`，v1 不可用时自动回退 v4）。不支持仅返回 Markdown 的 MinerU Agent 轻量 API。`--ocr-config` 接受 JSON 配置，由 PaperForge-ocr 解释。
+- `--ocr-provider` 是 PaperForge-ocr 的透传参数；省略时由 PaperForge-ocr 按源类型选择默认 provider（PDF 默认 `paddleocr`）。可用 provider、能力与认证状态以发行包内 `./ocr/paperforge-ocr providers --json`（Windows：`.\ocr\paperforge-ocr.exe providers --json`）为准；`--ocr-config`（内联 JSON）与 `--ocr-config-file <path>`（推荐用于含敏感字段的配置）均由 PaperForge-ocr 解释。
 - 翻译统一走一个 **OpenAI 兼容接口**（`POST {base_url}/chat/completions`）；本地模型（Ollama `http://127.0.0.1:11434/v1`）与云端服务只是地址/模型/Key 不同，不区分两套客户端。
-  - `--provider openai`：读 `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`，本地可留空，不发送 Authorization 头）、`PAPERFORGE_TRANS_BASE_URL`（回退 `OPENAI_BASE_URL`，默认 `https://api.openai.com/v1`）、`PAPERFORGE_TRANS_MODEL`（回退 `OPENAI_MODEL`，默认 `gpt-4o-mini`）。
+  - `--provider openai`：默认指向本地 Ollama 兼容地址 `http://127.0.0.1:11434/v1` 和模型 `hy-mt2-translate:latest`（与 `setup` 默认一致，除非通过 flag / 环境变量 / `config.toml` 覆盖）。读 `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`，本地可留空，不发送 Authorization 头）、`PAPERFORGE_TRANS_BASE_URL`（回退 `OPENAI_BASE_URL`）、`PAPERFORGE_TRANS_MODEL`（回退 `OPENAI_MODEL`）。
   - `--provider ollama`：兼容别名，映射到同一客户端；默认 `http://127.0.0.1:11434/v1` + `hy-mt2-translate:latest`，也可用 `PAPERFORGE_TRANS_OLLAMA_URL/MODEL` 覆盖。
   - 生成与可靠性：`PAPERFORGE_TRANS_TIMEOUT`（默认 90s）、`PAPERFORGE_TRANS_MAX_TOKENS`（默认 4096）、`PAPERFORGE_TRANS_TEMPERATURE`（默认 0.2）、`PAPERFORGE_TRANS_MAX_RETRIES`（默认 4）、`PAPERFORGE_TRANS_RETRY_BACKOFF`（默认 1.0s）；429/5xx/网络错误指数退避并优先遵循 `Retry-After`；`finish_reason=length` 明确报错而不是静默截断。
 - 并发翻译批任务数：`PAPERFORGE_TRANS_WORKERS`（默认 4）。每完成一个任务即原子写入翻译缓存，失败/取消后可续跑。单个超长单元按 `PAPERFORGE_TRANS_MAX_UNIT_CHARS`（默认 6000）在段落/句读边界切分翻译后拼回，不切断公式占位符。
@@ -30,7 +30,7 @@ paperforge-trans doctor [--json]
 | 用途 | 变量 | 说明 |
 |---|---|---|
 | OpenAI 兼容翻译 | `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`） | 可选；本地 Ollama 留空 |
-| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_BASE_URL` / `PAPERFORGE_TRANS_MODEL` | 统一 API 地址与模型；`openai` 默认 `https://api.openai.com/v1` / `gpt-4o-mini` |
+| OpenAI 兼容翻译 | `PAPERFORGE_TRANS_BASE_URL` / `PAPERFORGE_TRANS_MODEL` | 统一 API 地址与模型；默认 `http://127.0.0.1:11434/v1` / `hy-mt2-translate:latest` |
 | Ollama 兼容别名 | `PAPERFORGE_TRANS_OLLAMA_URL` / `PAPERFORGE_TRANS_OLLAMA_MODEL` | 仅 `--provider ollama` 的回退，内部仍是 `/v1/chat/completions` |
 | 翻译可靠性 | `PAPERFORGE_TRANS_TIMEOUT` / `PAPERFORGE_TRANS_MAX_RETRIES` / `PAPERFORGE_TRANS_RETRY_BACKOFF` | 超时与重试参数 |
 | 翻译生成 | `PAPERFORGE_TRANS_MAX_TOKENS` / `PAPERFORGE_TRANS_TEMPERATURE` | 输出上限与采样温度 |
@@ -41,7 +41,7 @@ paperforge-trans doctor [--json]
 | MinerU 云端 OCR | `MINERU_API_PROTOCOL` | `auto`（默认）/ `v1` / `v4`；运行时可被 `api_protocol` 覆盖 |
 | 翻译切块 | `PAPERFORGE_TRANS_MAX_UNIT_CHARS` | 超长单块切分上限，默认 6000 |
 
-OCR provider 配置、认证与适配均由 PaperForge-ocr 负责；trans 只传 provider 名称和可选配置。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 本地/云端文件与页数限制依其版本/API 配额。细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR provider 配置、认证、状态与适配均由 PaperForge-ocr 负责（`providers --json` / `doctor --json` 是唯一机器可读状态接口）；trans 只透传 provider 名称和可选配置，不保存 OCR 凭证。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 本地/云端文件与页数限制依其版本/API 配额。细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
 - `--events` 时 stdout 每行一个 JSON 事件（GUI/宿主消费）。如 OCR 阶段实际运行，会先发 OCR 事件；复用 bundle 时跳过这些事件：
 
 ```json
@@ -122,18 +122,25 @@ let result = transform(&request, &mut |_event, _payload| {})?;
    - `frames` / `floats` 对应版面骨架，可直接在宿主预览中画出来源区域。
 4. 宿主只需持久化 `translated.pdf` 和 `translation.json`；缓存可放项目目录复用。
 
-最小适配示例（Python 宿主）：
+最小适配示例（Rust CLI 子进程，或直接使用 `PaperForge-sdk` 的 `trans.translate`）：
 
-```python
-import json, subprocess, sys
-proc = subprocess.run([
-    sys.executable, "-m", "paperforge_trans.cli", "translate",
-    str(pdf), "--output", str(out), "--ocr-provider", "paddleocr",
-    "--from", "en", "--to", "zh", "--provider", "openai", "--events",
-], capture_output=True, text=True)
-for line in proc.stdout.splitlines():
-    event = json.loads(line)   # 进度上报
-mapping = json.loads((out / "translation.json").read_text(encoding="utf-8"))
+```rust
+use paperforge_sdk::{PaperForgeClient, RunOptions, ToolRequest};
+
+let client = PaperForgeClient::new();
+let request = ToolRequest::trans_translate("paper.pdf", "out")
+    .option("source_lang", "en")
+    .option("target_lang", "zh")
+    .option("provider", "openai")
+    .option("ocr_provider", "paddleocr");
+let result = client.run(&request, RunOptions::new());
+```
+
+等价 CLI 调用：
+
+```sh
+paperforge-trans translate paper.pdf --output out \
+  --ocr-provider paddleocr --from en --to zh --provider openai --events
 ```
 
 ## 5. 性能契约

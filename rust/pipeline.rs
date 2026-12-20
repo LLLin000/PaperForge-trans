@@ -244,14 +244,21 @@ pub fn transform(
     if !pdf_path.is_file() {
         return Err(format!("PDF file not found: {}", pdf_path.display()));
     }
-    crate::ocr::ensure_pdf_header(&pdf_path)?;
+    crate::ocr::preflight_pdf(&pdf_path)?;
     fs::create_dir_all(&output_dir).map_err(|error| {
         format!(
             "failed to create output directory {}: {error}",
             output_dir.display()
         )
     })?;
-    let probe = output_dir.join(".paperforge-trans-write-test");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = output_dir.join(format!(
+        ".paperforge-trans-write-test-{}-{nanos}",
+        std::process::id()
+    ));
     fs::write(&probe, b"ok").map_err(|error| {
         format!(
             "Output directory is not writable: {} ({error})",
@@ -285,22 +292,22 @@ pub fn transform(
     }
 
     if !bundle_is_ready(&bundle_dir, None) {
-        let Some(provider_name) = request.ocr_provider.clone() else {
-            return Err(
-                "OCR bundle is missing; set TransformRequest.ocr_provider to parse the PDF."
-                    .to_string(),
-            );
-        };
         check_cancel(cancel)?;
+        let requested_provider = request.ocr_provider.clone();
         let mut start_payload = Map::new();
-        start_payload.insert("provider".into(), json!(provider_name));
+        start_payload.insert(
+            "provider".into(),
+            json!(requested_provider
+                .clone()
+                .unwrap_or_else(|| "auto".to_string())),
+        );
         start_payload.insert("bundle_dir".into(), json!(bundle_dir.to_string_lossy()));
         progress("ocr_start", start_payload);
         let started = Instant::now();
         let ocr_effect = ensure_bundle(
             &pdf_path,
             &bundle_dir,
-            &provider_name,
+            requested_provider.as_deref(),
             request.ocr_provider_config.as_ref(),
             &mut |event, payload| {
                 if event == "ocr_progress" {
@@ -316,10 +323,11 @@ pub fn transform(
                 error
             }
         })?;
+        let resolved_provider = ocr_effect.provider.clone();
         let effect = ocr_effect.to_json();
         let (duration_ms, effect) = recorder.finish("ocr", started, effect);
         let mut extra = Map::new();
-        extra.insert("provider".into(), json!(provider_name));
+        extra.insert("provider".into(), json!(resolved_provider));
         extra.insert(
             "pages".into(),
             effect.get("pages").cloned().unwrap_or(json!(0)),

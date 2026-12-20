@@ -1,5 +1,7 @@
 # PaperForge-trans benchmark results
 
+> **Historical snapshot notice:** The tables and metrics below are a historical **2026-12-18 Python 3.13 reference-implementation snapshot** run on 4 `PaddleOCR-VL-1.6` cache bundles (`../PaperForge-ocr/build/promo_cache/`). They do **not** reflect the current **Rust v0.1.4** engine (`rust/`) or `PaperForge-ocr v0.1.6`.
+
 Run date: 2026-12-18. Environment: Windows, Python 3.13, local Ollama
 `hy-mt2-translate:latest`; real bundles from
 `../PaperForge-ocr/build/promo_cache/`.

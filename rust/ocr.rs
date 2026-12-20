@@ -1,15 +1,18 @@
-//! Bridge to the PaperForge-ocr CLI for bundle generation.
+//! Bridge to the PaperForge-ocr CLI via `paperforge-sdk` for bundle generation.
 
+use paperforge_sdk::{
+    ClientConfig, Event, PaperForgeClient, RunOptions, RunResult, ToolCommand, ToolRequest,
+    EVENT_STATE_PROGRESS, STATUS_CANCELLED, STATUS_SUCCEEDED,
+};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CANCELLED: &str = "cancelled";
 
@@ -47,7 +50,8 @@ pub fn source_fingerprint(pdf_path: &Path) -> Result<Value, String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
-        let read = std::io::Read::read(&mut file, &mut buffer)
+        let read = file
+            .read(&mut buffer)
             .map_err(|error| format!("failed to read PDF {}: {error}", pdf_path.display()))?;
         if read == 0 {
             break;
@@ -106,11 +110,30 @@ fn ocr_binary_name() -> &'static str {
     }
 }
 
+fn explicit_ocr_bin() -> Option<PathBuf> {
+    std::env::var("PAPERFORGE_OCR_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Ordered PaperForge-ocr launch candidates shared by `translate` and `doctor`.
 ///
-/// The release archive places the frozen OCR CLI under `ocr/` beside the Rust
-/// binary; development installs use PATH or `python -m paperforge_ocr.cli`.
+/// When `PAPERFORGE_OCR_BIN` is explicitly set and non-empty, it is returned
+/// as the sole candidate so misconfigured overrides fail fast instead of
+/// silently falling through to another installation.
+///
+/// Otherwise the release archive places the frozen OCR CLI under `ocr/` beside
+/// the Rust binary; development installs use PATH or `python -m paperforge_ocr.cli`.
 pub fn ocr_program_candidates() -> Vec<OcrProgram> {
+    if let Some(binary) = explicit_ocr_bin() {
+        return vec![OcrProgram {
+            program: binary,
+            prefix_args: Vec::new(),
+        }];
+    }
+
     let mut programs: Vec<OcrProgram> = Vec::new();
     let mut push = |program: PathBuf, prefix_args: Vec<String>| {
         if !program.as_os_str().is_empty()
@@ -125,12 +148,6 @@ pub fn ocr_program_candidates() -> Vec<OcrProgram> {
         }
     };
 
-    if let Ok(binary) = std::env::var("PAPERFORGE_OCR_BIN") {
-        let trimmed = binary.trim();
-        if !trimmed.is_empty() {
-            push(PathBuf::from(trimmed), Vec::new());
-        }
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(directory) = exe.parent() {
             let binary_name = ocr_binary_name();
@@ -165,64 +182,165 @@ pub fn ocr_program_candidates() -> Vec<OcrProgram> {
     programs
 }
 
-/// Probe the first available OCR runtime; used by `doctor`.
-pub fn probe_ocr_version() -> Option<String> {
-    for candidate in ocr_program_candidates() {
-        let Ok(output) = Command::new(&candidate.program)
-            .args(&candidate.prefix_args)
-            .arg("--version")
-            .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Some(if text.is_empty() {
-            "ok".to_string()
-        } else {
-            text
-        });
-    }
-    None
+fn client_for_candidate(candidate: &OcrProgram) -> PaperForgeClient {
+    let command = ToolCommand::new(&candidate.program).with_args(candidate.prefix_args.clone());
+    PaperForgeClient::with_config(ClientConfig::new().with_ocr_command(command))
 }
 
-fn make_command(
-    program: &OcrProgram,
-    pdf_path: &Path,
-    bundle_dir: &Path,
-    provider: &str,
-    provider_config: Option<&Map<String, Value>>,
-) -> Command {
-    let mut command = Command::new(&program.program);
-    command.args(&program.prefix_args);
-    command.arg("parse").arg(pdf_path);
-    command.arg("--bundle").arg(bundle_dir);
-    command.arg("--pdf").arg(pdf_path);
-    command.arg("--provider").arg(provider);
-    if let Some(config) = provider_config {
-        if !config.is_empty() {
-            if let Ok(serialized) = serde_json::to_string(config) {
-                command.arg("--provider-config").arg(serialized);
+fn resolve_ocr_client() -> Result<PaperForgeClient, String> {
+    if let Some(binary) = explicit_ocr_bin() {
+        let candidate = OcrProgram {
+            program: binary.clone(),
+            prefix_args: Vec::new(),
+        };
+        let client = client_for_candidate(&candidate);
+        match client.capability("ocr") {
+            Some(cap) if cap.available => return Ok(client),
+            Some(cap) => {
+                let reason = cap
+                    .details
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("executable probe failed");
+                return Err(format!(
+                    "PAPERFORGE_OCR_BIN ({}) is not usable: {reason}",
+                    binary.display()
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "PAPERFORGE_OCR_BIN ({}) is not usable: OCR capability unavailable",
+                    binary.display()
+                ));
             }
         }
     }
-    command.arg("--arbiter").arg("hybrid");
-    command.arg("--pdf-backend").arg("pdfium");
-    command.arg("--progress");
-    command.arg("--json");
-    command
+
+    let mut last_reason = String::new();
+    for candidate in ocr_program_candidates() {
+        let client = client_for_candidate(&candidate);
+        if let Some(cap) = client.capability("ocr") {
+            if cap.available {
+                return Ok(client);
+            }
+            if let Some(reason) = cap.details.get("reason").and_then(Value::as_str) {
+                last_reason = reason.to_string();
+            }
+        }
+    }
+    if last_reason.is_empty() {
+        Err(
+            "PaperForge-ocr CLI not available (install the CLI or set PAPERFORGE_OCR_BIN)"
+                .to_string(),
+        )
+    } else {
+        Err(format!(
+            "PaperForge-ocr CLI not available (install the CLI or set PAPERFORGE_OCR_BIN): {last_reason}"
+        ))
+    }
+}
+
+fn format_sdk_error(result: &RunResult) -> String {
+    match &result.error {
+        Some(error) => error.message.clone(),
+        None => format!("operation failed with status `{}`", result.status),
+    }
+}
+
+fn consistency_error_summary(result: &RunResult) -> String {
+    let items = result
+        .metadata
+        .get("consistency_errors")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            result
+                .error
+                .as_ref()
+                .and_then(|err| err.details.get("consistency_errors"))
+                .and_then(Value::as_array)
+        });
+    items
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default()
+}
+
+fn unique_temp_path(target: &Path, suffix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("trans_source.json");
+    target.with_file_name(format!(
+        "{file_name}.{}.{}.{suffix}",
+        std::process::id(),
+        nanos
+    ))
+}
+
+/// Ask the OCR CLI for its unified provider-status snapshot via `ocr.providers`.
+/// Returns the `providers` JSON array `[...]` to match Python `doctor --json`.
+pub fn ocr_provider_statuses() -> Result<Value, String> {
+    let client = resolve_ocr_client()?;
+    let result = client.run(&ToolRequest::new("ocr.providers"), RunOptions::new());
+    if !result.is_ok() {
+        return Err(format_sdk_error(&result));
+    }
+    match result.metadata.get("providers") {
+        Some(Value::Array(items)) => Ok(Value::Array(items.clone())),
+        _ => Err("ocr.providers response missing `providers` JSON array".to_string()),
+    }
+}
+
+/// Probe the first available OCR runtime via `paperforge-sdk`; used by `doctor`.
+pub fn probe_ocr_version() -> Option<String> {
+    let client = resolve_ocr_client().ok()?;
+    let cap = client.capability("ocr")?;
+    if !cap.available {
+        return None;
+    }
+    let version = cap.tool_version.trim();
+    Some(if version.is_empty() {
+        "ok".to_string()
+    } else {
+        version.to_string()
+    })
+}
+
+fn forward_progress_event(event: &Event, progress: &mut dyn FnMut(&str, Map<String, Value>)) {
+    if event.state != EVENT_STATE_PROGRESS {
+        return;
+    }
+    let event_name = event
+        .payload
+        .get("legacy_event")
+        .and_then(Value::as_str)
+        .unwrap_or("ocr_progress");
+    let mut payload = Map::new();
+    for (key, item) in &event.payload {
+        if key != "event" && key != "legacy_event" {
+            payload.insert(key.clone(), item.clone());
+        }
+    }
+    progress(event_name, payload);
 }
 
 pub fn ensure_bundle(
     pdf_path: &Path,
     bundle_dir: &Path,
-    provider: &str,
+    provider: Option<&str>,
     provider_config: Option<&Map<String, Value>>,
     progress: &mut dyn FnMut(&str, Map<String, Value>),
     cancel: Option<&AtomicBool>,
 ) -> Result<OcrEffect, String> {
+    check_cancel(cancel)?;
     fs::create_dir_all(bundle_dir).map_err(|error| {
         format!(
             "failed to create bundle dir {}: {error}",
@@ -230,175 +348,84 @@ pub fn ensure_bundle(
         )
     })?;
 
-    let attempts: Vec<Command> = ocr_program_candidates()
-        .iter()
-        .map(|program| make_command(program, pdf_path, bundle_dir, provider, provider_config))
-        .collect();
-
-    let mut child = None;
-    let mut spawn_error = String::new();
-    for mut command in attempts {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        match command.spawn() {
-            Ok(process) => {
-                child = Some(process);
-                break;
-            }
-            Err(error) => {
-                spawn_error = error.to_string();
-            }
+    let client = resolve_ocr_client()?;
+    let mut request = ToolRequest::ocr_parse(pdf_path, bundle_dir)
+        .option("arbiter_mode", "hybrid")
+        .option("pdf_backend", "pdfium")
+        .option("pdf_path", pdf_path.to_string_lossy().into_owned());
+    if let Some(provider) = provider.filter(|value| !value.trim().is_empty()) {
+        request = request.option("provider", provider.trim());
+    }
+    if let Some(config) = provider_config {
+        if !config.is_empty() {
+            request = request.option("provider_config", Value::Object(config.clone()));
         }
     }
-    let mut child = child.ok_or_else(|| {
-        format!(
-            "failed to launch PaperForge-ocr (install the CLI or set PAPERFORGE_OCR_BIN): {spawn_error}"
-        )
-    })?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture PaperForge-ocr stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture PaperForge-ocr stderr".to_string())?;
-    let (line_tx, line_rx) = mpsc::channel::<String>();
-    let stdout_thread = thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if line_tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let stderr_thread = thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        let mut text = String::new();
-        for line in reader.lines().map_while(Result::ok) {
-            text.push_str(&line);
-            text.push('\n');
-        }
-        text
-    });
-
-    let mut json_lines: Vec<String> = Vec::new();
-    let mut cancelled = false;
-    let mut status = None;
-    loop {
-        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            cancelled = true;
-            let _ = child.kill();
-            break;
-        }
-        match line_rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(line) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(event) = value.get("event").and_then(Value::as_str) {
-                        if event == "ocr_progress" {
-                            let mut payload = Map::new();
-                            if let Some(object) = value.as_object() {
-                                for (key, item) in object {
-                                    if key != "event" {
-                                        payload.insert(key.clone(), item.clone());
-                                    }
-                                }
-                            }
-                            progress(event, payload);
-                        }
-                        continue;
+    let result = if let Some(flag) = cancel {
+        let mirror = Arc::new(AtomicBool::new(flag.load(Ordering::SeqCst)));
+        let done = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let mirror_watch = mirror.clone();
+            let done_watch = done.clone();
+            scope.spawn(move || {
+                while !done_watch.load(Ordering::Relaxed) {
+                    if flag.load(Ordering::SeqCst) {
+                        mirror_watch.store(true, Ordering::SeqCst);
+                        break;
                     }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                json_lines.push(line);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(Some(exit_status)) = child.try_wait() {
-                    status = Some(exit_status);
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    if cancelled {
-        let _ = child.wait();
-        let _ = stdout_thread.join();
-        let _ = stderr_thread.join();
-        invalidate(bundle_dir);
-        return Err(CANCELLED.to_string());
-    }
-    let exit_status = if let Some(status) = status {
-        status
+            });
+            let mut on_event = |event: &Event| forward_progress_event(event, progress);
+            let options = RunOptions::new().cancel(mirror).on_event(&mut on_event);
+            let res = client.run(&request, options);
+            done.store(true, Ordering::Relaxed);
+            res
+        })
     } else {
-        child
-            .wait()
-            .map_err(|error| format!("failed to wait for PaperForge-ocr: {error}"))?
+        let mut on_event = |event: &Event| forward_progress_event(event, progress);
+        let options = RunOptions::new().on_event(&mut on_event);
+        client.run(&request, options)
     };
-    let _ = stdout_thread.join();
-    let stderr_text = stderr_thread.join().unwrap_or_default();
 
-    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+    if result.status == STATUS_CANCELLED
+        || result
+            .error
+            .as_ref()
+            .is_some_and(|error| error.code == "cancelled")
+        || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+    {
         invalidate(bundle_dir);
         return Err(CANCELLED.to_string());
     }
-    if !exit_status.success() {
-        invalidate(bundle_dir);
-        let detail = stderr_text.trim();
-        let detail = if detail.is_empty() {
-            json_lines.join("\n")
-        } else {
-            detail.to_string()
-        };
-        return Err(format!(
-            "PaperForge-ocr failed to parse {} (exit {}): {}",
-            pdf_path.display(),
-            exit_status.code().unwrap_or(-1),
-            detail.trim()
-        ));
-    }
 
-    let summary_text: String = json_lines
-        .iter()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let summary: Value = serde_json::from_str(&summary_text).map_err(|error| {
-        let detail = stderr_text.trim();
-        format!(
-            "PaperForge-ocr did not emit a readable JSON summary: {error}{}",
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(" ({detail})")
-            }
-        )
-    })?;
-    let consistency_passed = summary
+    let consistency_passed = result
+        .metadata
         .get("consistency_passed")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    if !consistency_passed {
-        let errors = summary
-            .get("consistency_errors")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default();
+    let verification_failed = result
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "verification_failed");
+    if !consistency_passed || verification_failed {
+        let errors = consistency_error_summary(&result);
         invalidate(bundle_dir);
         return Err(format!(
             "PaperForge-ocr produced an inconsistent bundle: {errors}"
         ));
     }
+
+    if result.status != STATUS_SUCCEEDED {
+        invalidate(bundle_dir);
+        return Err(format!(
+            "PaperForge-ocr failed to parse {}: {}",
+            pdf_path.display(),
+            format_sdk_error(&result)
+        ));
+    }
+
     let resolved = bundle_dir.join("derived").join("resolved_document.json");
     if !resolved.is_file() {
         invalidate(bundle_dir);
@@ -407,25 +434,39 @@ pub fn ensure_bundle(
             resolved.display()
         ));
     }
+
     let fingerprint = source_fingerprint(pdf_path)?;
     let metadata_path = bundle_dir.join("trans_source.json");
-    let temp = metadata_path.with_extension("json.tmp");
-    fs::write(
-        &temp,
-        serde_json::to_string_pretty(&fingerprint).unwrap_or_else(|_| fingerprint.to_string()),
-    )
-    .map_err(|error| format!("failed to write {}: {error}", temp.display()))?;
-    let _ = fs::rename(&temp, &metadata_path);
+    let temp = unique_temp_path(&metadata_path, "tmp");
+    let payload =
+        serde_json::to_string_pretty(&fingerprint).unwrap_or_else(|_| fingerprint.to_string());
+    fs::write(&temp, payload)
+        .map_err(|error| format!("failed to write {}: {error}", temp.display()))?;
+    if let Err(error) = fs::rename(&temp, &metadata_path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "failed to save {}: {error}",
+            metadata_path.display()
+        ));
+    }
 
     let count = |key: &str| {
-        summary
+        result
+            .metadata
             .get(key)
             .and_then(Value::as_u64)
             .map(|value| value as usize)
             .unwrap_or(0)
     };
+    let resolved_provider = result
+        .metadata
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| provider.map(ToString::to_string))
+        .unwrap_or_else(|| "paperforge-ocr".to_string());
     Ok(OcrEffect {
-        provider: provider.to_string(),
+        provider: resolved_provider,
         bundle_dir: bundle_dir.to_path_buf(),
         pages: count("page_count"),
         blocks: count("block_count"),
@@ -439,12 +480,60 @@ pub fn ensure_pdf_header(pdf_path: &Path) -> Result<(), String> {
     let mut file = fs::File::open(pdf_path)
         .map_err(|error| format!("PDF file not found: {} ({error})", pdf_path.display()))?;
     let mut header = [0u8; 5];
-    use std::io::Read;
     file.read_exact(&mut header)
         .map_err(|_| format!("Input is not a readable PDF: {}", pdf_path.display()))?;
     if &header != b"%PDF-" {
         return Err(format!(
             "Input is not a readable PDF: {}",
+            pdf_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn is_encryption_error(error: &lopdf::Error) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("encrypt") || lower.contains("decrypt") || lower.contains("password")
+}
+
+/// Fast PDF preflight checking the `%PDF-` header and rejecting unreadable or
+/// password-protected PDFs before invoking OCR or translation providers.
+pub fn preflight_pdf(pdf_path: &Path) -> Result<(), String> {
+    ensure_pdf_header(pdf_path)?;
+    let bytes = fs::read(pdf_path)
+        .map_err(|_| format!("Input is not a readable PDF: {}", pdf_path.display()))?;
+    let mut doc = match lopdf::Document::load_mem(&bytes) {
+        Ok(doc) => doc,
+        Err(first_err) if is_encryption_error(&first_err) => {
+            match lopdf::Document::load_mem_with_options(
+                &bytes,
+                lopdf::LoadOptions::with_password(""),
+            ) {
+                Ok(doc) => doc,
+                Err(second_err) if is_encryption_error(&second_err) => {
+                    return Err(format!(
+                        "encrypted PDF requires a password: {}",
+                        pdf_path.display()
+                    ));
+                }
+                Err(second_err) => {
+                    return Err(format!(
+                        "Input is not a readable PDF: {} ({second_err})",
+                        pdf_path.display()
+                    ));
+                }
+            }
+        }
+        Err(first_err) => {
+            return Err(format!(
+                "Input is not a readable PDF: {} ({first_err})",
+                pdf_path.display()
+            ));
+        }
+    };
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Err(format!(
+            "encrypted PDF requires a password: {}",
             pdf_path.display()
         ));
     }

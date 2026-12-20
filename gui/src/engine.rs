@@ -2,360 +2,426 @@ use crate::{
     model::{LogEntry, UiEvent},
     settings::{AppSettings, Provider},
 };
+use paperforge_sdk::{
+    ClientConfig, Event, PaperForgeClient, RunOptions, ToolCommand, ToolRequest,
+    EVENT_STATE_CANCELLED, EVENT_STATE_DONE, EVENT_STATE_FAILED, EVENT_STATE_PROGRESS,
+    EVENT_STATE_STARTED, STATUS_CANCELLED, STATUS_SUCCEEDED,
+};
+use serde_json::{Map, Value};
 use std::{
-    ffi::{OsStr, OsString},
-    io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    cell::Cell,
+    ffi::OsStr,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread,
-    time::Duration,
 };
 
 pub struct Runner {
     pub events: Receiver<UiEvent>,
     cancel: Sender<()>,
 }
+
 impl Runner {
     pub fn start(settings: &AppSettings) -> std::io::Result<Self> {
         let executable = std::env::current_exe()?;
-        let (program, args) = cli_invocation(
+        let command = locate_cli_command(
             &executable,
-            settings,
+            std::env::var_os("PAPERFORGE_TRANS_BIN").as_deref(),
             std::env::var_os("PAPERFORGE_TRANS_CLI").as_deref(),
             std::env::var_os("PAPERFORGE_TRANS_PYTHON").as_deref(),
         );
-        let mut command = Command::new(program);
-        command.args(args).env("PYTHONUTF8", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUNBUFFERED", "1");
-        set_font_dir(&mut command, &executable);
-        apply_env(&mut command, settings);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let mut child = command.spawn()?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        let request = build_request(settings);
         let (tx, events) = mpsc::channel();
         let (cancel_tx, cancel_rx) = mpsc::channel();
-        if let Some(out) = stdout {
-            let tx = tx.clone();
-            thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    let event = parse_stdout_line(&line);
-                    let _ = tx.send(event);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_watch = Arc::clone(&cancel_flag);
+        thread::spawn(move || {
+            if cancel_rx.recv().is_ok() {
+                cancel_watch.store(true, Ordering::Relaxed);
+            }
+        });
+
+        thread::spawn(move || {
+            let client =
+                PaperForgeClient::with_config(ClientConfig::new().with_trans_command(command));
+            let cancelled_emitted = Cell::new(false);
+            let tx_events = tx.clone();
+            let mut on_event = |event: &Event| {
+                if let Some(ui_event) = map_sdk_event(event) {
+                    if matches!(ui_event, UiEvent::Cancelled) {
+                        cancelled_emitted.set(true);
+                    }
+                    let _ = tx_events.send(ui_event);
                 }
-            });
-        }
-        if let Some(err) = stderr {
-            let tx = tx.clone();
-            thread::spawn(move || {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    let lower = line.to_lowercase();
-                    let _ = tx.send(UiEvent::Log(LogEntry {
-                        text: line.clone(),
-                        stderr: true,
-                        error: lower.contains("error") || lower.contains("traceback"),
-                    }));
-                }
-            });
-        }
-        thread::spawn(move || supervise(&mut child, stdin, cancel_rx, tx));
+            };
+            let result = client.run(
+                &request,
+                RunOptions::new()
+                    .on_event(&mut on_event)
+                    .cancel(cancel_flag),
+            );
+            let _ = on_event;
+            for warning in &result.warnings {
+                let _ = tx.send(UiEvent::Log(LogEntry {
+                    text: warning.clone(),
+                    stderr: true,
+                    error: false,
+                }));
+            }
+            if let Some(error) = &result.error {
+                let _ = tx.send(UiEvent::Log(LogEntry {
+                    text: error.message.clone(),
+                    stderr: true,
+                    error: true,
+                }));
+            }
+            let code = terminal_exit_code(&result.status);
+            if result.status == STATUS_CANCELLED && !cancelled_emitted.get() {
+                let _ = tx.send(UiEvent::Cancelled);
+            }
+            let _ = tx.send(UiEvent::Exited(code));
+        });
+
         Ok(Self {
             events,
             cancel: cancel_tx,
         })
     }
+
     pub fn cancel_handle(&self) -> Sender<()> {
         self.cancel.clone()
     }
 }
 
-fn cli_invocation(
+fn locate_cli_command(
     current_exe: &Path,
-    settings: &AppSettings,
+    bin_override: Option<&OsStr>,
     cli_override: Option<&OsStr>,
     python_override: Option<&OsStr>,
-) -> (OsString, Vec<String>) {
-    let mut args = build_args(settings);
-    args.drain(..2);
-    if let Some(cli) = cli_override.filter(|value| !value.is_empty()) {
-        return (cli.to_owned(), args);
-    }
-    let name = if cfg!(windows) {
-        "paperforge-trans-cli.exe"
-    } else {
-        "paperforge-trans-cli"
-    };
-    let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
-    for candidate in [parent.join(name), parent.join("paperforge-trans-cli").join(name)] {
-        if candidate.is_file() {
-            return (candidate.into_os_string(), args);
+) -> ToolCommand {
+    for override_val in [bin_override, cli_override] {
+        if let Some(value) = override_val.filter(|value| !value.is_empty()) {
+            return ToolCommand::new(value);
         }
     }
-    let python = python_override.unwrap_or_else(|| OsStr::new("python"));
-    args.splice(0..0, ["-m".to_owned(), "paperforge_trans.cli".to_owned()]);
-    (python.to_owned(), args)
-}
-
-fn set_font_dir(command: &mut Command, current_exe: &Path) {
-    if std::env::var_os("PAPERFORGE_TRANS_FONT_DIR").is_some() {
-        return;
-    }
     let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
-    let adjacent = parent.join("fonts");
-    let app_resources = parent.parent().unwrap_or(parent).join("Resources").join("fonts");
-    let cli_name = if cfg!(windows) {
+    let trans_name = if cfg!(windows) {
+        "paperforge-trans.exe"
+    } else {
+        "paperforge-trans"
+    };
+    let legacy_name = if cfg!(windows) {
         "paperforge-trans-cli.exe"
     } else {
         "paperforge-trans-cli"
     };
-    let bundled_cli_fonts = parent.join(cli_name).join("fonts");
-    let path = [adjacent, app_resources, bundled_cli_fonts]
-        .into_iter()
-        .find(|path| path.is_dir());
-    if let Some(path) = path {
-        command.env("PAPERFORGE_TRANS_FONT_DIR", path);
-    }
-}
-
-
-pub fn build_args(s: &AppSettings) -> Vec<String> {
-    let mut a = vec![
-        "-m".into(),
-        "paperforge_trans.cli".into(),
-        "translate".into(),
-        s.pdf.trim().into(),
-        "--output".into(),
-        s.output.trim().into(),
-        "--from".into(),
-        s.source_lang.trim().into(),
-        "--to".into(),
-        s.target_lang.trim().into(),
-        "--provider".into(),
-        s.provider.as_str().into(),
-        "--ocr-provider".into(),
-        s.ocr_provider.clone(),
-        "--events".into(),
-        "--cancel-stdin".into(),
-    ];
-    for (flag, value) in [
-        ("--font", &s.font),
-        ("--glossary", &s.glossary),
-        ("--preview-pages", &s.preview_pages),
+    for candidate in [
+        parent.join(trans_name),
+        parent.join(legacy_name),
+        parent.join("paperforge-trans-cli").join(legacy_name),
     ] {
-        if !value.trim().is_empty() {
-            a.extend([flag.into(), value.trim().into()]);
+        if candidate.is_file() {
+            return ToolCommand::new(candidate);
         }
     }
-    if s.layout_only {
-        a.push("--layout-only".into());
-    }
-    if s.no_preview {
-        a.push("--no-preview".into());
-    }
-    a
+    let python = python_override
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsStr::new("python"));
+    ToolCommand::new(python).with_args(["-m", "paperforge_trans.cli"])
 }
-fn apply_env(command: &mut Command, s: &AppSettings) {
-    command.env("PAPERFORGE_TRANS_WORKERS", s.workers.max(1).to_string());
-    if !s.ocr_token.is_empty() {
-        match s.ocr_provider.as_str() {
-            "paddleocr" => {
-                command
-                    .env("PADDLEOCR_ACCESS_TOKEN", &s.ocr_token)
-                    .env("PADDLEOCR_API_TOKEN", &s.ocr_token);
-            }
-            "mineru-api" => {
-                command.env("MINERU_API_KEY", &s.ocr_token);
-            }
-            _ => {}
+
+pub fn build_request(s: &AppSettings) -> ToolRequest {
+    let mut request = ToolRequest::trans_translate(s.pdf.trim(), s.output.trim())
+        .option("provider", s.provider.as_str())
+        .option("layout_only", s.layout_only)
+        .option("preview", !s.no_preview);
+    if !s.source_lang.trim().is_empty() {
+        request = request.option("source_lang", s.source_lang.trim());
+    }
+    if !s.target_lang.trim().is_empty() {
+        request = request.option("target_lang", s.target_lang.trim());
+    }
+    if !s.ocr_provider.trim().is_empty() {
+        request = request.option("ocr_provider", s.ocr_provider.trim());
+    }
+    if s.provider == Provider::Openai {
+        if !s.base_url.trim().is_empty() {
+            request = request.option("base_url", s.base_url.trim());
+        }
+        if !s.model.trim().is_empty() {
+            request = request.option("model", s.model.trim());
+        }
+        if !s.api_key.is_empty() {
+            request = request.option("api_key", s.api_key.as_str());
         }
     }
-    match s.provider {
-        Provider::Openai => {
-            command
-                .env("PAPERFORGE_TRANS_BASE_URL", &s.base_url)
-                .env("PAPERFORGE_TRANS_MODEL", &s.model);
-            if !s.api_key.is_empty() {
-                command
-                    .env("PAPERFORGE_TRANS_API_KEY", &s.api_key)
-                    .env("OPENAI_API_KEY", &s.api_key);
-            }
+    for (key, value) in [
+        ("font_path", s.font.trim()),
+        ("glossary", s.glossary.trim()),
+        ("preview_pages", s.preview_pages.trim()),
+    ] {
+        if !value.is_empty() {
+            request = request.option(key, value);
         }
-        Provider::Mock => {}
+    }
+    request
+}
+
+fn legacy_event_name(stage: &str, state: &str) -> Option<&'static str> {
+    match (stage, state) {
+        ("ocr", EVENT_STATE_STARTED) => Some("ocr_start"),
+        ("ocr", EVENT_STATE_PROGRESS) => Some("ocr_progress"),
+        ("ocr", EVENT_STATE_DONE) => Some("ocr_done"),
+        ("layout", EVENT_STATE_DONE) => Some("layout_done"),
+        ("translate", EVENT_STATE_STARTED) => Some("translate_start"),
+        ("translate", EVENT_STATE_PROGRESS) => Some("translate_progress"),
+        ("translate", EVENT_STATE_DONE) => Some("translated"),
+        ("typeset", EVENT_STATE_DONE) => Some("typeset_done"),
+        ("compose", EVENT_STATE_DONE) => Some("composed"),
+        ("preview", EVENT_STATE_DONE) => Some("previews_done"),
+        ("artifacts", EVENT_STATE_DONE) => Some("artifacts_written"),
+        _ => None,
     }
 }
-pub fn parse_stdout_line(line: &str) -> UiEvent {
-    match serde_json::from_str::<serde_json::Value>(line) {
-        Ok(value) if value.get("event").and_then(|e| e.as_str()) == Some("cancelled") => {
-            UiEvent::Cancelled
-        }
-        Ok(value) if value.get("event").and_then(|e| e.as_str()).is_some() => {
-            UiEvent::Progress(value)
-        }
-        _ => {
-            let lower = line.to_lowercase();
-            UiEvent::Log(LogEntry {
-                text: line.to_owned(),
-                stderr: false,
-                error: lower.contains("error") || lower.contains("traceback"),
-            })
-        }
-    }
-}
-fn supervise(
-    child: &mut Child,
-    mut stdin: Option<ChildStdin>,
-    cancel: Receiver<()>,
-    tx: Sender<UiEvent>,
-) {
-    loop {
-        if cancel.recv_timeout(Duration::from_millis(80)).is_ok() {
-            if let Some(input) = stdin.as_mut() {
-                let _ = input.write_all(b"cancel\n").and_then(|_| input.flush());
+
+pub fn map_sdk_event(event: &Event) -> Option<UiEvent> {
+    match event.state.as_str() {
+        EVENT_STATE_CANCELLED => Some(UiEvent::Cancelled),
+        EVENT_STATE_FAILED => {
+            if event.stage == "run" {
+                return None;
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(6);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        let _ = tx.send(UiEvent::Cancelled);
-                        return;
-                    }
-                    Ok(None) if std::time::Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(80));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = tx.send(UiEvent::Cancelled);
-                        return;
+            let message = event
+                .payload
+                .get("error")
+                .and_then(|err| err.get("message"))
+                .and_then(Value::as_str)
+                .or_else(|| event.payload.get("message").and_then(Value::as_str))
+                .unwrap_or("运行失败");
+            Some(UiEvent::Log(LogEntry {
+                text: message.to_owned(),
+                stderr: true,
+                error: true,
+            }))
+        }
+        EVENT_STATE_STARTED | EVENT_STATE_PROGRESS | EVENT_STATE_DONE => {
+            if event.stage == "run" {
+                return None;
+            }
+            let mut map: Map<String, Value> = event.payload.clone();
+            if map.get("event").and_then(Value::as_str).is_none() {
+                if let Some(legacy) = map
+                    .get("legacy_event")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    map.insert("event".to_owned(), Value::String(legacy));
+                } else if !map.contains_key("operation") {
+                    if let Some(name) = legacy_event_name(&event.stage, &event.state) {
+                        map.insert("event".to_owned(), Value::String(name.to_owned()));
                     }
                 }
             }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let _ = tx.send(UiEvent::Exited(status.code().unwrap_or(-1)));
-                return;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = tx.send(UiEvent::Log(LogEntry {
-                    text: format!("无法读取引擎状态：{e}"),
-                    stderr: true,
-                    error: true,
-                }));
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = tx.send(UiEvent::Exited(-1));
-                return;
+            if map.get("event").and_then(Value::as_str).is_some() {
+                Some(UiEvent::Progress(Value::Object(map)))
+            } else {
+                None
             }
         }
+        _ => None,
+    }
+}
+
+fn terminal_exit_code(status: &str) -> i32 {
+    if status == STATUS_SUCCEEDED {
+        0
+    } else if status == STATUS_CANCELLED {
+        130
+    } else {
+        1
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paperforge_sdk::PROTOCOL_VERSION;
+
+    fn sample_event(stage: &str, state: &str, payload: Value) -> Event {
+        Event {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            tool: "trans".to_owned(),
+            job_id: "job-1".to_owned(),
+            seq: 1,
+            timestamp: "2026-12-20T00:00:00Z".to_owned(),
+            stage: stage.to_owned(),
+            state: state.to_owned(),
+            payload: payload.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
     #[test]
-    fn cli_override_is_used_directly_and_bundle_is_found() {
+    fn cli_override_precedence_and_bundle_discovery() {
         let dir = std::env::temp_dir().join(format!("pft-cli-{}", std::process::id()));
         let bundle = dir.join("paperforge-trans-cli");
         std::fs::create_dir_all(&bundle).unwrap();
-        let bundled_cli = bundle.join(if cfg!(windows) { "paperforge-trans-cli.exe" } else { "paperforge-trans-cli" });
+        let legacy_name = if cfg!(windows) {
+            "paperforge-trans-cli.exe"
+        } else {
+            "paperforge-trans-cli"
+        };
+        let bundled_cli = bundle.join(legacy_name);
         std::fs::write(&bundled_cli, []).unwrap();
-        let executable = dir.join("paperforge-trans");
-        let mut settings = AppSettings::default();
-        settings.pdf = "paper.pdf".into();
-        let (program, args) = cli_invocation(&executable, &settings, None, None);
-        assert_eq!(PathBuf::from(program), bundled_cli);
-        assert!(args.contains(&"paper.pdf".to_owned()));
+
+        let executable = dir.join("paperforge-trans-gui");
+        let found = locate_cli_command(&executable, None, None, None);
+        assert_eq!(found.program, bundled_cli);
+        assert!(found.args.is_empty());
+
+        let sibling = dir.join(if cfg!(windows) {
+            "paperforge-trans.exe"
+        } else {
+            "paperforge-trans"
+        });
+        std::fs::write(&sibling, []).unwrap();
+        let found_sibling = locate_cli_command(&executable, None, None, None);
+        assert_eq!(found_sibling.program, sibling);
+
+        let override_bin = locate_cli_command(
+            &executable,
+            Some(OsStr::new("bin-cli")),
+            Some(OsStr::new("legacy-cli")),
+            None,
+        );
+        assert_eq!(override_bin.program, Path::new("bin-cli"));
+
+        let override_cli =
+            locate_cli_command(&executable, None, Some(OsStr::new("legacy-cli")), None);
+        assert_eq!(override_cli.program, Path::new("legacy-cli"));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn explicit_cli_override_wins() {
-        let (program, args) = cli_invocation(
-            Path::new("unused"),
-            &AppSettings::default(),
-            Some(OsStr::new("custom-cli")),
+    fn python_fallback_is_used_when_no_binary_exists() {
+        let dir = std::env::temp_dir().join(format!("pft-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cmd = locate_cli_command(
+            &dir.join("paperforge-trans-gui"),
             None,
+            None,
+            Some(OsStr::new("python3")),
         );
-        assert_eq!(program, OsStr::new("custom-cli"));
-        assert!(!args.starts_with(&["-m".into(), "paperforge_trans.cli".into()]));
+        assert_eq!(cmd.program, Path::new("python3"));
+        assert_eq!(cmd.args, vec!["-m", "paperforge_trans.cli"]);
     }
 
     #[test]
-    fn translation_api_is_passed_without_requiring_a_key() {
+    fn build_request_maps_options_without_ocr_token() {
         let mut s = AppSettings::default();
+        s.pdf = " p.pdf ".into();
+        s.output = " out ".into();
         s.provider = Provider::Openai;
-        s.api_key.clear();
-        let mut command = Command::new("python");
-        apply_env(&mut command, &s);
-        let env: std::collections::HashMap<_, _> = command.get_envs().collect();
-        assert_eq!(env.get(std::ffi::OsStr::new("PAPERFORGE_TRANS_BASE_URL")).unwrap().unwrap(), "http://127.0.0.1:11434/v1");
-        assert_eq!(env.get(std::ffi::OsStr::new("PAPERFORGE_TRANS_MODEL")).unwrap().unwrap(), "hy-mt2-translate:latest");
-        assert!(!env.contains_key(std::ffi::OsStr::new("PAPERFORGE_TRANS_API_KEY")));
-    }
-
-    #[test]
-    fn arguments_and_jsonl_are_built() {
-        let mut s = AppSettings::default();
-        s.pdf = "p.pdf".into();
-        s.output = "out".into();
+        s.api_key = "sk-test".into();
+        s.ocr_token = "should-not-leak".into();
+        s.ocr_provider = "paddleocr".into();
+        s.font = "custom.ttf".into();
+        s.glossary = "glossary.json".into();
         s.preview_pages = "1,2".into();
         s.layout_only = true;
-        let a = build_args(&s);
-        assert!(a.windows(2).any(|x| x == ["--preview-pages", "1,2"]));
-        assert!(a.contains(&"--events".into()));
-        assert!(a.contains(&"--cancel-stdin".into()));
-        assert!(a.windows(2).any(|x| x == ["--ocr-provider", "paddleocr"]));
-        assert!(!a.contains(&"--bundle".into()));
-        assert!(a.contains(&"--layout-only".into()));
-        assert!(matches!(
-            parse_stdout_line(r#"{"event":"translated","units":2}"#),
-            UiEvent::Progress(_)
-        ));
-        assert!(matches!(
-            parse_stdout_line(r#"{"event":"cancelled"}"#),
-            UiEvent::Cancelled
-        ));
-        assert!(matches!(
-            parse_stdout_line("ordinary output"),
-            UiEvent::Log(_)
-        ));
+        s.no_preview = true;
+
+        let req = build_request(&s);
+        assert_eq!(req.operation, "trans.translate");
+        assert_eq!(req.input.get("path").and_then(Value::as_str), Some("p.pdf"));
+        assert_eq!(req.output_dir.as_deref(), Some(Path::new("out")));
+        assert_eq!(
+            req.options.get("provider").and_then(Value::as_str),
+            Some("openai")
+        );
+        assert_eq!(
+            req.options.get("base_url").and_then(Value::as_str),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            req.options.get("model").and_then(Value::as_str),
+            Some("hy-mt2-translate:latest")
+        );
+        assert_eq!(
+            req.options.get("api_key").and_then(Value::as_str),
+            Some("sk-test")
+        );
+        assert_eq!(
+            req.options.get("ocr_provider").and_then(Value::as_str),
+            Some("paddleocr")
+        );
+        assert_eq!(
+            req.options.get("font_path").and_then(Value::as_str),
+            Some("custom.ttf")
+        );
+        assert_eq!(
+            req.options.get("glossary").and_then(Value::as_str),
+            Some("glossary.json")
+        );
+        assert_eq!(
+            req.options.get("preview_pages").and_then(Value::as_str),
+            Some("1,2")
+        );
+        assert_eq!(
+            req.options.get("layout_only").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            req.options.get("preview").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(!req.options.contains_key("ocr_token"));
     }
+
     #[test]
-    fn cancellation_is_written_to_child_stdin() {
-        let python =
-            std::env::var_os("PAPERFORGE_TRANS_PYTHON").unwrap_or_else(|| "python".into());
-        let mut child = Command::new(python)
-            .args([
-                "-c",
-                "import sys; sys.exit(0 if sys.stdin.readline().strip() == 'cancel' else 2)",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take();
-        let (cancel_tx, cancel_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        cancel_tx.send(()).unwrap();
+    fn sdk_events_map_to_ui_events_and_terminal_codes() {
+        let progress = sample_event(
+            "translate",
+            EVENT_STATE_DONE,
+            serde_json::json!({"event":"translated","units":2}),
+        );
+        assert!(matches!(
+            map_sdk_event(&progress),
+            Some(UiEvent::Progress(v)) if v.get("event").and_then(Value::as_str) == Some("translated")
+        ));
 
-        supervise(&mut child, stdin, cancel_rx, events_tx);
+        let legacy = sample_event(
+            "typeset",
+            EVENT_STATE_DONE,
+            serde_json::json!({"legacy_event":"typeset_done","lines":10}),
+        );
+        assert!(matches!(
+            map_sdk_event(&legacy),
+            Some(UiEvent::Progress(v)) if v.get("event").and_then(Value::as_str) == Some("typeset_done")
+        ));
 
-        assert!(matches!(events_rx.try_recv(), Ok(UiEvent::Cancelled)));
-        assert!(child.try_wait().unwrap().unwrap().success());
+        let inferred = sample_event("compose", EVENT_STATE_DONE, serde_json::json!({"pages":4}));
+        assert!(matches!(
+            map_sdk_event(&inferred),
+            Some(UiEvent::Progress(v)) if v.get("event").and_then(Value::as_str) == Some("composed")
+        ));
+
+        let cancelled = sample_event("run", EVENT_STATE_CANCELLED, serde_json::json!({}));
+        assert!(matches!(
+            map_sdk_event(&cancelled),
+            Some(UiEvent::Cancelled)
+        ));
+
+        let run_done = sample_event("run", EVENT_STATE_DONE, serde_json::json!({}));
+        assert!(map_sdk_event(&run_done).is_none());
+
+        assert_eq!(terminal_exit_code(STATUS_SUCCEEDED), 0);
+        assert_eq!(terminal_exit_code(STATUS_CANCELLED), 130);
+        assert_eq!(terminal_exit_code("failed"), 1);
     }
 
     #[test]

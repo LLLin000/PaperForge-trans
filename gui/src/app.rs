@@ -398,7 +398,7 @@ impl State {
             }
             Err(e) => {
                 self.status = RunStatus::Failed;
-                let message = format!("无法启动 CLI/Python：{e}。请检查桌面包是否完整，或在开发环境确认 PAPERFORGE_TRANS_CLI / PAPERFORGE_TRANS_PYTHON。");
+                let message = format!("无法启动 CLI/Python：{e}。请检查桌面包是否完整，或在开发环境确认 PAPERFORGE_TRANS_BIN / PAPERFORGE_TRANS_CLI / PAPERFORGE_TRANS_PYTHON。");
                 self.error = Some(message.clone());
                 self.log_text(message, true);
             }
@@ -2196,9 +2196,9 @@ fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             .build(&ui.k));
     } else {
         let env_hint = if s.settings.ocr_provider == "mineru-api" {
-            "仅保存在本次会话；也可设置环境变量 MINERU_API_KEY"
+            "OCR 凭证由 PaperForge-ocr 管理；请在运行前设置环境变量 MINERU_API_KEY"
         } else {
-            "仅保存在本次会话；也可设置 PADDLEOCR_ACCESS_TOKEN 或 PADDLEOCR_API_TOKEN"
+            "OCR 凭证由 PaperForge-ocr 管理；请在运行前设置 PADDLEOCR_ACCESS_TOKEN 或 PADDLEOCR_API_TOKEN"
         };
         content = content.child(field_wrap(
             ui,

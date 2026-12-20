@@ -1,20 +1,21 @@
 //! Command-line interface for the Rust PaperForge-trans core.
 
 use crate::config::{
-    config_path, load_config, mask_secret, provider_help, resolve_settings, save_config,
-    validate_url, AppConfig, EffectiveSettings, ResolveOverrides, OCR_PROVIDERS,
+    config_path, load_config, mask_secret, resolve_settings, save_config, validate_url, AppConfig,
+    EffectiveSettings, ResolveOverrides,
 };
 use crate::models::TranslationUnit;
-use crate::ocr::{probe_ocr_version, CANCELLED};
+use crate::ocr::{ocr_provider_statuses, probe_ocr_version, CANCELLED};
 use crate::pipeline::{load_glossary, transform, TransformRequest};
-use crate::translate::{MockProvider, OllamaProvider, OpenAICompatProvider, TranslationProvider};
+use crate::translate::{
+    safe_duration_secs, MockProvider, OllamaProvider, OpenAICompatProvider, TranslationProvider,
+};
 use crate::typeset::resolve_typography;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,12 +34,12 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Translate an academic PDF preserving layout.
-    Translate(TranslateArgs),
+    Translate(Box<TranslateArgs>),
     /// Inspect bundle layout skeleton inference.
     Inspect(InspectArgs),
     /// Check runtime prerequisites.
     Doctor(DoctorArgs),
-    /// Configure translation and OCR providers.
+    /// Configure the translation provider (OCR belongs to PaperForge-ocr).
     Setup(SetupArgs),
 }
 
@@ -49,11 +50,15 @@ struct TranslateArgs {
     /// Existing PaperForge-ocr bundle; when omitted, OCR writes to <output>/ocr_bundle.
     #[arg(long, short = 'b')]
     bundle: Option<PathBuf>,
-    #[arg(long, value_parser = ["paddleocr", "mineru", "mineru-api"])]
+    /// Pass-through PaperForge-ocr provider name (default: OCR library decides).
+    #[arg(long)]
     ocr_provider: Option<String>,
-    /// OCR provider configuration as a JSON object.
+    /// OCR provider configuration as a JSON object (pass-through to PaperForge-ocr).
     #[arg(long)]
     ocr_config: Option<String>,
+    /// Path to a JSON file containing OCR provider configuration (avoids secrets in argv).
+    #[arg(long)]
+    ocr_config_file: Option<PathBuf>,
     /// Config file path (default: standard user config directory).
     #[arg(long)]
     config: Option<PathBuf>,
@@ -111,8 +116,6 @@ struct InspectArgs {
 struct DoctorArgs {
     #[arg(long)]
     json: bool,
-    #[arg(long, value_parser = ["paddleocr", "mineru", "mineru-api"])]
-    ocr_provider: Option<String>,
     #[arg(long)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -138,10 +141,6 @@ struct SetupArgs {
     model: Option<String>,
     #[arg(long)]
     api_key: Option<String>,
-    #[arg(long, value_parser = ["paddleocr", "mineru", "mineru-api"])]
-    ocr_provider: Option<String>,
-    #[arg(long)]
-    ocr_token: Option<String>,
     /// Emit one machine-readable JSON object.
     #[arg(long)]
     json: bool,
@@ -158,7 +157,7 @@ pub fn run_from(args: Vec<String>) -> i32 {
         }
     };
     let result = match cli.command {
-        Commands::Translate(args) => cmd_translate(args),
+        Commands::Translate(args) => cmd_translate(*args),
         Commands::Inspect(args) => cmd_inspect(args),
         Commands::Doctor(args) => cmd_doctor(args),
         Commands::Setup(args) => cmd_setup(args),
@@ -219,6 +218,61 @@ fn ask_text(
     }
 }
 
+fn read_secret_line() -> Result<String, SetupCancelled> {
+    if !std::io::stdin().is_terminal() {
+        return read_line();
+    }
+    #[cfg(unix)]
+    {
+        struct EchoGuard;
+        impl Drop for EchoGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("stty")
+                    .arg("echo")
+                    .stdin(std::process::Stdio::inherit())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+        let disabled = std::process::Command::new("stty")
+            .arg("-echo")
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        let _guard = disabled.then_some(EchoGuard);
+        let result = read_line();
+        if disabled {
+            println!();
+        }
+        result
+    }
+    #[cfg(windows)]
+    {
+        let script = "$s = Read-Host -AsSecureString; $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s); try { [Runtime.InteropServices.Marshal]::PtrToStringAuto($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }";
+        match std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                Ok(text.trim_end_matches(['\r', '\n']).to_string())
+            }
+            Ok(_) => Err(SetupCancelled),
+            Err(_) => read_line(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        read_line()
+    }
+}
+
 fn ask_secret(
     label: &str,
     existing: &str,
@@ -235,7 +289,7 @@ fn ask_secret(
     loop {
         print!("{label}{hint}: ");
         let _ = std::io::stdout().flush();
-        let raw = read_line()?;
+        let raw = read_secret_line()?;
         let value = if raw.is_empty() {
             existing.to_string()
         } else if raw == "-" {
@@ -299,16 +353,16 @@ fn test_translation(settings: &EffectiveSettings) -> (bool, String) {
         font_size: 10.0,
         ..Default::default()
     };
-    let timeout = std::env::var("PAPERFORGE_TRANS_TIMEOUT")
+    let raw_timeout = std::env::var("PAPERFORGE_TRANS_TIMEOUT")
         .ok()
         .and_then(|value| value.parse::<f64>().ok())
-        .unwrap_or(15.0)
-        .min(15.0);
+        .unwrap_or(15.0);
+    let timeout = safe_duration_secs(raw_timeout, 15.0, 15.0).max(Duration::from_secs(1));
     let provider = OpenAICompatProvider::new(
         settings.api_key.clone(),
         settings.base_url.clone(),
         settings.model.clone(),
-        Some(Duration::from_secs_f64(timeout.max(1.0))),
+        Some(timeout),
     );
     match provider.translate(&[unit], "en", "zh", &BTreeMap::new()) {
         Ok(result) => {
@@ -343,14 +397,18 @@ fn setup_wizard(config_file: Option<&Path>, skip_test: bool) -> i32 {
     println!("┌ PaperForge-trans 首次配置");
     println!("└────────────────────────");
     println!("配置文件：{}", target.display());
-    println!("配置会写入本机；API Key / Token 仅保存在本机配置文件（权限 0600）。");
+    #[cfg(unix)]
+    println!("配置会写入本机；API Key 仅保存在本机配置文件（权限 0600）。");
+    #[cfg(not(unix))]
+    println!("配置会写入本机；API Key 仅保存在本机配置文件（受当前用户目录权限保护）。");
+    println!("OCR 提供商与凭证由 PaperForge-ocr 管理，不在此处重复配置。");
     println!("命令行参数和环境变量优先于配置文件。\n");
 
     let mut base_url = existing.base_url.clone();
     let mut model = existing.model.clone();
     let mut api_key = existing.api_key.clone();
     loop {
-        println!("[1/3] 翻译 API（OpenAI 兼容接口）");
+        println!("[1/2] 翻译 API（OpenAI 兼容接口）");
         println!(
             "  本地 Ollama（无需 API Key）: Ollama 下载: https://ollama.com/download | Ollama 模型库: https://ollama.com/search"
         );
@@ -378,8 +436,6 @@ fn setup_wizard(config_file: Option<&Path>, skip_test: bool) -> i32 {
             base_url: base_url.clone(),
             model: model.clone(),
             api_key: api_key.clone(),
-            ocr_provider: existing.ocr_provider.clone(),
-            ocr_token: existing.ocr_token.clone(),
             config_path: target.clone(),
             config_exists: target.exists(),
             sources: BTreeMap::new(),
@@ -404,69 +460,11 @@ fn setup_wizard(config_file: Option<&Path>, skip_test: bool) -> i32 {
         }
     }
 
-    println!("\n[2/3] OCR 版式解析");
-    let labels = [
-        "PaddleOCR API（默认，需要 Token）",
-        "MinerU 本机（需已安装 MinerU）",
-        "MinerU 云端 API（需要 API Key）",
-    ];
-    let default_idx = OCR_PROVIDERS
-        .iter()
-        .position(|provider| *provider == existing.ocr_provider)
-        .unwrap_or(0);
-    let provider_index = match ask_choose("选择 OCR 提供商", &labels, default_idx) {
-        Ok(index) => index,
-        Err(SetupCancelled) => return 130,
-    };
-    let provider = OCR_PROVIDERS[provider_index].to_string();
-    println!("  获取 / 安装入口：");
-    for (name, url) in provider_help(&provider) {
-        println!("    {name}: {url}");
-    }
-    let mut token = if provider == existing.ocr_provider {
-        existing.ocr_token.clone()
-    } else {
-        String::new()
-    };
-    if provider == "mineru" {
-        token.clear();
-        if command_available("mineru")
-            || command_available("mineru-kit")
-            || command_available("magic-pdf")
-        {
-            println!("[OK] 检测到本机 MinerU。");
-        } else {
-            println!(
-                "  ! 未检测到本机 MinerU；仍可保存配置，之后需安装 MinerU 或改用云端/PaddleOCR。"
-            );
-        }
-    } else if provider == "mineru-api" {
-        let env_present = std::env::var("MINERU_API_KEY").is_ok_and(|value| !value.is_empty());
-        token = match ask_secret("MinerU API Key", &token, !env_present, "MINERU_API_KEY") {
-            Ok(value) => value,
-            Err(SetupCancelled) => return 130,
-        };
-    } else {
-        let env_present = std::env::var("PADDLEOCR_ACCESS_TOKEN")
-            .is_ok_and(|value| !value.is_empty())
-            || std::env::var("PADDLEOCR_API_TOKEN").is_ok_and(|value| !value.is_empty());
-        token = match ask_secret(
-            "PaddleOCR Token",
-            &token,
-            !env_present,
-            "PADDLEOCR_ACCESS_TOKEN / PADDLEOCR_API_TOKEN",
-        ) {
-            Ok(value) => value,
-            Err(SetupCancelled) => return 130,
-        };
-    }
-
-    println!("\n[3/3] 确认配置");
+    println!("\n[2/2] 确认配置");
     println!("  翻译 API : {base_url}");
     println!("  模型     : {model}");
     println!("  API Key  : {}", mask_secret(&api_key));
-    println!("  OCR      : {provider}");
-    println!("  OCR Token: {}", mask_secret(&token));
+    println!("  OCR      : 由 PaperForge-ocr 管理（--ocr-provider / --ocr-config 透传）");
     let confirm = match ask_text("保存配置？(Y/n)", "y", false, None) {
         Ok(value) => value.to_lowercase(),
         Err(SetupCancelled) => return 130,
@@ -479,13 +477,12 @@ fn setup_wizard(config_file: Option<&Path>, skip_test: bool) -> i32 {
         base_url,
         model,
         api_key,
-        ocr_provider: provider,
-        ocr_token: token,
     };
     match save_config(&config, Some(&target)) {
         Ok(saved) => {
             println!("\n[OK] 配置已保存：{}", saved.display());
             println!("下一步：");
+            println!("  paperforge-ocr doctor          # 或 ocr/paperforge-ocr doctor，检查 OCR 运行时与提供方状态");
             println!("  paperforge-trans doctor");
             println!("  paperforge-trans translate paper.pdf --output out");
             0
@@ -497,91 +494,27 @@ fn setup_wizard(config_file: Option<&Path>, skip_test: bool) -> i32 {
     }
 }
 
-fn command_available(program: &str) -> bool {
-    Command::new(program)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 fn setup_non_interactive(args: &SetupArgs) -> i32 {
     let target = args.config.clone().unwrap_or_else(config_path);
-    let outcome: Result<(AppConfig, EffectiveSettings, String, bool), (i32, String)> = (|| {
+    let outcome: Result<(AppConfig, EffectiveSettings, bool), (i32, String)> = (|| {
         let settings = resolve_settings(
             &ResolveOverrides {
                 base_url: args.base_url.clone(),
                 model: args.model.clone(),
                 api_key: args.api_key.clone(),
-                ocr_provider: args.ocr_provider.clone(),
             },
             Some(&target),
         )
         .map_err(|error| (1, error))?;
-        let existing = load_config(Some(&target)).map_err(|error| (1, error))?;
-        let token = if let Some(token) = &args.ocr_token {
-            token.trim().to_string()
-        } else if settings.ocr_provider == "mineru-api" {
-            std::env::var("MINERU_API_KEY")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| value.trim().to_string())
-                .unwrap_or_else(|| {
-                    if existing.ocr_provider == "mineru-api" {
-                        existing.ocr_token.clone()
-                    } else {
-                        String::new()
-                    }
-                })
-        } else if settings.ocr_provider == "paddleocr" {
-            std::env::var("PADDLEOCR_ACCESS_TOKEN")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("PADDLEOCR_API_TOKEN")
-                        .ok()
-                        .filter(|value| !value.trim().is_empty())
-                })
-                .map(|value| value.trim().to_string())
-                .unwrap_or_else(|| {
-                    if existing.ocr_provider == "paddleocr" {
-                        existing.ocr_token.clone()
-                    } else {
-                        String::new()
-                    }
-                })
-        } else if existing.ocr_provider == "mineru" {
-            existing.ocr_token.clone()
-        } else {
-            String::new()
-        };
         if !validate_url(&settings.base_url) {
             return Err((
                 1,
                 "API 地址必须是有效的 http:// 或 https:// URL".to_string(),
             ));
         }
-        if settings.ocr_provider == "paddleocr" && token.is_empty() {
-            return Err((
-                2,
-                "PaddleOCR requires a token: https://aistudio.baidu.com/account/accessToken"
-                    .to_string(),
-            ));
-        }
-        if settings.ocr_provider == "mineru-api" && token.is_empty() {
-            return Err((
-                2,
-                "MinerU API requires a key: https://mineru.net/apiManage/token".to_string(),
-            ));
-        }
-        let candidate = EffectiveSettings {
-            ocr_token: token.clone(),
-            ..settings.clone()
-        };
         let mut tested = false;
         if !args.skip_test {
-            let (ok, message) = test_translation(&candidate);
+            let (ok, message) = test_translation(&settings);
             if !ok {
                 return Err((1, format!("Translation API test failed: {message}")));
             }
@@ -591,15 +524,13 @@ fn setup_non_interactive(args: &SetupArgs) -> i32 {
             base_url: settings.base_url.clone(),
             model: settings.model.clone(),
             api_key: settings.api_key.clone(),
-            ocr_provider: settings.ocr_provider.clone(),
-            ocr_token: token.clone(),
         };
         save_config(&config, Some(&target)).map_err(|error| (1, error))?;
-        Ok((config, settings, token, tested))
+        Ok((config, settings, tested))
     })();
 
     match outcome {
-        Ok((config, settings, token, tested)) => {
+        Ok((config, settings, tested)) => {
             if args.json {
                 println!(
                     "{}",
@@ -609,8 +540,6 @@ fn setup_non_interactive(args: &SetupArgs) -> i32 {
                         "base_url": config.base_url,
                         "model": config.model,
                         "api_key_set": !config.api_key.is_empty(),
-                        "ocr_provider": config.ocr_provider,
-                        "ocr_token_set": !token.is_empty(),
                         "tested": tested,
                     })
                 );
@@ -627,14 +556,10 @@ fn setup_non_interactive(args: &SetupArgs) -> i32 {
                     }
                 );
                 println!(
-                    "OCR: {}; token: {}",
-                    config.ocr_provider,
-                    if token.is_empty() { "not set" } else { "set" }
-                );
-                println!(
                     "Translation test: {}",
                     if tested { "passed" } else { "skipped" }
                 );
+                println!("OCR: managed by PaperForge-ocr (pass --ocr-provider/--ocr-config-file; check `paperforge-ocr doctor` or `ocr/paperforge-ocr doctor`)");
                 println!("Next: paperforge-trans doctor --json");
                 println!("      paperforge-trans translate paper.pdf --output out --events");
             }
@@ -644,8 +569,6 @@ fn setup_non_interactive(args: &SetupArgs) -> i32 {
         Err((code, message)) => {
             if args.json {
                 println!("{}", json!({"ok": false, "error": message}));
-            } else if message.starts_with("Translation API test failed") {
-                eprintln!("Setup failed: {message}");
             } else {
                 eprintln!("Setup failed: {message}");
             }
@@ -662,12 +585,12 @@ fn cmd_setup(args: SetupArgs) -> Result<i32, String> {
     Ok(setup_wizard(target.as_deref(), args.skip_test))
 }
 
-fn parse_json_object(value: &str) -> Result<Map<String, Value>, String> {
-    let parsed: Value = serde_json::from_str(value)
-        .map_err(|error| format!("--ocr-config must be a JSON object: {error}"))?;
+fn parse_json_object(value: &str, flag: &str) -> Result<Map<String, Value>, String> {
+    let parsed: Value = serde_json::from_str(value.trim_start_matches('\u{feff}'))
+        .map_err(|error| format!("{flag} must be a JSON object: {error}"))?;
     match parsed {
         Value::Object(map) => Ok(map),
-        _ => Err("--ocr-config must be a JSON object".to_string()),
+        _ => Err(format!("{flag} must be a JSON object")),
     }
 }
 
@@ -724,7 +647,6 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
             base_url: args.base_url.clone(),
             model: args.model.clone(),
             api_key: args.api_key.clone(),
-            ocr_provider: args.ocr_provider.clone(),
         },
         config_file.as_deref(),
     )?;
@@ -743,16 +665,22 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
             None,
         )),
     };
-    let mut ocr_config = match args.ocr_config.as_deref() {
-        Some(raw) => parse_json_object(raw)?,
-        None => Map::new(),
+    let ocr_config = match (args.ocr_config.as_deref(), args.ocr_config_file.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both --ocr-config and --ocr-config-file".to_string());
+        }
+        (Some(raw), None) => parse_json_object(raw, "--ocr-config")?,
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                format!(
+                    "failed to read --ocr-config-file {}: {error}",
+                    path.display()
+                )
+            })?;
+            parse_json_object(&text, "--ocr-config-file")?
+        }
+        (None, None) => Map::new(),
     };
-    if !settings.ocr_token.is_empty()
-        && matches!(settings.ocr_provider.as_str(), "paddleocr" | "mineru-api")
-        && !ocr_config.contains_key("token")
-    {
-        ocr_config.insert("token".into(), json!(settings.ocr_token));
-    }
     let preview_pages = match args.preview_pages.as_deref() {
         Some(raw) => Some(parse_preview_pages(raw)?),
         None => None,
@@ -775,7 +703,7 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
         layout_only: args.layout_only,
         preview: !args.no_preview,
         preview_pages,
-        ocr_provider: Some(settings.ocr_provider.clone()),
+        ocr_provider: args.ocr_provider.clone(),
         ocr_provider_config: if ocr_config.is_empty() {
             None
         } else {
@@ -921,7 +849,6 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
             base_url: args.base_url,
             model: args.model,
             api_key: None,
-            ocr_provider: args.ocr_provider,
         },
         args.config.as_deref(),
     )?;
@@ -966,15 +893,30 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
         json!(settings.config_path.to_string_lossy()),
     );
     checks.insert("config_exists".into(), json!(settings.config_exists));
-    checks.insert("ocr_provider".into(), json!(settings.ocr_provider));
-    let ocr_provider_ready = if settings.ocr_provider == "mineru" {
-        command_available("mineru")
-            || command_available("mineru-kit")
-            || command_available("magic-pdf")
+    let mut provider_status_failed = false;
+    let mut provider_status_error: Option<String> = None;
+    let ocr_status = if ocr_probe.is_some() {
+        match ocr_provider_statuses() {
+            Ok(Value::Array(items)) => Value::Array(items),
+            Ok(_) => {
+                let message =
+                    "OCR provider status returned unexpected JSON (expected array)".to_string();
+                checks.insert("ocr_provider_status_error".into(), json!(message));
+                provider_status_error = Some(message);
+                provider_status_failed = true;
+                Value::Null
+            }
+            Err(error) => {
+                checks.insert("ocr_provider_status_error".into(), json!(error));
+                provider_status_error = Some(error);
+                provider_status_failed = true;
+                Value::Null
+            }
+        }
     } else {
-        !settings.ocr_token.is_empty()
+        Value::Null
     };
-    checks.insert("ocr_provider_ready".into(), json!(ocr_provider_ready));
+    checks.insert("ocr_provider_status".into(), ocr_status.clone());
     let base_url = settings.base_url.clone();
     let local_endpoint = base_url.contains("127.0.0.1")
         || base_url.contains("localhost")
@@ -1005,9 +947,23 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
     }
     if ocr_probe.is_none() {
         warnings.push(
-            "PaperForge-ocr runtime not found; use a complete release archive or install paperforge-ocr (the bundled copy lives under `ocr/`)."
+            "PaperForge-ocr runtime not found; use a complete release archive or install paperforge-ocr (bundled copy lives under `ocr/paperforge-ocr`)."
                 .to_string(),
         );
+    } else if let Some(error) = provider_status_error.as_deref() {
+        warnings.push(format!(
+            "PaperForge-ocr provider status check failed ({error}); inspect `ocr/paperforge-ocr doctor` or `paperforge-ocr doctor`."
+        ));
+    } else if let Some(items) = ocr_status.as_array() {
+        let any_ready = items
+            .iter()
+            .any(|item| item.get("ready").and_then(Value::as_bool) == Some(true));
+        if !any_ready {
+            warnings.push(
+                "No OCR provider reports ready=true; configure OCR provider credentials and verify via `ocr/paperforge-ocr doctor` or `paperforge-ocr doctor`."
+                    .to_string(),
+            );
+        }
     }
     if font.is_none() {
         warnings.push(
@@ -1021,22 +977,6 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
                 .to_string(),
         );
     }
-    if !ocr_provider_ready {
-        let links = provider_help(&settings.ocr_provider)
-            .iter()
-            .map(|(name, url)| format!("{name}: {url}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        warnings.push(format!(
-            "OCR provider {} is not configured; run: paperforge-trans setup{}",
-            settings.ocr_provider,
-            if links.is_empty() {
-                String::new()
-            } else {
-                format!(" ({links})")
-            }
-        ));
-    }
     if !local_endpoint && settings.api_key.is_empty() {
         warnings.push(
             "Translation API key is missing for a remote endpoint; run: paperforge-trans setup or set PAPERFORGE_TRANS_API_KEY."
@@ -1049,11 +989,8 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
             output_target.display()
         ));
     }
-    let ok = ocr_probe.is_some() && font.is_some() && preview_engine;
-    let ready = ok
-        && ocr_provider_ready
-        && (local_endpoint || !settings.api_key.is_empty())
-        && output_writable;
+    let ok = ocr_probe.is_some() && !provider_status_failed && font.is_some() && preview_engine;
+    let ready = ok && (local_endpoint || !settings.api_key.is_empty()) && output_writable;
     let payload = json!({
         "ok": ok,
         "ready_to_translate": ready,
@@ -1081,6 +1018,28 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
 }
 
 fn fs_metadata_writable(path: &Path) -> std::io::Result<bool> {
-    let metadata = std::fs::metadata(path)?;
-    Ok(!metadata.permissions().readonly())
+    if !path.is_dir() {
+        let metadata = std::fs::metadata(path)?;
+        return Ok(!metadata.permissions().readonly());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = path.join(format!(
+        ".paperforge-write-probe-{}-{nanos}",
+        std::process::id()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
 }

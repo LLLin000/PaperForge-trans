@@ -1,11 +1,11 @@
-# PaperForge-trans 产品化审计（v0.1.3，Rust 发行链路）
+# PaperForge-trans 产品化审计（v0.1.4，Rust 发行链路）
 
 面向“第三方拿到就能安装、独立运行”的审计与处理结果。证据来自 `src/`、`gui/`、打包与发布脚本以及独立只读审计。
 
 ## 发布形态
 
 - 发布形态：CLI-only。GitHub Releases 提供 Windows x86_64、Linux x86_64、macOS arm64、macOS x86_64 的便携 `.zip`，内含 Rust `paperforge-trans` 二进制、冻结的 PaperForge-ocr sidecar（`ocr/`）、平台 Pdfium 库、Noto Serif/Sans SC 与 DejaVu 字体/许可。
-- 首次配置：`paperforge-trans setup` 交互式终端向导（测试翻译 API、配置 OCR provider/token，并显示官方获取链接）；配置持久化到系统标准目录，优先级为命令行 > 环境变量 > 配置文件 > 默认值。
+- 首次配置：`paperforge-trans setup` 交互式终端向导（仅配置并测试翻译 API，并显示 Ollama 官方链接；OCR 提供商与凭据由 `PaperForge-ocr` 管理，通过 `--ocr-provider` / `--ocr-config-file` 透传）；配置持久化到系统标准目录，优先级为命令行 > 环境变量 > 配置文件 > 默认值。
 - 当前不发布 PyPI / wheel；独立 Rune GUI 保留为实验代码，不随 Release 发布，后续接入 PaperForge 时重新设计。
 - 构建入口：先 `cargo build --release --locked` 构建 Rust 二进制，再由 `packager/`（Rust：冻结 OCR sidecar、收集 Pdfium/字体/许可、zip、`--version`/`doctor`/mock 翻译预览冒烟）打包；CI 与 Release 见 `.github/workflows/`。
 
@@ -35,7 +35,7 @@
 
 - 正式代码签名：Windows Authenticode 需要证书；当前 CLI zip 未签名，Windows 可能触发 SmartScreen。
 - PyPI 发布：当前流程已移除 wheel/PyPI job；以后如需发布，可恢复独立发布工作流。
-- 真实 MinerU 云端 API 回归：需要 `MINERU_API_KEY` 并运行 `PAPERFORGE_LIVE_MINERU=1 pytest tests/test_mineru_live.py`。
+- 真实 MinerU 云端 API 回归：需要 `MINERU_API_KEY` 在 `PaperForge-ocr` 仓库环境中执行端到端验证。
 - PaddleOCR 官方无远端取消端点，取消只停止本地轮询。
 - 自动更新器/安装器（MSI/DMG）未包含；当前为便携归档。
 - 已改为透明 overlay + 内容流剥离匹配原文；复杂公式为 Unicode 重建而非完整 LaTeX 恢复。

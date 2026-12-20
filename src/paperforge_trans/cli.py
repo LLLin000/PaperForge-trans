@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import importlib.util
 import json
 import os
-import shutil
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -16,9 +14,7 @@ from urllib.parse import urlsplit
 
 from .bundle import load_bundle
 from .config import (
-    OCR_PROVIDERS,
     OLLAMA_HELP,
-    PROVIDER_HELP,
     AppConfig,
     ConfigError,
     EffectiveSettings,
@@ -33,7 +29,7 @@ from .pipeline import TransformRequest, load_glossary, transform
 from .translate import MockProvider, OllamaProvider, OpenAICompatProvider, WorkflowCancelled
 from .typeset import font_source, resolve_font_path
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 
 def _json_object(value: str) -> dict[str, object]:
@@ -62,7 +58,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Existing PaperForge-ocr bundle; when omitted, OCR writes to <output>/ocr_bundle.",
     )
-    p_run.add_argument("--ocr-provider", choices=OCR_PROVIDERS, default=None)
+    p_run.add_argument(
+        "--ocr-provider",
+        default=None,
+        help="Pass-through PaperForge-ocr provider name (default: OCR library chooses by source type).",
+    )
     p_run.add_argument("--ocr-config", type=_json_object, default=None, help="OCR provider configuration as a JSON object.")
     p_run.add_argument("--config", default=None, help="Config file path (default: standard user config directory).")
     p_run.add_argument("--base-url", default=None, help="Override translation API base URL (default: config or local Ollama).")
@@ -94,22 +94,19 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_doctor = sub.add_parser("doctor", help="Check runtime prerequisites.")
     p_doctor.add_argument("--json", action="store_true")
-    p_doctor.add_argument("--ocr-provider", choices=OCR_PROVIDERS, default=None)
     p_doctor.add_argument("--config", default=None)
     p_doctor.add_argument("--base-url", default=None)
     p_doctor.add_argument("--model", default=None)
     p_doctor.add_argument("--output", default=None, help="Check writability of this output directory (default: cwd).")
     p_doctor.set_defaults(func=_cmd_doctor)
 
-    p_setup = sub.add_parser("setup", help="Configure translation and OCR providers.")
+    p_setup = sub.add_parser("setup", help="Configure the translation provider.")
     p_setup.add_argument("--config", default=None, help="Config file path (default: standard user config directory).")
     p_setup.add_argument("--skip-test", action="store_true", help="Do not test the translation endpoint while saving.")
     p_setup.add_argument("--non-interactive", action="store_true", help="Use flags, environment, existing config, and defaults; never prompt.")
     p_setup.add_argument("--base-url", default=None)
     p_setup.add_argument("--model", default=None)
     p_setup.add_argument("--api-key", default=None)
-    p_setup.add_argument("--ocr-provider", choices=OCR_PROVIDERS, default=None)
-    p_setup.add_argument("--ocr-token", default=None)
     p_setup.add_argument("--json", action="store_true", help="Emit one machine-readable JSON object.")
     p_setup.set_defaults(func=_cmd_setup)
     return parser
@@ -251,14 +248,15 @@ def _setup_wizard(config_file: Path | None, *, skip_test: bool) -> int:
 
     _banner("PaperForge-trans 首次配置")
     print(f"配置文件：{target}")
-    print("配置会写入本机；API Key / Token 仅保存在本机配置文件（权限 0600）。")
+    print("配置会写入本机；API Key 仅保存在本机配置文件（权限 0600）。")
+    print("OCR 提供商与凭证由 PaperForge-ocr 管理，不在此处重复配置。")
     print("命令行参数和环境变量优先于配置文件。\n")
 
     base_url = existing.base_url
     model = existing.model
     api_key = existing.api_key
     while True:
-        print(_color("[1/3] 翻译 API（OpenAI 兼容接口）", "1;36"))
+        print(_color("[1/2] 翻译 API（OpenAI 兼容接口）", "1;36"))
         print("  本地 Ollama（无需 API Key）：" + " | ".join(f"{name}: {url}" for name, url in OLLAMA_HELP))
         base_url = _ask_text("API 地址", base_url, required=True, validate=_validate_url)
         model = _ask_text("模型名称", model, required=True)
@@ -272,8 +270,6 @@ def _setup_wizard(config_file: Path | None, *, skip_test: bool) -> int:
             base_url=base_url,
             model=model,
             api_key=api_key,
-            ocr_provider=existing.ocr_provider,
-            ocr_token=existing.ocr_token,
             config_path=target,
             config_exists=target.exists(),
             sources={},
@@ -294,52 +290,11 @@ def _setup_wizard(config_file: Path | None, *, skip_test: bool) -> int:
         if choice == 1:
             break
 
-    print(_color("\n[2/3] OCR 版式解析", "1;36"))
-    labels = [
-        "PaddleOCR API（默认，需要 Token）",
-        "MinerU 本机（需已安装 MinerU）",
-        "MinerU 云端 API（需要 API Key）",
-    ]
-    default_idx = OCR_PROVIDERS.index(existing.ocr_provider)
-    provider = OCR_PROVIDERS[_choose("选择 OCR 提供商", labels, default_idx)]
-    print("  获取 / 安装入口：")
-    for name, url in PROVIDER_HELP[provider]:
-        print(f"    {name}: {url}")
-    token = existing.ocr_token if provider == existing.ocr_provider else ""
-    if provider == "mineru":
-        token = ""
-        installed = any(shutil.which(name) for name in ("mineru", "mineru-kit", "magic-pdf"))
-        if not installed:
-            try:
-                installed = importlib.util.find_spec("mineru") is not None
-            except (ImportError, ValueError):
-                installed = False
-        if installed:
-            print(_color("[OK] 检测到本机 MinerU。", "32"))
-        else:
-            print(_color("  ! 未检测到本机 MinerU；仍可保存配置，之后需安装 MinerU 或改用云端/PaddleOCR。", "33"))
-    elif provider == "mineru-api":
-        token = _ask_secret(
-            "MinerU API Key",
-            token,
-            required=not bool(os.environ.get("MINERU_API_KEY")),
-            env_hint="MINERU_API_KEY",
-        )
-    else:
-        env_token = os.environ.get("PADDLEOCR_ACCESS_TOKEN") or os.environ.get("PADDLEOCR_API_TOKEN")
-        token = _ask_secret(
-            "PaddleOCR Token",
-            token,
-            required=not bool(env_token),
-            env_hint="PADDLEOCR_ACCESS_TOKEN / PADDLEOCR_API_TOKEN",
-        )
-
-    print(_color("\n[3/3] 确认配置", "1;36"))
+    print(_color("\n[2/2] 确认配置", "1;36"))
     print(f"  翻译 API : {base_url}")
     print(f"  模型     : {model}")
     print(f"  API Key  : {mask_secret(api_key)}")
-    print(f"  OCR      : {provider}")
-    print(f"  OCR Token: {mask_secret(token)}")
+    print("  OCR      : 由 PaperForge-ocr 管理（--ocr-provider / --ocr-config 透传）")
     confirm = _ask_text("保存配置？(Y/n)", "y", required=False).lower()
     if confirm not in ("y", "yes", "是"):
         print("已取消，未写入配置。")
@@ -350,8 +305,6 @@ def _setup_wizard(config_file: Path | None, *, skip_test: bool) -> int:
                 base_url=base_url,
                 model=model,
                 api_key=api_key,
-                ocr_provider=provider,
-                ocr_token=token,
             ),
             target,
         )
@@ -360,6 +313,7 @@ def _setup_wizard(config_file: Path | None, *, skip_test: bool) -> int:
         return 1
     print(_color(f"\n[OK] 配置已保存：{target}", "32"))
     print("下一步：")
+    print("  paperforge-ocr doctor          # 检查 OCR 运行时与提供方状态")
     print("  paperforge-trans doctor")
     print("  paperforge-trans translate paper.pdf --output out")
     return 0
@@ -372,32 +326,11 @@ def _setup_non_interactive(args: argparse.Namespace) -> int:
             base_url=args.base_url,
             model=args.model,
             api_key=args.api_key,
-            ocr_provider=args.ocr_provider,
             path=target,
         )
-        existing = load_config(target)
-        if args.ocr_token is not None:
-            token = args.ocr_token.strip()
-        elif settings.ocr_provider == "mineru-api":
-            token = os.environ.get("MINERU_API_KEY", "").strip() or (
-                existing.ocr_token if existing.ocr_provider == "mineru-api" else ""
-            )
-        elif settings.ocr_provider == "paddleocr":
-            token = (
-                os.environ.get("PADDLEOCR_ACCESS_TOKEN")
-                or os.environ.get("PADDLEOCR_API_TOKEN")
-                or (existing.ocr_token if existing.ocr_provider == "paddleocr" else "")
-            ).strip()
-        else:
-            token = existing.ocr_token if existing.ocr_provider == "mineru" else ""
         url_error = _validate_url(settings.base_url)
         if url_error:
             raise ValueError(url_error)
-        if settings.ocr_provider == "paddleocr" and not token:
-            raise ValueError("PaddleOCR requires a token: https://aistudio.baidu.com/account/accessToken")
-        if settings.ocr_provider == "mineru-api" and not token:
-            raise ValueError("MinerU API requires a key: https://mineru.net/apiManage/token")
-        settings.ocr_token = token
         candidate = settings
         tested = False
         if not args.skip_test:
@@ -410,8 +343,6 @@ def _setup_non_interactive(args: argparse.Namespace) -> int:
                 base_url=settings.base_url,
                 model=settings.model,
                 api_key=settings.api_key,
-                ocr_provider=settings.ocr_provider,
-                ocr_token=token,
             ),
             target,
         )
@@ -420,9 +351,7 @@ def _setup_non_interactive(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
             print(f"Setup failed: {exc}", file=sys.stderr)
-        return 2 if isinstance(exc, ValueError) and (
-            "PaddleOCR requires" in str(exc) or "MinerU API requires" in str(exc)
-        ) else 1
+        return 1
 
     result = {
         "ok": True,
@@ -430,8 +359,6 @@ def _setup_non_interactive(args: argparse.Namespace) -> int:
         "base_url": settings.base_url,
         "model": settings.model,
         "api_key_set": bool(settings.api_key),
-        "ocr_provider": settings.ocr_provider,
-        "ocr_token_set": bool(token),
         "tested": tested,
     }
     if args.json:
@@ -439,8 +366,8 @@ def _setup_non_interactive(args: argparse.Namespace) -> int:
     else:
         print(f"Configuration saved: {target}")
         print(f"Translation: {settings.base_url} ({settings.model}); API key: {'set' if settings.api_key else 'not set'}")
-        print(f"OCR: {settings.ocr_provider}; token: {'set' if token else 'not set'}")
         print(f"Translation test: {'passed' if tested else 'skipped'}")
+        print("OCR: managed by PaperForge-ocr (pass --ocr-provider/--ocr-config; check `paperforge-ocr doctor`)")
         print("Next: paperforge-trans doctor --json")
         print("      paperforge-trans translate paper.pdf --output out --events")
     return 0
@@ -496,7 +423,6 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         base_url=args.base_url,
         model=args.model,
         api_key=args.api_key,
-        ocr_provider=args.ocr_provider,
         path=config_file,
     )
     if args.provider == "mock":
@@ -510,8 +436,6 @@ def _cmd_translate(args: argparse.Namespace) -> int:
             api_key=settings.api_key, base_url=settings.base_url, model=settings.model
         )
     ocr_config = dict(args.ocr_config or {})
-    if settings.ocr_token and settings.ocr_provider in ("paddleocr", "mineru-api"):
-        ocr_config.setdefault("token", settings.ocr_token)
     preview_pages = None
     if args.preview_pages:
         try:
@@ -533,7 +457,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         layout_only=bool(args.layout_only),
         preview=not args.no_preview,
         preview_pages=preview_pages,
-        ocr_provider=settings.ocr_provider,
+        ocr_provider=args.ocr_provider,
         ocr_provider_config=ocr_config or None,
         bundle_explicit=args.bundle is not None,
         cancel_event=cancel_event,
@@ -625,26 +549,27 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     settings = resolve_settings(
         base_url=args.base_url,
         model=args.model,
-        ocr_provider=args.ocr_provider,
         path=config_file,
     )
-    ocr_provider = settings.ocr_provider
-    ocr_token = settings.ocr_token
     base_url = settings.base_url
     local_endpoint = any(host in base_url for host in ("127.0.0.1", "localhost", "[::1]"))
     checks["config_path"] = str(settings.config_path)
     checks["config_exists"] = settings.config_exists
-    checks["ocr_provider"] = ocr_provider
-    if ocr_provider == "mineru":
-        mineru_ready = any(shutil.which(name) for name in ("mineru", "mineru-kit", "magic-pdf"))
-        if not mineru_ready:
-            try:
-                mineru_ready = importlib.util.find_spec("mineru") is not None
-            except (ImportError, ValueError):
-                mineru_ready = False
-        checks["ocr_provider_ready"] = mineru_ready
-    else:
-        checks["ocr_provider_ready"] = bool(ocr_token)
+    ocr_provider_status: list[dict[str, object]] | None = None
+    if checks["paperforge_ocr"]:
+        try:
+            from paperforge_ocr.providers import provider_statuses
+
+            loaded_statuses = provider_statuses()
+            if isinstance(loaded_statuses, list):
+                ocr_provider_status = loaded_statuses
+            else:
+                checks["ocr_provider_status_error"] = (
+                    "paperforge_ocr.providers.provider_statuses() did not return a list"
+                )
+        except Exception as exc:  # noqa: BLE001
+            checks["ocr_provider_status_error"] = str(exc)
+    checks["ocr_provider_status"] = ocr_provider_status
     checks["translation_endpoint"] = base_url
     checks["translation_model"] = settings.model
     checks["translation_key_ready"] = bool(local_endpoint or settings.api_key)
@@ -657,20 +582,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     warnings: list[str] = []
     if not checks["config_exists"]:
         warnings.append("No config file yet; run: paperforge-trans setup")
-    if not checks["ocr_provider_ready"]:
-        links = "; ".join(f"{name}: {url}" for name, url in PROVIDER_HELP.get(ocr_provider, ()))
-        warnings.append(
-            f"OCR provider {ocr_provider} is not configured; run: paperforge-trans setup"
-            + (f" ({links})" if links else "")
-        )
-    if not checks["translation_key_ready"]:
+    if not checks["paperforge_ocr"]:
+        warnings.append("PaperForge-ocr runtime is missing; install/configure OCR before auto-parsing PDFs.")
+    if checks["translation_key_ready"] is False:
         warnings.append(
             "Translation API key is missing for a remote endpoint; run: paperforge-trans setup "
             "or set PAPERFORGE_TRANS_API_KEY."
         )
     if not checks["output_writable"]:
         warnings.append(f"Output path is not writable: {output_target}")
-    ready = bool(checks["ocr_provider_ready"] and checks["translation_key_ready"] and checks["output_writable"])
+    if checks.get("ocr_provider_status_error"):
+        warnings.append(f"OCR provider status check failed: {checks['ocr_provider_status_error']}")
     ok = (
         bool(checks["paperforge_ocr"])
         and bool(checks["pypdfium2"])
@@ -678,7 +600,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         and bool(checks["pypdf"])
         and bool(checks["requests"])
         and bool(font)
+        and not checks.get("ocr_provider_status_error")
     )
+    ready = bool(ok and checks["translation_key_ready"] and checks["output_writable"])
     payload = {"ok": ok, "ready_to_translate": ready, "warnings": warnings, "checks": checks}
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

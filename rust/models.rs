@@ -68,7 +68,7 @@ pub const CHROME_ROLES: &[&str] = &[
 ];
 
 pub fn role_in(role: &str, roles: &[&str]) -> bool {
-    roles.iter().any(|candidate| *candidate == role)
+    roles.contains(&role)
 }
 
 pub fn is_translatable(block: &Block) -> bool {

@@ -1,4 +1,7 @@
 //! Configuration loading, precedence, and persistence for PaperForge-trans.
+//!
+//! OCR provider choice, credentials, and readiness belong to PaperForge-ocr.
+//! This config stores translation settings only; OCR options are pass-through CLI flags.
 
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -7,8 +10,6 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 pub const DEFAULT_MODEL: &str = "hy-mt2-translate:latest";
-pub const DEFAULT_OCR_PROVIDER: &str = "paddleocr";
-pub const OCR_PROVIDERS: &[&str] = &["paddleocr", "mineru", "mineru-api"];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
@@ -18,10 +19,6 @@ pub struct AppConfig {
     pub model: String,
     #[serde(default)]
     pub api_key: String,
-    #[serde(default = "default_ocr_provider")]
-    pub ocr_provider: String,
-    #[serde(default)]
-    pub ocr_token: String,
 }
 
 fn default_base_url() -> String {
@@ -30,9 +27,6 @@ fn default_base_url() -> String {
 fn default_model() -> String {
     DEFAULT_MODEL.to_string()
 }
-fn default_ocr_provider() -> String {
-    DEFAULT_OCR_PROVIDER.to_string()
-}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -40,8 +34,6 @@ impl Default for AppConfig {
             base_url: default_base_url(),
             model: default_model(),
             api_key: String::new(),
-            ocr_provider: default_ocr_provider(),
-            ocr_token: String::new(),
         }
     }
 }
@@ -56,16 +48,10 @@ impl AppConfig {
              [translation]\n\
              base_url = {}\n\
              model = {}\n\
-             api_key = {}\n\
-             \n\
-             [ocr]\n\
-             provider = {}\n\
-             token = {}\n",
+             api_key = {}\n",
             quote(&self.base_url),
             quote(&self.model),
             quote(&self.api_key),
-            quote(&self.ocr_provider),
-            quote(&self.ocr_token),
         )
     }
 }
@@ -75,8 +61,6 @@ pub struct EffectiveSettings {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
-    pub ocr_provider: String,
-    pub ocr_token: String,
     pub config_path: PathBuf,
     pub config_exists: bool,
     pub sources: std::collections::BTreeMap<String, String>,
@@ -87,7 +71,6 @@ pub struct ResolveOverrides {
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
-    pub ocr_provider: Option<String>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -106,16 +89,16 @@ pub fn config_path() -> PathBuf {
                 let home = env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string());
                 PathBuf::from(home).join("AppData").join("Roaming")
             });
-        return root.join("paperforge-trans").join("config.toml");
+        root.join("paperforge-trans").join("config.toml")
     }
     #[cfg(target_os = "macos")]
     {
         let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        return PathBuf::from(home)
+        PathBuf::from(home)
             .join("Library")
             .join("Application Support")
             .join("paperforge-trans")
-            .join("config.toml");
+            .join("config.toml")
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -141,13 +124,14 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig, String> {
     let value: toml::Value = text
         .parse()
         .map_err(|error| format!("invalid config file {}: {error}", target.display()))?;
+    if value.get("ocr").and_then(toml::Value::as_table).is_some() {
+        eprintln!(
+            "warning: ignoring deprecated [ocr] section in {}; OCR providers and credentials are now managed by PaperForge-ocr env vars.",
+            target.display()
+        );
+    }
     let translation = value
         .get("translation")
-        .and_then(toml::Value::as_table)
-        .cloned()
-        .unwrap_or_default();
-    let ocr = value
-        .get("ocr")
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
@@ -157,13 +141,6 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig, String> {
             .and_then(toml::Value::as_str)
             .map(ToString::to_string)
     };
-    let provider = string(&ocr, "provider").unwrap_or_else(default_ocr_provider);
-    if !OCR_PROVIDERS.contains(&provider.as_str()) {
-        return Err(format!(
-            "invalid ocr.provider {provider:?} in {}",
-            target.display()
-        ));
-    }
     Ok(AppConfig {
         base_url: string(&translation, "base_url")
             .map(|value| value.trim().to_string())
@@ -174,8 +151,6 @@ pub fn load_config(path: Option<&Path>) -> Result<AppConfig, String> {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(default_model),
         api_key: string(&translation, "api_key").unwrap_or_default(),
-        ocr_provider: provider,
-        ocr_token: string(&ocr, "token").unwrap_or_default(),
     })
 }
 
@@ -278,51 +253,10 @@ pub fn resolve_settings(
         "",
         &mut sources,
     );
-    let ocr_provider = pick(
-        "ocr_provider",
-        overrides.ocr_provider.as_deref(),
-        &["PAPERFORGE_TRANS_OCR_PROVIDER"],
-        &config.ocr_provider,
-        DEFAULT_OCR_PROVIDER,
-        &mut sources,
-    );
-    if !OCR_PROVIDERS.contains(&ocr_provider.as_str()) {
-        return Err(format!(
-            "invalid OCR provider {ocr_provider:?}; choose from {}",
-            OCR_PROVIDERS.join(", ")
-        ));
-    }
-    let mut token_source = "none".to_string();
-    let mut ocr_token = String::new();
-    if ocr_provider == "mineru-api" {
-        if let Ok(value) = env::var("MINERU_API_KEY") {
-            if !value.is_empty() {
-                ocr_token = value;
-                token_source = "env:MINERU_API_KEY".to_string();
-            }
-        }
-    } else if ocr_provider == "paddleocr" {
-        for key in ["PADDLEOCR_ACCESS_TOKEN", "PADDLEOCR_API_TOKEN"] {
-            if let Ok(value) = env::var(key) {
-                if !value.is_empty() {
-                    ocr_token = value;
-                    token_source = format!("env:{key}");
-                    break;
-                }
-            }
-        }
-    }
-    if ocr_token.is_empty() && ocr_provider == config.ocr_provider && !config.ocr_token.is_empty() {
-        ocr_token = config.ocr_token.clone();
-        token_source = "config".to_string();
-    }
-    sources.insert("ocr_token".to_string(), token_source);
     Ok(EffectiveSettings {
         base_url,
         model,
         api_key,
-        ocr_provider,
-        ocr_token,
         config_path: target,
         config_exists: exists,
         sources,
@@ -347,36 +281,6 @@ pub fn mask_secret(value: &str) -> String {
         .rev()
         .collect();
     format!("{prefix}…{suffix}")
-}
-
-pub fn provider_help(provider: &str) -> Vec<(&'static str, &'static str)> {
-    match provider {
-        "paddleocr" => vec![
-            (
-                "PaddleOCR 服务页面（API 示例中获取 Token）",
-                "https://aistudio.baidu.com/paddleocr/task",
-            ),
-            (
-                "星河社区 Access Token",
-                "https://aistudio.baidu.com/account/accessToken",
-            ),
-        ],
-        "mineru-api" => vec![
-            (
-                "MinerU API Key / Token 管理",
-                "https://mineru.net/apiManage/token",
-            ),
-            ("MinerU API 文档", "https://mineru.net/apiManage/docs"),
-        ],
-        "mineru" => vec![
-            (
-                "MinerU 安装与 CLI 文档",
-                "https://opendatalab.github.io/MinerU/usage/cli_tools/",
-            ),
-            ("MinerU GitHub", "https://github.com/opendatalab/MinerU"),
-        ],
-        _ => Vec::new(),
-    }
 }
 
 pub fn validate_url(value: &str) -> bool {

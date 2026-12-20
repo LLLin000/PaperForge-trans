@@ -426,10 +426,7 @@ fn clean_unit_output(raw: &str, source_text: &str) -> String {
     if char_count(&text) > 1 {
         if let Some(first) = text_chars.next() {
             if first == '/' || first == '／' {
-                text = text
-                    .trim_start_matches(|c| c == '/' || c == '／' || c == ' ')
-                    .trim()
-                    .to_string();
+                text = text.trim_start_matches(['/', '／', ' ']).trim().to_string();
             }
         }
     }
@@ -462,9 +459,24 @@ fn env_i64(key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+pub(crate) fn safe_duration_secs(seconds: f64, fallback: f64, max_secs: f64) -> Duration {
+    let cap = if max_secs.is_finite() && max_secs > 0.0 {
+        max_secs
+    } else {
+        600.0
+    };
+    let base = if seconds.is_finite() && seconds >= 0.0 {
+        seconds
+    } else if fallback.is_finite() && fallback >= 0.0 {
+        fallback
+    } else {
+        0.0
+    };
+    Duration::from_secs_f64(base.min(cap))
+}
+
 fn default_timeout() -> Duration {
-    let seconds = env_f64("PAPERFORGE_TRANS_TIMEOUT", 90.0).max(0.0);
-    Duration::from_secs_f64(seconds)
+    safe_duration_secs(env_f64("PAPERFORGE_TRANS_TIMEOUT", 90.0), 90.0, 3600.0)
 }
 
 /// OpenAI-compatible chat client; Ollama's /v1 endpoint works directly.
@@ -476,6 +488,17 @@ pub struct OpenAICompatProvider {
     pub timeout: Duration,
     /// Optional cancellation flag consulted during HTTP retries.
     pub cancel: Option<Arc<AtomicBool>>,
+    client: Option<reqwest::blocking::Client>,
+}
+
+fn strip_think_prefix(text: &str) -> &str {
+    static THINK_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^\s*<think>.*?</think>\s*").unwrap());
+    if let Some(matched) = THINK_RE.find(text) {
+        text[matched.end()..].trim()
+    } else {
+        text.trim()
+    }
 }
 
 impl OpenAICompatProvider {
@@ -489,14 +512,20 @@ impl OpenAICompatProvider {
         if let Some(stripped) = base_url.strip_suffix("/chat/completions") {
             base_url = stripped.to_string();
         }
+        let resolved_timeout = timeout
+            .filter(|duration| !duration.is_zero())
+            .unwrap_or_else(default_timeout);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(resolved_timeout)
+            .build()
+            .ok();
         Self {
             api_key: api_key.into(),
             base_url,
             model: model.into(),
-            timeout: timeout
-                .filter(|duration| !duration.is_zero())
-                .unwrap_or_else(default_timeout),
+            timeout: resolved_timeout,
             cancel: None,
+            client,
         }
     }
 
@@ -538,10 +567,6 @@ impl OpenAICompatProvider {
         glossary: &BTreeMap<String, String>,
     ) -> Result<String, String> {
         static MATH_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"⟦MATH\d+⟧").unwrap());
-        static THINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-            let zwsp = '\u{200b}';
-            Regex::new(&format!(r"(?is)^\s*<{zwsp}think>.*?<{zwsp}/think>\s*")).unwrap()
-        });
         let src_name = lang_name(source_lang);
         let dst_name = lang_name(target_lang);
         let content = build_user_content(unit, target_lang, glossary);
@@ -652,7 +677,7 @@ impl OpenAICompatProvider {
                     .collect(),
                 _ => String::new(),
             };
-            let text = THINK_RE.replace(&raw_text, "").trim().to_string();
+            let text = strip_think_prefix(&raw_text).to_string();
             let mut reasons: Vec<&str> = Vec::new();
             if text.is_empty() {
                 reasons.push("empty");
@@ -730,12 +755,24 @@ impl OpenAICompatProvider {
     }
 
     fn request_json(&self, payload: &Value) -> Result<Value, String> {
-        let retries = env_i64("PAPERFORGE_TRANS_MAX_RETRIES", 4).max(0) as u64;
-        let backoff = env_f64("PAPERFORGE_TRANS_RETRY_BACKOFF", 1.0).max(0.0);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(self.timeout)
-            .build()
-            .map_err(|err| format!("provider request failed: {err}"))?;
+        let retries = env_i64("PAPERFORGE_TRANS_MAX_RETRIES", 4).clamp(0, 20) as u64;
+        let raw_backoff = env_f64("PAPERFORGE_TRANS_RETRY_BACKOFF", 1.0);
+        let backoff = if raw_backoff.is_finite() && raw_backoff >= 0.0 {
+            raw_backoff
+        } else {
+            1.0
+        };
+        let fallback_client;
+        let client = match &self.client {
+            Some(client) => client,
+            None => {
+                fallback_client = reqwest::blocking::Client::builder()
+                    .timeout(self.timeout)
+                    .build()
+                    .map_err(|err| format!("provider request failed: {err}"))?;
+                &fallback_client
+            }
+        };
         let url = format!("{}/chat/completions", self.base_url);
         let mut attempt: u64 = 0;
         loop {
@@ -757,9 +794,8 @@ impl OpenAICompatProvider {
                             .and_then(|value| value.to_str().ok())
                             .and_then(retry_after_seconds);
                         let wait = retry_after.unwrap_or_else(|| {
-                            Duration::from_secs_f64(
-                                backoff * 2f64.powi(attempt as i32) + jitter(backoff),
-                            )
+                            let exp = backoff * 2f64.powi(attempt.min(16) as i32);
+                            safe_duration_secs(exp + jitter(backoff), 1.0, 300.0)
                         });
                         if self.sleep_or_cancel(wait) {
                             return Err(CANCELLED_MARKER.to_string());
@@ -769,10 +805,8 @@ impl OpenAICompatProvider {
                     }
                     if !(200..300).contains(&status) {
                         let body = response.text().unwrap_or_default();
-                        return Err(format!(
-                            "provider HTTP {status}: {}",
-                            trunc_chars(&body, 500)
-                        ));
+                        let truncated = trunc_chars(&body, 500);
+                        return Err(format_http_error(status, &truncated));
                     }
                     let body = response
                         .text()
@@ -789,11 +823,10 @@ impl OpenAICompatProvider {
                 }
                 Err(err) => {
                     if attempt >= retries {
-                        return Err(format!("provider request failed: {err}"));
+                        return Err(format_reqwest_error(&err));
                     }
-                    let wait = Duration::from_secs_f64(
-                        backoff * 2f64.powi(attempt as i32) + jitter(backoff),
-                    );
+                    let exp = backoff * 2f64.powi(attempt.min(16) as i32);
+                    let wait = safe_duration_secs(exp + jitter(backoff), 1.0, 300.0);
                     if self.sleep_or_cancel(wait) {
                         return Err(CANCELLED_MARKER.to_string());
                     }
@@ -898,9 +931,27 @@ thread_local! {
     static RNG_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+fn format_http_error(status: u16, body: &str) -> String {
+    match status {
+        429 => format!("rate limited: HTTP {status}: {body}"),
+        401 | 403 => format!("auth error: HTTP {status}: {body}"),
+        408 | 504 => format!("timeout: HTTP {status}: {body}"),
+        500..=599 => format!("network error: HTTP {status}: {body}"),
+        _ => format!("provider HTTP {status}: {body}"),
+    }
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("timeout: provider request failed: {err}")
+    } else {
+        format!("network error: provider request failed: {err}")
+    }
+}
+
 /// `random.uniform(0, backoff)` without a rand dependency (xorshift64 star).
 fn jitter(backoff: f64) -> f64 {
-    if backoff <= 0.0 {
+    if !backoff.is_finite() || backoff <= 0.0 {
         return 0.0;
     }
     RNG_STATE.with(|cell| {
@@ -926,14 +977,17 @@ fn jitter(backoff: f64) -> f64 {
 
 fn retry_after_seconds(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.trim().parse::<f64>() {
-        return Some(Duration::from_secs_f64(seconds.max(0.0)));
+        if !seconds.is_finite() {
+            return None;
+        }
+        return Some(safe_duration_secs(seconds, 0.0, 300.0));
     }
     parse_http_date(value).map(|epoch| {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or(0);
-        Duration::from_secs_f64(((epoch - now).max(0)) as f64)
+        safe_duration_secs((epoch - now).max(0) as f64, 0.0, 300.0)
     })
 }
 
@@ -997,10 +1051,13 @@ fn parse_http_date(value: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
+const CACHE_FLUSH_INTERVAL: usize = 16;
+
 /// Content-addressed translation cache (same JSON file as the Python core).
 struct TranslationCache {
     path: Option<PathBuf>,
     data: BTreeMap<String, String>,
+    dirty_since_save: usize,
 }
 
 impl TranslationCache {
@@ -1018,6 +1075,7 @@ impl TranslationCache {
         Self {
             path: path.map(Path::to_path_buf),
             data,
+            dirty_since_save: 0,
         }
     }
 
@@ -1027,27 +1085,66 @@ impl TranslationCache {
 
     fn put(&mut self, key: String, value: String) {
         self.data.insert(key, value);
+        self.dirty_since_save += 1;
     }
 
-    fn save(&self) {
-        let Some(path) = &self.path else { return };
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+    fn save_if_due(&mut self) {
+        if self.dirty_since_save >= CACHE_FLUSH_INTERVAL {
+            self.save();
         }
-        let mut tmp_name = path
-            .file_name()
-            .map(|name| name.to_os_string())
-            .unwrap_or_default();
-        tmp_name.push(".tmp");
-        let tmp = path.with_file_name(tmp_name);
-        let Ok(body) = serde_json::to_string_pretty(&self.data) else {
+    }
+
+    fn save(&mut self) {
+        if self.dirty_since_save == 0 {
+            return;
+        }
+        let Some(path) = &self.path else {
+            self.dirty_since_save = 0;
             return;
         };
-        if std::fs::write(&tmp, format!("{body}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    eprintln!(
+                        "warning: failed to create translation cache dir {}: {error}",
+                        parent.display()
+                    );
+                    return;
+                }
+            }
         }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let base_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(".translation_cache.json");
+        let tmp = path.with_file_name(format!("{base_name}.{}.{nanos}.tmp", std::process::id()));
+        let body = match serde_json::to_string_pretty(&self.data) {
+            Ok(body) => body,
+            Err(error) => {
+                eprintln!("warning: failed to serialize translation cache: {error}");
+                return;
+            }
+        };
+        if let Err(error) = std::fs::write(&tmp, format!("{body}\n")) {
+            eprintln!(
+                "warning: failed to write translation cache {}: {error}",
+                tmp.display()
+            );
+            return;
+        }
+        if let Err(error) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!(
+                "warning: failed to replace translation cache {}: {error}",
+                path.display()
+            );
+            return;
+        }
+        self.dirty_since_save = 0;
     }
 }
 
@@ -1594,6 +1691,7 @@ fn run_task(
 }
 
 /// Translate units with role prompts, paragraph chunks, math protection, retries.
+#[allow(clippy::too_many_arguments)]
 pub fn translate_units(
     units: &mut [TranslationUnit],
     provider: &dyn TranslationProvider,
@@ -1801,11 +1899,17 @@ fn translate_units_inner(
         let total_units = pending_units;
         let mut done_tasks = 0usize;
         let mut done_units = 0usize;
-        for (task, result) in pending.iter().zip(results.into_iter()) {
+        for (task, result) in pending.iter().zip(results) {
             let (parts, cache_value, fallback) = match result {
                 Ok(result) => (result.parts, result.cache_value, result.batch_fallback),
-                Err(TaskError::Cancelled) => return Err(CANCELLED_MARKER.to_string()),
-                Err(TaskError::Fatal(message)) => return Err(message),
+                Err(TaskError::Cancelled) => {
+                    cache.save();
+                    return Err(CANCELLED_MARKER.to_string());
+                }
+                Err(TaskError::Fatal(message)) => {
+                    cache.save();
+                    return Err(message);
+                }
                 Err(TaskError::Output(_message)) => {
                     output_fallbacks += 1;
                     for &idx in &task.indices {
@@ -1839,7 +1943,7 @@ fn translate_units_inner(
             if cache_enabled {
                 if let Some(value) = cache_value {
                     cache.put(task.cache_key.clone(), value);
-                    cache.save();
+                    cache.save_if_due();
                 }
             }
             done_tasks += 1;
@@ -1851,59 +1955,70 @@ fn translate_units_inner(
             event.insert("units_total".to_string(), json!(total_units));
             progress("translate_progress", event);
         }
+        cache.save();
         let mut done_event = Map::new();
         done_event.insert("count".to_string(), json!(pending_units));
         progress("translate_done", done_event);
     }
 
     let mut retranslated = 0usize;
-    for idx in 0..work_units.len() {
-        check_cancel(cancel)?;
+    for (idx, work_unit) in work_units.iter_mut().enumerate() {
+        if check_cancel(cancel).is_err() {
+            cache.save();
+            return Err(CANCELLED_MARKER.to_string());
+        }
         if fallback_indices.contains(&idx) {
             continue;
         }
-        let (source, target) = (
-            work_units[idx].text.clone(),
-            work_units[idx].target_text.clone(),
-        );
+        let (source, target) = (work_unit.text.clone(), work_unit.target_text.clone());
         if !needs_retranslate(&source, &target, target_lang) {
             continue;
         }
-        check_cancel(cancel)?;
-        let mut generic = work_units[idx].clone();
+        if check_cancel(cancel).is_err() {
+            cache.save();
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let mut generic = work_unit.clone();
         generic.kind = "paragraph".to_string();
         generic.role = "body_paragraph".to_string();
         generic.context = String::new();
-        let parts = provider
-            .translate(
-                std::slice::from_ref(&generic),
-                source_lang,
-                target_lang,
-                glossary,
-            )
-            .map_err(|message| {
-                if message == CANCELLED_MARKER {
+        let parts = match provider.translate(
+            std::slice::from_ref(&generic),
+            source_lang,
+            target_lang,
+            glossary,
+        ) {
+            Ok(parts) => parts,
+            Err(message) => {
+                cache.save();
+                return Err(if message == CANCELLED_MARKER {
                     CANCELLED_MARKER.to_string()
                 } else {
                     message
-                }
-            })?;
-        check_cancel(cancel)?;
+                });
+            }
+        };
+        if check_cancel(cancel).is_err() {
+            cache.save();
+            return Err(CANCELLED_MARKER.to_string());
+        }
         let Some(raw) = parts.into_iter().next() else {
+            cache.save();
             return Err("provider returned 0 translations for 1 units".to_string());
         };
         let cleaned = clean_unit_output(&raw, &source);
         if !needs_retranslate(&source, &cleaned, target_lang) {
-            work_units[idx].target_text = cleaned.clone();
+            work_unit.target_text = cleaned.clone();
             retranslated += 1;
             if cache_enabled && !batch_indices.contains(&idx) {
                 if let Some(key) = single_key_by_index.get(&idx) {
                     cache.put(key.clone(), cleaned);
-                    cache.save();
+                    cache.save_if_due();
                 }
             }
         }
     }
+    cache.save();
 
     let mut math_tokens = 0usize;
     let mut missing_math = 0usize;
@@ -1934,4 +2049,48 @@ fn translate_units_inner(
         math_tokens,
         missing_math,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_think_blocks_without_zwsp() {
+        let raw = "  <think>\nreasoning step 1\n</think>\n最终译文。";
+        assert_eq!(strip_think_prefix(raw), "最终译文。");
+        let qwen = "<THINK>internal trace</THINK>结果";
+        assert_eq!(strip_think_prefix(qwen), "结果");
+        assert_eq!(strip_think_prefix("无思考标签"), "无思考标签");
+    }
+
+    #[test]
+    fn safe_duration_secs_handles_non_finite_and_negative() {
+        assert_eq!(
+            safe_duration_secs(f64::NAN, 15.0, 15.0),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            safe_duration_secs(f64::INFINITY, 15.0, 15.0),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            safe_duration_secs(-3.0, 10.0, 15.0),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            safe_duration_secs(999.0, 10.0, 15.0),
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn http_error_prefixes_are_sdk_friendly() {
+        assert!(format_http_error(429, "slow down").starts_with("rate limited: HTTP 429"));
+        assert!(format_http_error(401, "bad key").starts_with("auth error: HTTP 401"));
+        assert!(format_http_error(403, "denied").starts_with("auth error: HTTP 403"));
+        assert!(format_http_error(408, "wait").starts_with("timeout: HTTP 408"));
+        assert!(format_http_error(504, "gw").starts_with("timeout: HTTP 504"));
+        assert!(format_http_error(502, "bad gw").starts_with("network error: HTTP 502"));
+    }
 }

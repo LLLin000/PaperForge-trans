@@ -16,6 +16,9 @@ hiddenimports = collect_submodules("paperforge_ocr") + [
     "requests",
     "pypdfium2",
     "pypdfium2_raw",
+    "onnxruntime",
+    "numpy",
+    "PIL",
 ]
 
 pathex = [str(Path(SPECPATH))]

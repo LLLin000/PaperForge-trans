@@ -510,10 +510,21 @@ fn looks_like_formula(text: &str) -> bool {
 
 // ---- file reading ----
 
-fn read_json_loose(path: &Path) -> Value {
+fn read_json_loose(path: &Path, warnings: &mut Vec<String>) -> Value {
     match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or(Value::Object(Default::default())),
-        Err(_) => Value::Object(Default::default()),
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("ignoring invalid JSON in {}: {e}", path.display()));
+                Value::Object(Default::default())
+            }
+        },
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warnings.push(format!("ignoring unreadable {}: {e}", path.display()));
+            }
+            Value::Object(Default::default())
+        }
     }
 }
 
@@ -636,22 +647,28 @@ fn bbox_to_rect(
     let y0 = to_f64(get(bbox, "y0"))?;
     let x1 = to_f64(get(bbox, "x1"))?;
     let y1 = to_f64(get(bbox, "y1"))?;
-    let space = get(bbox, "space")
+    let rect = match get(bbox, "space")
         .and_then(|v| v.as_str())
-        .unwrap_or("provider");
-    if space == "page_normalized" {
-        let (w, h) = page_pt;
-        return Some(Rect::new(x0 * w, y0 * h, x1 * w, y1 * h));
-    }
-    if space == "pdf_user" {
-        return Some(Rect::new(x0, y0, x1, y1));
-    }
-    let (w_pt, h_pt) = page_pt;
-    let (sx, sy) = match provider_dims {
-        Some((pw, ph)) if pw > 0.0 && ph > 0.0 => (w_pt / pw, h_pt / ph),
-        _ => (1.0, 1.0),
+        .unwrap_or("provider")
+    {
+        "page_normalized" => {
+            let (w, h) = page_pt;
+            Rect::new(x0 * w, y0 * h, x1 * w, y1 * h)
+        }
+        "pdf_user" => Rect::new(x0, y0, x1, y1),
+        _ => {
+            let (w_pt, h_pt) = page_pt;
+            let (sx, sy) = match provider_dims {
+                Some((pw, ph)) if pw > 0.0 && ph > 0.0 => (w_pt / pw, h_pt / ph),
+                _ => (1.0, 1.0),
+            };
+            Rect::new(x0 * sx, y0 * sy, x1 * sx, y1 * sy)
+        }
     };
-    Some(Rect::new(x0 * sx, y0 * sy, x1 * sx, y1 * sy))
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    Some(rect)
 }
 
 fn median_span_size(row: Option<&Value>) -> Option<f64> {
@@ -708,7 +725,7 @@ struct FloatMeta {
     caption_labels: HashMap<String, String>,
 }
 
-fn float_metadata(root: &Path, resolved: &Value) -> FloatMeta {
+fn float_metadata(root: &Path, resolved: &Value, warnings: &mut Vec<String>) -> FloatMeta {
     let mut meta = FloatMeta {
         assets: Vec::new(),
         caption_owners: HashMap::new(),
@@ -786,13 +803,16 @@ fn float_metadata(root: &Path, resolved: &Value) -> FloatMeta {
             add_item(&mut meta, "table", &item);
         }
     }
-    let fig_inv = read_json_loose(&root.join("derived").join("figure_inventory.json"));
+    let fig_inv = read_json_loose(
+        &root.join("derived").join("figure_inventory.json"),
+        warnings,
+    );
     if let Some(items) = get(&fig_inv, "matched_figures").and_then(|v| v.as_array()) {
         for item in items.clone() {
             add_item(&mut meta, "figure", &item);
         }
     }
-    let tbl_inv = read_json_loose(&root.join("derived").join("table_inventory.json"));
+    let tbl_inv = read_json_loose(&root.join("derived").join("table_inventory.json"), warnings);
     if let Some(items) = get(&tbl_inv, "tables").and_then(|v| v.as_array()) {
         for item in items.clone() {
             add_item(&mut meta, "table", &item);
@@ -801,8 +821,11 @@ fn float_metadata(root: &Path, resolved: &Value) -> FloatMeta {
     meta
 }
 
-fn structure_metadata(root: &Path) -> (HashMap<String, i64>, HashMap<String, String>) {
-    let data = read_json_loose(&root.join("exports").join("structure-tree.json"));
+fn structure_metadata(
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> (HashMap<String, i64>, HashMap<String, String>) {
+    let data = read_json_loose(&root.join("exports").join("structure-tree.json"), warnings);
     let mut levels: HashMap<String, i64> = HashMap::new();
     let mut contexts: HashMap<String, String> = HashMap::new();
 
@@ -881,8 +904,8 @@ fn structure_metadata(root: &Path) -> (HashMap<String, i64>, HashMap<String, Str
     (levels, contexts)
 }
 
-fn manifest_doc_id(root: &Path) -> Option<String> {
-    let data = read_json_loose(&root.join("bundle.manifest.json"));
+fn manifest_doc_id(root: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let data = read_json_loose(&root.join("bundle.manifest.json"), warnings);
     match get(&data, "doc_id") {
         Some(v) if truthy(Some(v)) => Some(py_str(Some(v))),
         _ => None,
@@ -1024,7 +1047,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         let from_resolved = get(&resolved, "doc_id").filter(|v| truthy(Some(*v)));
         if let Some(v) = from_resolved {
             py_str(Some(v))
-        } else if let Some(v) = manifest_doc_id(root) {
+        } else if let Some(v) = manifest_doc_id(root, &mut warnings) {
             v
         } else {
             root.file_name()
@@ -1032,8 +1055,8 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 .unwrap_or_default()
         }
     };
-    let meta = float_metadata(root, &resolved);
-    let (structure_levels, section_contexts) = structure_metadata(root);
+    let meta = float_metadata(root, &resolved, &mut warnings);
+    let (structure_levels, section_contexts) = structure_metadata(root, &mut warnings);
 
     // Ensure page sizes for every referenced page.
     let mut max_page: i64 = 0;
@@ -1400,6 +1423,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             )
     });
 
+    let by_id: HashMap<&str, &Block> = blocks.iter().map(|b| (b.block_id.as_str(), b)).collect();
     let mut floats: Vec<FloatRegion> = Vec::new();
     if let Some(raws) = get(&resolved, "blocks").and_then(|v| v.as_array()) {
         for raw in raws {
@@ -1408,7 +1432,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             } else {
                 None
             });
-            let Some(m) = blocks.iter().find(|b| b.block_id == block_id) else {
+            let Some(&m) = by_id.get(block_id.as_str()) else {
                 continue;
             };
             if !role_in(&m.role, FLOAT_ROLES) {
@@ -1431,7 +1455,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             if let Some(bids) = get(fig, "asset_block_ids").and_then(|v| v.as_array()) {
                 for bid in bids.clone() {
                     let bid_s = py_str(Some(&bid));
-                    let Some(m) = blocks.iter().find(|b| b.block_id == bid_s) else {
+                    let Some(&m) = by_id.get(bid_s.as_str()) else {
                         continue;
                     };
                     let intersects = floats
@@ -1453,15 +1477,13 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
     }
     let mut existing_float_ids: BTreeSet<String> =
         floats.iter().map(|f| f.float_id.clone()).collect();
-    let by_id: HashMap<String, Block> = blocks
-        .iter()
-        .map(|b| (b.block_id.clone(), b.clone()))
-        .collect();
     for (bid, (kind, page, label)) in &meta.assets {
         if existing_float_ids.contains(bid) {
             continue;
         }
-        let Some(m) = by_id.get(bid) else { continue };
+        let Some(&m) = by_id.get(bid.as_str()) else {
+            continue;
+        };
         if floats
             .iter()
             .any(|f| &f.kind == kind && f.rect.intersection(&m.rect).is_some())
@@ -1508,5 +1530,33 @@ mod tests {
     fn weighted_median_picks_majority_size() {
         assert_eq!(weighted_median_size(&[(10.0, 5), (20.0, 5)]), Some(10.0));
         assert_eq!(weighted_median_size(&[(10.0, 3), (20.0, 7)]), Some(20.0));
+    }
+
+    #[test]
+    fn bbox_to_rect_rejects_zero_and_inverted_areas() {
+        let zero_w = serde_json::json!({"space": "pdf_user", "x0": 10.0, "y0": 10.0, "x1": 10.0, "y1": 20.0});
+        assert!(bbox_to_rect(&zero_w, (595.0, 800.0), None).is_none());
+        let inverted = serde_json::json!({"space": "provider", "x0": 50.0, "y0": 40.0, "x1": 10.0, "y1": 20.0});
+        assert!(bbox_to_rect(&inverted, (595.0, 800.0), None).is_none());
+        let ok = serde_json::json!({"space": "pdf_user", "x0": 10.0, "y0": 10.0, "x1": 50.0, "y1": 30.0});
+        assert_eq!(
+            bbox_to_rect(&ok, (595.0, 800.0), None),
+            Some(Rect::new(10.0, 10.0, 50.0, 30.0))
+        );
+    }
+
+    #[test]
+    fn read_json_loose_warns_on_invalid_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "paperforge_bundle_loose_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, "{invalid json").unwrap();
+        let mut warnings = Vec::new();
+        let val = read_json_loose(&tmp, &mut warnings);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(val, Value::Object(Default::default()));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("invalid JSON"));
     }
 }

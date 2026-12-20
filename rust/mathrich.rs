@@ -289,6 +289,23 @@ fn sup_map(ch: char) -> Option<char> {
     })
 }
 
+fn looks_like_currency_pair(chars: &[char], open_idx: usize, close_idx: usize) -> bool {
+    let body = &chars[open_idx + 1..close_idx];
+    let Some(&first) = body.first() else {
+        return false;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    let next_is_digit = close_idx + 1 < chars.len() && chars[close_idx + 1].is_ascii_digit();
+    if !next_is_digit {
+        return false;
+    }
+    !body
+        .iter()
+        .any(|c| matches!(c, '\\' | '^' | '_' | '=' | '<' | '>'))
+}
+
 /// Look for a math segment starting at `i` (char index). Returns
 /// `(content_start, content_end, segment_end)`. Mirrors the Python regex
 /// `$$..$$ | $..$ | \(..\) | \[..\]` with DOTALL, non-greedy bodies and
@@ -319,6 +336,9 @@ fn math_at(chars: &[char], i: usize) -> Option<(usize, usize, usize)> {
         let mut j = i + 2;
         while j < n {
             if chars[j] == '$' && chars[j - 1] != '\\' {
+                if looks_like_currency_pair(chars, i, j) {
+                    return None;
+                }
                 return Some((i + 1, j, j + 1));
             }
             j += 1;
@@ -373,10 +393,10 @@ pub fn restore_math_with_count(text: &str, tokens: &[String]) -> (String, usize)
             used.insert(idx);
             return rendered[idx].clone();
         }
-        for candidate in 0..rendered.len() {
+        for (candidate, item) in rendered.iter().enumerate() {
             if !used.contains(&candidate) {
                 used.insert(candidate);
-                return rendered[candidate].clone();
+                return item.clone();
             }
         }
         String::new()
@@ -635,8 +655,8 @@ fn parse_chars(source: &[char], in_sup: bool, in_sub: bool) -> String {
 }
 
 /// (base, combining mark) -> precomposed char. ponytail: covers only ASCII
-/// bases with the diacritics `_ACCENTS` emits; upgrade with a unicode
-/// normalization table if exotic compositions ever matter.
+/// bases with the diacritics `_ACCENTS` emits; `\u{20d7}` (`\vec`) has no
+/// precomposed Latin code point in Unicode so it stays combining (`base + ⃗`).
 fn compose_pair(base: char, mark: char) -> Option<char> {
     Some(match (base, mark) {
         ('a', '\u{302}') => '\u{e2}',
@@ -777,16 +797,8 @@ pub fn latex_to_rich(latex: &str) -> String {
         &chars[1..n - 1]
     } else if n >= 4
         && chars[0] == '\\'
-        && chars[1] == '('
         && chars[n - 2] == '\\'
-        && chars[n - 1] == ')'
-    {
-        &chars[2..n - 2]
-    } else if n >= 4
-        && chars[0] == '\\'
-        && chars[1] == '['
-        && chars[n - 2] == '\\'
-        && chars[n - 1] == ']'
+        && ((chars[1] == '(' && chars[n - 1] == ')') || (chars[1] == '[' && chars[n - 1] == ']'))
     {
         &chars[2..n - 2]
     } else {
@@ -795,4 +807,27 @@ pub fn latex_to_rich(latex: &str) -> String {
     let rendered = parse_chars(inner, false, false);
     let rendered = nfc_like(&rendered);
     rendered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn does_not_treat_currency_pairs_as_math() {
+        let source = "The cost rose from $100 to $200, or ($100, $200, $300) and $50-$75.";
+        let (protected, tokens) = protect_math(source);
+        assert!(tokens.is_empty(), "unexpected math tokens: {tokens:?}");
+        assert_eq!(protected, source);
+    }
+
+    #[test]
+    fn still_protects_inline_math_with_digits_and_spaces() {
+        let source = "Use $ 4 \\times 4 $, $10^{-3}$, and $x + 1$.";
+        let (protected, tokens) = protect_math(source);
+        assert_eq!(tokens.len(), 3);
+        assert!(protected.contains("⟦MATH0⟧"));
+        assert!(protected.contains("⟦MATH2⟧"));
+        assert_eq!(latex_to_rich(r"\vec{x}"), "x\u{20d7}");
+    }
 }

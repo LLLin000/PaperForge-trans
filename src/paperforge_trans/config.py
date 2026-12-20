@@ -1,7 +1,10 @@
 """Persistent CLI configuration with env/flag precedence.
 
-The config file is intentionally small and human-editable TOML. The CLI setup
+The config file is intentionally small and human-editable. The CLI setup
 wizard writes it; flags and environment variables always win over the file.
+
+OCR provider choice, credentials and readiness belong to PaperForge-ocr. This
+module stores translation settings only; OCR options are pass-through CLI flags.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,24 +25,7 @@ except ModuleNotFoundError:  # pragma: no cover - only for very old Python
 
 DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
 DEFAULT_MODEL = "hy-mt2-translate:latest"
-DEFAULT_OCR_PROVIDER = "paddleocr"
-OCR_PROVIDERS = ("paddleocr", "mineru", "mineru-api")
 
-# Official pages where users obtain credentials or install local engines.
-PROVIDER_HELP: dict[str, tuple[tuple[str, str], ...]] = {
-    "paddleocr": (
-        ("PaddleOCR 服务页面（API 示例中获取 Token）", "https://aistudio.baidu.com/paddleocr/task"),
-        ("星河社区 Access Token", "https://aistudio.baidu.com/account/accessToken"),
-    ),
-    "mineru-api": (
-        ("MinerU API Key / Token 管理", "https://mineru.net/apiManage/token"),
-        ("MinerU API 文档", "https://mineru.net/apiManage/docs"),
-    ),
-    "mineru": (
-        ("MinerU 安装与 CLI 文档", "https://opendatalab.github.io/MinerU/usage/cli_tools/"),
-        ("MinerU GitHub", "https://github.com/opendatalab/MinerU"),
-    ),
-}
 OLLAMA_HELP = (
     ("Ollama 下载（本地翻译服务）", "https://ollama.com/download"),
     ("Ollama 模型库", "https://ollama.com/search"),
@@ -54,8 +41,6 @@ class AppConfig:
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
     api_key: str = ""
-    ocr_provider: str = DEFAULT_OCR_PROVIDER
-    ocr_token: str = ""
 
     def to_toml(self) -> str:
         def quote(value: str) -> str:
@@ -67,9 +52,6 @@ class AppConfig:
             f"base_url = {quote(self.base_url)}\n"
             f"model = {quote(self.model)}\n"
             f"api_key = {quote(self.api_key)}\n"
-            "\n[ocr]\n"
-            f"provider = {quote(self.ocr_provider)}\n"
-            f"token = {quote(self.ocr_token)}\n"
         )
 
 
@@ -78,8 +60,6 @@ class EffectiveSettings:
     base_url: str
     model: str
     api_key: str
-    ocr_provider: str
-    ocr_token: str
     config_path: Path
     config_exists: bool
     sources: dict[str, str]
@@ -108,19 +88,19 @@ def load_config(path: Path | None = None) -> AppConfig:
         raw: dict[str, Any] = tomllib.loads(raw_bytes.decode("utf-8")) if tomllib else {}
     except Exception as exc:
         raise ConfigError(f"invalid config file {target}: {exc}") from exc
+    if "ocr" in raw:
+        print(
+            f"warning: ignoring legacy [ocr] section in {target}; "
+            "OCR configuration and credentials are managed by PaperForge-ocr.",
+            file=sys.stderr,
+        )
     translation = raw.get("translation", {})
-    ocr = raw.get("ocr", {})
-    if not isinstance(translation, dict) or not isinstance(ocr, dict):
-        raise ConfigError(f"invalid config file {target}: expected [translation] and [ocr] tables")
-    provider = str(ocr.get("provider", DEFAULT_OCR_PROVIDER))
-    if provider not in OCR_PROVIDERS:
-        raise ConfigError(f"invalid ocr.provider {provider!r} in {target}")
+    if not isinstance(translation, dict):
+        raise ConfigError(f"invalid config file {target}: expected [translation] table")
     return AppConfig(
         base_url=str(translation.get("base_url", DEFAULT_BASE_URL)).strip() or DEFAULT_BASE_URL,
         model=str(translation.get("model", DEFAULT_MODEL)).strip() or DEFAULT_MODEL,
         api_key=str(translation.get("api_key", "")),
-        ocr_provider=provider,
-        ocr_token=str(ocr.get("token", "")),
     )
 
 
@@ -151,12 +131,11 @@ def resolve_settings(
     base_url: str | None = None,
     model: str | None = None,
     api_key: str | None = None,
-    ocr_provider: str | None = None,
     config: AppConfig | None = None,
     path: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> EffectiveSettings:
-    """Resolve effective settings: flags > environment > config > defaults."""
+    """Resolve effective translation settings: flags > environment > config > defaults."""
     environ = os.environ if env is None else env
     target = Path(path).expanduser() if path else Path(
         environ.get("PAPERFORGE_TRANS_CONFIG") or config_path()
@@ -190,38 +169,10 @@ def resolve_settings(
     resolved_key = pick(
         "api_key", api_key, ("PAPERFORGE_TRANS_API_KEY", "OPENAI_API_KEY"), config.api_key, ""
     )
-    resolved_provider = pick(
-        "ocr_provider",
-        ocr_provider,
-        ("PAPERFORGE_TRANS_OCR_PROVIDER",),
-        config.ocr_provider,
-        DEFAULT_OCR_PROVIDER,
-    )
-    if resolved_provider not in OCR_PROVIDERS:
-        raise ConfigError(f"invalid OCR provider {resolved_provider!r}; choose from {', '.join(OCR_PROVIDERS)}")
-    env_token, env_key = "", ""
-    if resolved_provider == "mineru-api":
-        if environ.get("MINERU_API_KEY"):
-            env_token, env_key = environ["MINERU_API_KEY"], "MINERU_API_KEY"
-    elif resolved_provider == "paddleocr":
-        for key in ("PADDLEOCR_ACCESS_TOKEN", "PADDLEOCR_API_TOKEN"):
-            if environ.get(key):
-                env_token, env_key = environ[key], key
-                break
-    config_token = config.ocr_token if resolved_provider == config.ocr_provider else ""
-    if env_token:
-        resolved_token, token_source = env_token, f"env:{env_key}"
-    elif config_token:
-        resolved_token, token_source = config_token, "config"
-    else:
-        resolved_token, token_source = "", "none"
-    sources["ocr_token"] = token_source
     return EffectiveSettings(
         base_url=resolved_base,
         model=resolved_model,
         api_key=resolved_key,
-        ocr_provider=resolved_provider,
-        ocr_token=resolved_token,
         config_path=target,
         config_exists=exists,
         sources=sources,

@@ -8,9 +8,16 @@ on:
 permissions:
   contents: read
 
+env:
+  OCR_REF: v0.1.6
+  SDK_REF: v0.1.2
+
 jobs:
   desktop:
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: PaperForge-trans
     strategy:
       fail-fast: false
       matrix:
@@ -29,11 +36,28 @@ jobs:
             arch: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: PaperForge-trans
+      - uses: actions/checkout@v4
+        with:
+          repository: LLLin000/PaperForge-sdk
+          ref: ${{ env.SDK_REF }}
+          path: PaperForge-sdk
       - uses: actions/checkout@v4
         with:
           repository: LLLin000/PaperForge-ocr
-          ref: main
-          path: vendor/PaperForge-ocr
+          ref: ${{ env.OCR_REF }}
+          path: PaperForge-trans/vendor/PaperForge-ocr
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          if [ "$tag" != "$cargo_ver" ]; then
+            echo "Tag version ($tag) does not match Cargo.toml version ($cargo_ver)" >&2
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -44,10 +68,42 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
       - run: cargo run --manifest-path packager/Cargo.toml --release --locked -- --ocr-src vendor/PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
+      - name: Verify extracted archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          zip_file="$(ls dist-desktop/*.zip | head -n1)"
+          unzip -q "$zip_file" -d "$tmp"
+          app_dir="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+          "$app_dir/paperforge-trans" --version
+          doctor_json="$("$app_dir/paperforge-trans" doctor --json)"
+          echo "$doctor_json"
+          python -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True, d' "$doctor_json"
+      - name: Verify extracted archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("pft-verify-" + [System.Guid]::NewGuid().ToString("N"))
+          try {
+            $zipFile = Get-ChildItem "dist-desktop/*.zip" | Select-Object -First 1 -ExpandProperty FullName
+            Expand-Archive -Path $zipFile -DestinationPath $tmp -Force
+            $appDir = Get-ChildItem $tmp -Directory | Select-Object -First 1 -ExpandProperty FullName
+            & (Join-Path $appDir "paperforge-trans.exe") --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $doctorJson = & (Join-Path $appDir "paperforge-trans.exe") doctor --json | Out-String
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host $doctorJson
+            python -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True, d' $doctorJson
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
-          path: dist-desktop/*.zip
+          path: PaperForge-trans/dist-desktop/*.zip
 
   github-release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -62,7 +118,7 @@ jobs:
           merge-multiple: true
       - run: |
           cd release-assets
-          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS.txt
+          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum | sed -E 's|^([0-9a-f]+ [ *])\./|\1|' > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:

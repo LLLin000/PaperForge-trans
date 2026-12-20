@@ -40,14 +40,16 @@ def ensure_bundle(
     pdf_path: Path,
     bundle_dir: Path,
     *,
-    provider: str = "paddleocr",
+    provider: str | None = None,
     provider_config: dict[str, object] | None = None,
     progress: Callable[[str, dict[str, object]], None] | None = None,
     cancel_event: Any = None,
 ) -> Any:
     from paperforge_ocr import EngineOptions, parse_document
+    from paperforge_ocr.providers import default_provider_for
     from paperforge_ocr.providers.base import ProviderCancelled
 
+    resolved_provider = provider or default_provider_for(pdf_path)
     bundle_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = Path(bundle_dir) / "trans_source.json"
     resolved = Path(bundle_dir) / "derived" / "resolved_document.json"
@@ -61,7 +63,7 @@ def ensure_bundle(
             pdf_path,
             bundle_dir,
             pdf_path=pdf_path,
-            provider=provider,
+            provider=resolved_provider,
             provider_config=provider_config,
             options=EngineOptions(
                 arbiter_mode="hybrid",

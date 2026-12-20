@@ -1,15 +1,17 @@
 [package]
 name = "paperforge-trans"
-version = "0.1.2"
+version = "0.1.4"
 edition = "2021"
+rust-version = "1.89"
 description = "PaperForge-trans desktop app built with Rune"
 license = "Apache-2.0"
 
 [[bin]]
-name = "paperforge-trans"
+name = "paperforge-trans-gui"
 path = "src/main.rs"
 
 [dependencies]
+paperforge-sdk = { path = "../../PaperForge-sdk" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f", default-features = false }
 serde = { version = "1", features = ["derive"] }

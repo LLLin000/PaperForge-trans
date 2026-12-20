@@ -134,7 +134,14 @@ pub fn build_units(layout: &LayoutSkeleton) -> Vec<TranslationUnit> {
         .collect();
     let mut floats_by_page: HashMap<u32, Vec<Rect>> = HashMap::new();
     for flt in &layout.floats {
-        floats_by_page.entry(flt.page).or_default().push(flt.rect);
+        if flt.rect.width() > 0.0 && flt.rect.height() > 0.0 {
+            floats_by_page.entry(flt.page).or_default().push(flt.rect);
+        }
+    }
+    for b in &layout.blocks {
+        if !is_translatable(b) && b.rect.width() > 0.0 && b.rect.height() > 0.0 {
+            floats_by_page.entry(b.page).or_default().push(b.rect);
+        }
     }
 
     fn float_between(
@@ -149,12 +156,15 @@ pub fn build_units(layout: &LayoutSkeleton) -> Vec<TranslationUnit> {
         if block.rect.y0 <= prev_block.rect.y1 {
             return false;
         }
+        let span = prev_block.rect.union(&block.rect);
         floats_by_page
             .get(&block.page)
             .map(|floats| {
-                floats
-                    .iter()
-                    .any(|f| f.y0 >= prev_block.rect.y1 - 1.0 && f.y1 <= block.rect.y0 + 1.0)
+                floats.iter().any(|f| {
+                    f.horizontal_overlap(&span) > 1.0
+                        && f.y0 >= prev_block.rect.y1 - 1.0
+                        && f.y1 <= block.rect.y0 + 1.0
+                })
             })
             .unwrap_or(false)
     }
@@ -178,7 +188,7 @@ pub fn build_units(layout: &LayoutSkeleton) -> Vec<TranslationUnit> {
                 };
                 if let Some(prev_last) = &prev_last_id {
                     let prev_block = block_by_id.get(prev_last);
-                    let same_frame = block_frame.get(prev_last).is_some()
+                    let same_frame = block_frame.contains_key(prev_last)
                         && block_frame.get(prev_last) == block_frame.get(&block.block_id);
                     let same_band = prev_block
                         .map(|pb| {
@@ -343,5 +353,47 @@ mod tests {
         );
         assert_eq!(units[2].text, "Figure 1: setup more detail");
         assert_eq!(units[2].kind, "caption");
+    }
+
+    #[test]
+    fn float_between_requires_horizontal_overlap_and_blocks_non_float_obstacles() {
+        use crate::models::FloatRegion;
+
+        // Cross-column float in right column must NOT split left-column merge.
+        let mut l = layout(vec![
+            blk("b1", "body_paragraph", "first half", 100.0, 1, ""),
+            blk("b2", "body_paragraph", "second half", 200.0, 2, ""),
+        ]);
+        l.floats.push(FloatRegion {
+            float_id: "fig_right".into(),
+            kind: "figure".into(),
+            page: 1,
+            rect: Rect::new(300.0, 130.0, 500.0, 190.0),
+            label: String::new(),
+        });
+        let units = build_units(&l);
+        assert_eq!(units.len(), 1, "cross-column float should not split merge");
+
+        // Same-column float MUST split merge.
+        l.floats.push(FloatRegion {
+            float_id: "fig_left".into(),
+            kind: "figure".into(),
+            page: 1,
+            rect: Rect::new(60.0, 130.0, 240.0, 190.0),
+            label: String::new(),
+        });
+        let units = build_units(&l);
+        assert_eq!(units.len(), 2, "same-column float should split merge");
+
+        // Non-float, non-translatable obstacle in same column MUST split merge.
+        let mut obs = blk("obs1", "unknown", "Sidebar content", 130.0, 99, "");
+        obs.rect = Rect::new(60.0, 130.0, 240.0, 190.0);
+        let l_obs = layout(vec![
+            blk("b1", "body_paragraph", "first half", 100.0, 1, ""),
+            obs,
+            blk("b2", "body_paragraph", "second half", 200.0, 2, ""),
+        ]);
+        let units = build_units(&l_obs);
+        assert_eq!(units.len(), 2, "non-float obstacle should split merge");
     }
 }

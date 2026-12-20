@@ -9,10 +9,10 @@ use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
-static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
-static PDFIUM_INIT: Mutex<()> = Mutex::new(());
+static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
+const MAX_PREVIEW_DPI: f64 = 400.0;
 
 fn platform_library_names() -> &'static [&'static str] {
     #[cfg(target_os = "windows")]
@@ -129,35 +129,16 @@ pub fn preview_engine_available() -> bool {
     pdfium().is_ok()
 }
 
-fn pdfium() -> Result<&'static Pdfium, String> {
-    if let Some(instance) = PDFIUM.get() {
-        return Ok(instance);
-    }
-    let _guard = PDFIUM_INIT
-        .lock()
-        .map_err(|_| "PDF preview engine lock poisoned".to_string())?;
-    if let Some(instance) = PDFIUM.get() {
-        return Ok(instance);
-    }
+fn init_pdfium() -> Result<Pdfium, String> {
     let mut errors: Vec<String> = Vec::new();
     for path in candidate_libraries() {
         match Pdfium::bind_to_library(&path) {
-            Ok(bindings) => {
-                let _ = PDFIUM.set(Pdfium::new(bindings));
-                if let Some(instance) = PDFIUM.get() {
-                    return Ok(instance);
-                }
-            }
+            Ok(bindings) => return Ok(Pdfium::new(bindings)),
             Err(error) => errors.push(format!("{}: {error}", path.display())),
         }
     }
     match Pdfium::bind_to_system_library() {
-        Ok(bindings) => {
-            let _ = PDFIUM.set(Pdfium::new(bindings));
-            if let Some(instance) = PDFIUM.get() {
-                return Ok(instance);
-            }
-        }
+        Ok(bindings) => return Ok(Pdfium::new(bindings)),
         Err(error) => errors.push(format!("system library: {error}")),
     }
     Err(format!(
@@ -168,6 +149,13 @@ fn pdfium() -> Result<&'static Pdfium, String> {
             format!(": {}", errors.join("; "))
         }
     ))
+}
+
+fn pdfium() -> Result<&'static Pdfium, String> {
+    PDFIUM
+        .get_or_init(init_pdfium)
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn write_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
@@ -251,9 +239,11 @@ pub fn render_previews(
     pages: Option<&[u32]>,
     dpi: f64,
 ) -> Result<Vec<PathBuf>, String> {
-    if !dpi.is_finite() || dpi <= 0.0 {
-        return Err(format!("invalid dpi: {dpi}"));
-    }
+    let dpi = if dpi.is_finite() && dpi > 0.0 {
+        dpi.min(MAX_PREVIEW_DPI)
+    } else {
+        110.0
+    };
     let engine = match pdfium() {
         Ok(engine) => engine,
         Err(error) => {
@@ -322,8 +312,8 @@ mod tests {
         let reader = decoder.read_info().unwrap();
         let info = reader.info();
         let (w, h) = (info.width, info.height);
-        assert!(w >= 90 && w <= 120, "unexpected preview width {w}");
-        assert!(h >= 130 && h <= 160, "unexpected preview height {h}");
+        assert!((90..=120).contains(&w), "unexpected preview width {w}");
+        assert!((130..=160).contains(&h), "unexpected preview height {h}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

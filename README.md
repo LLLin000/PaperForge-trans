@@ -31,19 +31,23 @@ paperforge-trans doctor
 paperforge-trans translate paper.pdf --output out
 ```
 
-`setup` 会引导并验证：
+`setup` 只配置**翻译 API**：默认本地 Ollama `http://127.0.0.1:11434/v1` + `hy-mt2-translate:latest`（无需 API Key）；也可填云端 OpenAI 兼容地址、模型和 Key。保存前会实际发一条测试翻译。
 
-1. **翻译 API**：默认本地 Ollama `http://127.0.0.1:11434/v1` + `hy-mt2-translate:latest`（无需 API Key）；也可填云端 OpenAI 兼容地址、模型和 Key。保存前会实际发一条测试翻译。
-2. **OCR 版式解析**：PaddleOCR API / MinerU 本机 / MinerU 云端 API，并显示对应的官方获取入口：
+**OCR 接口、提供商、凭证与状态全部归 PaperForge-ocr 所有**，trans 不再重复定义或保存：`paperforge-trans` 只接受 `--ocr-provider` / `--ocr-config` / `--ocr-config-file` 透传，或复用 `--bundle`。在发行包解压目录内查看 OCR 状态（Windows 使用 `.\ocr\paperforge-ocr.exe`，macOS/Linux 使用 `./ocr/paperforge-ocr`）：
 
-| 服务 | 获取 Token / 安装入口 |
-|---|---|
-| PaddleOCR API | [PaddleOCR 服务页面（API 示例中获取 Token）](https://aistudio.baidu.com/paddleocr/task) · [星河社区 Access Token](https://aistudio.baidu.com/account/accessToken) |
-| MinerU 云端 API | [MinerU API Key / Token 管理](https://mineru.net/apiManage/token) · [API 文档](https://mineru.net/apiManage/docs) |
-| MinerU 本机 | [MinerU 安装与 CLI 文档](https://opendatalab.github.io/MinerU/usage/cli_tools/) · [GitHub](https://github.com/opendatalab/MinerU) |
-| 本地翻译 | [Ollama 下载](https://ollama.com/download) · [Ollama 模型库](https://ollama.com/search) |
+```powershell
+# Windows（发行包根目录）
+.\ocr\paperforge-ocr.exe providers --json   # 统一 provider 能力、ready/state、reason、credential_env、help_url
+.\ocr\paperforge-ocr.exe doctor --json      # 运行时依赖、模型 bundle、provider_status
 
-配置保存到系统标准配置目录（Windows `%APPDATA%\paperforge-trans\config.toml`、macOS `~/Library/Application Support/paperforge-trans/config.toml`、Linux `$XDG_CONFIG_HOME` 或 `~/.config/paperforge-trans/config.toml`），权限 0600；也可用 `PAPERFORGE_TRANS_CONFIG` 指定路径。优先级：命令行参数 > 环境变量 > 配置文件 > 默认值。首次 `translate` 在交互终端中且没有配置文件时会自动启动 `setup`。
+# macOS / Linux（发行包根目录）
+./ocr/paperforge-ocr providers --json
+./ocr/paperforge-ocr doctor --json
+```
+
+OCR 侧环境变量（如 `PADDLEOCR_ACCESS_TOKEN`、`MINERU_API_KEY`）由 PaperForge-ocr provider 直接读取；trans 不解析、不落盘。入口链接见 [OCR_PROVIDER_RESEARCH.md](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。本地翻译入口：[Ollama 下载](https://ollama.com/download) · [Ollama 模型库](https://ollama.com/search)。
+
+翻译配置保存到系统标准配置目录（Windows `%APPDATA%\paperforge-trans\config.toml`、macOS `~/Library/Application Support/paperforge-trans/config.toml`、Linux `$XDG_CONFIG_HOME` 或 `~/.config/paperforge-trans/config.toml`），在 Unix 系统上使用权限 `0600`（Windows 下依赖用户目录默认 ACL）；也可用 `PAPERFORGE_TRANS_CONFIG` 指定路径。优先级：命令行参数 > 环境变量 > 配置文件 > 默认值。首次 `translate` 在交互终端中且没有配置文件时会自动启动 `setup`。
 
 OCR 服务会将 PDF 上传到对应服务端；具体条款与配额由服务方决定。发布包未做商业代码签名：Windows 可能提示 SmartScreen；当前不发布 PyPI，仅发布 CLI 便携包。
 
@@ -57,7 +61,7 @@ cargo test
 target/release/paperforge-trans.exe setup
 ```
 
-OCR 仍由 PaperForge-ocr（Python）负责：Rust CLI 自动查找 `PAPERFORGE_OCR_BIN`、同目录或 `ocr/` 下的 `paperforge-ocr(.exe)`、PATH 中的 `paperforge-ocr`，或回退到 `python -m paperforge_ocr.cli`。预览优先用 `pdfium-render` 动态加载 Pdfium（自动查找 `PAPERFORGE_TRANS_PDFIUM`、同目录库、`ocr/` 内库、pypdfium2 的 `pdfium.dll/libpdfium`），加载失败时回退 Python pypdfium2；发布包会把 Pdfium 放在二进制旁。Python 参考实现（`src/paperforge_trans/`）保留用于基线对比；其开发依赖为 `paperforge-ocr`、`requests`、`reportlab`、`pypdf`。
+OCR 仍由 PaperForge-ocr（Python）负责：Rust CLI 自动查找 `PAPERFORGE_OCR_BIN`、同目录或 `ocr/` 下的 `paperforge-ocr(.exe)`、PATH 中的 `paperforge-ocr`，或回退到 `python -m paperforge_ocr.cli`。预览优先用 `pdfium-render` 动态加载 Pdfium（自动查找 `PAPERFORGE_TRANS_PDFIUM`、同目录库、`ocr/` 内库、pypdfium2 的 `pdfium.dll/libpdfium`），加载失败时回退 Python pypdfium2；发布包会把 Pdfium 放在二进制旁。Python 参考实现（`src/paperforge_trans/`）保留用于基线对比；注意 `pip install -e .` 安装的是遗留 Python CLI 参考实现，而 GitHub Releases 分发的是 Rust CLI。其开发依赖为 `paperforge-ocr`、`requests`、`reportlab`、`pypdf`。
 
 ### 构建发布包（Rust packager）
 
@@ -85,7 +89,7 @@ paperforge-trans setup
 # 使用已保存配置
 paperforge-trans translate paper.pdf --output out --from en --to zh
 
-# 跳过翻译 API 的 smoke test（首次 OCR 仍需凭据，或传入已有 bundle）
+# 跳过翻译 API 的 smoke test（自动 OCR 仍需 OCR provider 就绪，或传入已有 bundle）
 paperforge-trans translate paper.pdf --output out --provider mock --events
 
 # 命令行/环境变量临时覆盖配置（本地 Ollama 无需 Key）
@@ -110,7 +114,7 @@ paperforge-trans doctor --json
 
 产物：`out/translated.pdf`、`out/translation.json`、`out/layout.json`、`out/previews/page_*.png`。
 
-OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.8`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 4.x Python SDK / 3.x legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1，端点不可用时回退 v4；读取 `MINERU_API_KEY`）。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；MinerU 本地/云端限制取决于安装版本/API 配额。配置细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR 提供商由 PaperForge-ocr 负责：`paddleocr`（托管文档解析，默认模型 `PaddleOCR-VL-1.8`；读取 `PADDLEOCR_ACCESS_TOKEN` 或 `PADDLEOCR_API_TOKEN`）、`mineru`（本地 MinerU 4.x Python SDK / 3.x legacy CLI）和 `mineru-api`（默认 MinerU 4.x Tasks v1，端点不可用时回退 v4；读取 `MINERU_API_KEY` 或 OpenXLab AK/SK）。在发行包中运行 `./ocr/paperforge-ocr providers --json`（Windows：`.\ocr\paperforge-ocr.exe providers --json`）是所有 provider 能力和状态的唯一机器可读来源；trans 只透传名称/配置。PaddleOCR 上传超过 50 MB 会被拒绝；超过 100 页会告警；MinerU 本地/云端限制取决于安装版本/API 配额。配置细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
 
 ## 测试
 

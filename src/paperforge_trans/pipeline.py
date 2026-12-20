@@ -90,6 +90,7 @@ def _build_translation_payload(
     units: Sequence[TranslationUnit],
     typeset: TypesetResult,
     provider_name: str,
+    bundle_dir: Path | None = None,
     performance: dict[str, object] | None = None,
 ) -> dict[str, object]:
     lines_by_unit: dict[str, list[dict[str, object]]] = defaultdict(list)
@@ -125,6 +126,7 @@ def _build_translation_payload(
         "schema_version": SCHEMA_VERSION,
         "doc_id": layout.doc_id,
         "source_pdf": str(request.pdf_path),
+        "bundle_dir": str(bundle_dir if bundle_dir is not None else request.bundle_dir),
         "source_lang": request.source_lang,
         "target_lang": request.target_lang,
         "provider": provider_name,
@@ -210,11 +212,12 @@ def transform(
             f"{bundle_dir.name}_{source_fingerprint(pdf_path)['sha256'][:8]}"
         )
     if not bundle_is_ready(bundle_dir):
-        provider_name = request.ocr_provider
-        if provider_name is None:
-            raise RuntimeError(
-                "OCR bundle is missing; set TransformRequest.ocr_provider to parse the PDF."
-            )
+        if request.ocr_provider is not None:
+            provider_name = request.ocr_provider
+        else:
+            from paperforge_ocr.providers import default_provider_for
+
+            provider_name = default_provider_for(pdf_path)
         check_cancel()
         emit("ocr_start", {"provider": provider_name, "bundle_dir": str(bundle_dir)})
         started = time.perf_counter()
@@ -464,6 +467,7 @@ def transform(
         units=units,
         typeset=typeset,
         provider_name=provider.name,
+        bundle_dir=bundle_dir,
         performance=performance,
     )
     _write_json(translation_json, payload)

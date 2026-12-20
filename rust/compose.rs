@@ -77,20 +77,59 @@ fn inherited<'a>(doc: &'a Document, page_id: ObjectId, key: &[u8]) -> Option<&'a
     None
 }
 
+fn inherited_box(
+    doc: &Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Option<Result<[f64; 4], String>> {
+    let raw = inherited(doc, page_id, key)?;
+    let arr = match raw {
+        Object::Array(a) => a,
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Array(a)) => a,
+            _ => {
+                return Some(Err(format!(
+                    "invalid {} reference",
+                    String::from_utf8_lossy(key)
+                )))
+            }
+        },
+        _ => {
+            return Some(Err(format!(
+                "invalid {} object",
+                String::from_utf8_lossy(key)
+            )))
+        }
+    };
+    let nums: Vec<f64> = arr.iter().filter_map(|o| obj_f64(doc, o)).collect();
+    if nums.len() < 4 || nums.iter().take(4).any(|v| !v.is_finite()) {
+        return Some(Err(format!("degenerate {}", String::from_utf8_lossy(key))));
+    }
+    Some(Ok([
+        nums[0].min(nums[2]),
+        nums[1].min(nums[3]),
+        nums[0].max(nums[2]),
+        nums[1].max(nums[3]),
+    ]))
+}
+
 fn page_geometry(doc: &Document, page_id: ObjectId) -> Result<PageGeometry, String> {
-    let mb = inherited(doc, page_id, b"MediaBox")
-        .and_then(|o| match o {
-            Object::Array(a) => Some(a.clone()),
-            Object::Reference(id) => match doc.get_object(*id) {
-                Ok(Object::Array(a)) => Some(a.clone()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .ok_or_else(|| "page has no MediaBox".to_string())?;
-    let nums: Vec<f64> = mb.iter().map(|o| obj_f64(doc, o).unwrap_or(0.0)).collect();
-    if nums.len() < 4 {
-        return Err("degenerate MediaBox".into());
+    let mb = inherited_box(doc, page_id, b"MediaBox")
+        .ok_or_else(|| "page has no MediaBox".to_string())??;
+    let mut box_rect = mb;
+    if let Some(Ok(cb)) = inherited_box(doc, page_id, b"CropBox") {
+        let ix0 = mb[0].max(cb[0]);
+        let iy0 = mb[1].max(cb[1]);
+        let ix1 = mb[2].min(cb[2]);
+        let iy1 = mb[3].min(cb[3]);
+        if ix1 > ix0 && iy1 > iy0 {
+            box_rect = [ix0, iy0, ix1, iy1];
+        }
+    }
+    let width = box_rect[2] - box_rect[0];
+    let height = box_rect[3] - box_rect[1];
+    if width <= 0.0 || height <= 0.0 {
+        return Err("degenerate page box".into());
     }
     let rotation = inherited(doc, page_id, b"Rotate")
         .and_then(|o| obj_f64(doc, o))
@@ -98,11 +137,11 @@ fn page_geometry(doc: &Document, page_id: ObjectId) -> Result<PageGeometry, Stri
         .unwrap_or(0)
         .rem_euclid(360);
     Ok(PageGeometry {
-        width: nums[2] - nums[0],
-        height: nums[3] - nums[1],
+        width,
+        height,
         rotation,
-        left: nums[0],
-        bottom: nums[1],
+        left: box_rect[0],
+        bottom: box_rect[1],
     })
 }
 
@@ -153,8 +192,10 @@ fn operand_text(obj: &Object) -> String {
 fn decode_pdf_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -187,26 +228,42 @@ fn text_units(text: &str) -> f64 {
     text.chars().map(char_weight).sum()
 }
 
-fn show_operand_text(operands: &[Object], op: &str) -> String {
+fn show_operand_text_and_kern(
+    operands: &[Object],
+    op: &str,
+    font_size: f64,
+    h_scale: f64,
+) -> (String, f64) {
     match op {
-        "Tj" | "'" => operands.first().map(operand_text).unwrap_or_default(),
-        "\"" => operands.get(2).map(operand_text).unwrap_or_default(),
+        "Tj" | "'" => (operands.first().map(operand_text).unwrap_or_default(), 0.0),
+        "\"" => (operands.get(2).map(operand_text).unwrap_or_default(), 0.0),
         "TJ" => match operands.first() {
-            Some(Object::Array(items)) => items
-                .iter()
-                .filter_map(|i| match i {
-                    Object::String(..) => Some(operand_text(i)),
-                    _ => None,
-                })
-                .collect(),
-            _ => String::new(),
+            Some(Object::Array(items)) => {
+                let mut text = String::new();
+                let mut kern_pts = 0.0f64;
+                for item in items {
+                    match item {
+                        Object::String(..) => text.push_str(&operand_text(item)),
+                        Object::Integer(v) => {
+                            kern_pts += -(*v as f64 / 1000.0) * font_size * h_scale;
+                        }
+                        Object::Real(v) => {
+                            kern_pts += -(*v as f64 / 1000.0) * font_size * h_scale;
+                        }
+                        _ => {}
+                    }
+                }
+                (text, kern_pts)
+            }
+            _ => (String::new(), 0.0),
         },
-        _ => String::new(),
+        _ => (String::new(), 0.0),
     }
 }
 
 fn text_bbox(
     text: &str,
+    extra_advance: f64,
     tm: [f64; 6],
     ctm: [f64; 6],
     font_size: f64,
@@ -216,7 +273,7 @@ fn text_bbox(
     if text.is_empty() {
         return None;
     }
-    let advance = text_units(text) * font_size * h_scale;
+    let advance = text_units(text) * font_size * h_scale + extra_advance;
     let m = mat_mul(ctm, tm);
     let pts = [
         apply_mat(m, 0.0, rise),
@@ -249,17 +306,36 @@ fn operands6(operands: &[Object]) -> Option<[f64; 6]> {
     Some(std::array::from_fn(|i| as_float(&operands[i], 0.0)))
 }
 
+#[derive(Clone, Copy)]
+struct GState {
+    ctm: [f64; 6],
+    tm: [f64; 6],
+    tlm: [f64; 6],
+    font_size: f64,
+    h_scale: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+    leading: f64,
+    rise: f64,
+}
+
 /// Pure port of the Python loop. Returns (kept operations, removed count).
 fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>, usize) {
     if rects.is_empty() {
         return (ops, 0);
     }
-    let mut ctm = IDENTITY;
-    let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
-    let mut tm = IDENTITY;
-    let mut tlm = IDENTITY;
-    let (mut font_size, mut h_scale, mut char_spacing, mut word_spacing, mut leading, mut rise) =
-        (1.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut state = GState {
+        ctm: IDENTITY,
+        tm: IDENTITY,
+        tlm: IDENTITY,
+        font_size: 1.0,
+        h_scale: 1.0,
+        char_spacing: 0.0,
+        word_spacing: 0.0,
+        leading: 0.0,
+        rise: 0.0,
+    };
+    let mut state_stack: Vec<GState> = Vec::new();
     let mut in_text = false;
     let mut removed = 0usize;
     let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
@@ -267,21 +343,21 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
     for op in ops {
         let operator = op.operator.as_str();
         match operator {
-            "q" => ctm_stack.push(ctm),
+            "q" => state_stack.push(state),
             "Q" => {
-                if let Some(m) = ctm_stack.pop() {
-                    ctm = m;
+                if let Some(saved) = state_stack.pop() {
+                    state = saved;
                 }
             }
             "cm" => {
                 if let Some(m) = operands6(&op.operands) {
-                    ctm = mat_mul(ctm, m);
+                    state.ctm = mat_mul(state.ctm, m);
                 }
             }
             "BT" => {
                 in_text = true;
-                tm = IDENTITY;
-                tlm = IDENTITY;
+                state.tm = IDENTITY;
+                state.tlm = IDENTITY;
                 out.push(op);
                 continue;
             }
@@ -299,14 +375,14 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
         match operator {
             "Tf" => {
                 if op.operands.len() >= 2 {
-                    font_size = as_float(&op.operands[1], 1.0).abs();
+                    state.font_size = as_float(&op.operands[1], 1.0).abs();
                 }
                 out.push(op);
             }
             "Tm" => {
                 if let Some(m) = operands6(&op.operands) {
-                    tm = m;
-                    tlm = m;
+                    state.tm = m;
+                    state.tlm = m;
                 }
                 out.push(op);
             }
@@ -316,62 +392,75 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                         as_float(&op.operands[0], 0.0),
                         as_float(&op.operands[1], 0.0),
                     );
-                    tlm = mat_mul(tlm, mat_translate(tx, ty));
-                    tm = tlm;
+                    state.tlm = mat_mul(state.tlm, mat_translate(tx, ty));
+                    state.tm = state.tlm;
                     if operator == "TD" {
-                        leading = -ty;
+                        state.leading = -ty;
                     }
                 }
                 out.push(op);
             }
             "T*" => {
-                tlm = mat_mul(tlm, mat_translate(0.0, -leading));
-                tm = tlm;
+                state.tlm = mat_mul(state.tlm, mat_translate(0.0, -state.leading));
+                state.tm = state.tlm;
                 out.push(op);
             }
             "TL" => {
                 if let Some(v) = op.operands.first() {
-                    leading = as_float(v, 0.0);
+                    state.leading = as_float(v, 0.0);
                 }
                 out.push(op);
             }
             "Tc" => {
                 if let Some(v) = op.operands.first() {
-                    char_spacing = as_float(v, 0.0);
+                    state.char_spacing = as_float(v, 0.0);
                 }
                 out.push(op);
             }
             "Tw" => {
                 if let Some(v) = op.operands.first() {
-                    word_spacing = as_float(v, 0.0);
+                    state.word_spacing = as_float(v, 0.0);
                 }
                 out.push(op);
             }
             "Tz" => {
                 if let Some(v) = op.operands.first() {
-                    h_scale = as_float(v, 100.0) / 100.0;
+                    state.h_scale = as_float(v, 100.0) / 100.0;
                 }
                 out.push(op);
             }
             "Ts" => {
                 if let Some(v) = op.operands.first() {
-                    rise = as_float(v, 0.0);
+                    state.rise = as_float(v, 0.0);
                 }
                 out.push(op);
             }
             "Tj" | "TJ" | "'" | "\"" => {
                 if operator == "'" || operator == "\"" {
                     if operator == "\"" && op.operands.len() >= 2 {
-                        word_spacing = as_float(&op.operands[0], 0.0);
-                        char_spacing = as_float(&op.operands[1], 0.0);
+                        state.word_spacing = as_float(&op.operands[0], 0.0);
+                        state.char_spacing = as_float(&op.operands[1], 0.0);
                     }
-                    tlm = mat_mul(tlm, mat_translate(0.0, -leading));
-                    tm = tlm;
+                    state.tlm = mat_mul(state.tlm, mat_translate(0.0, -state.leading));
+                    state.tm = state.tlm;
                 }
-                let text = show_operand_text(&op.operands, operator);
-                let hit = text_bbox(&text, tm, ctm, font_size, h_scale, rise)
-                    .map(|b| bbox_hits(b, rects))
-                    .unwrap_or(false);
+                let (text, kern_pts) = show_operand_text_and_kern(
+                    &op.operands,
+                    operator,
+                    state.font_size,
+                    state.h_scale,
+                );
+                let hit = text_bbox(
+                    &text,
+                    kern_pts,
+                    state.tm,
+                    state.ctm,
+                    state.font_size,
+                    state.h_scale,
+                    state.rise,
+                )
+                .map(|b| bbox_hits(b, rects))
+                .unwrap_or(false);
                 if hit {
                     removed += 1;
                     match operator {
@@ -388,10 +477,11 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                 } else {
                     out.push(op);
                 }
-                let advance = text_units(&text) * font_size * h_scale
-                    + char_spacing * (text.chars().count().saturating_sub(1) as f64)
-                    + word_spacing * (text.matches(' ').count() as f64);
-                tm = mat_mul(tm, mat_translate(advance, 0.0));
+                let advance = text_units(&text) * state.font_size * state.h_scale
+                    + kern_pts
+                    + state.char_spacing * (text.chars().count().saturating_sub(1) as f64)
+                    + state.word_spacing * (text.matches(' ').count() as f64);
+                state.tm = mat_mul(state.tm, mat_translate(advance, 0.0));
             }
             _ => out.push(op),
         }
@@ -399,27 +489,45 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
     (out, removed)
 }
 
-fn strip_page_text(doc: &mut Document, page_id: ObjectId, rects: &[[f64; 4]]) -> usize {
+fn strip_page_text(
+    doc: &mut Document,
+    page_no: u32,
+    page_id: ObjectId,
+    rects: &[[f64; 4]],
+) -> Result<usize, String> {
     if rects.is_empty() {
-        return 0;
+        return Ok(0);
+    }
+    let has_contents = doc
+        .get_dictionary(page_id)
+        .map(|d| d.has(b"Contents"))
+        .unwrap_or(false);
+    if !has_contents {
+        return Ok(0);
     }
     let content = match doc.get_and_decode_page_content(page_id) {
         Ok(c) => c,
-        Err(_) => return 0,
+        Err(e) => {
+            eprintln!(
+                "warning: page {page_no}: failed to decode content stream for text strip: {e}"
+            );
+            return Ok(0);
+        }
     };
     let (kept, removed) = strip_operations(content.operations, rects);
     if removed == 0 {
-        return 0;
+        return Ok(0);
     }
-    let encoded = match (Content { operations: kept }).encode() {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
+    let encoded = (Content { operations: kept })
+        .encode()
+        .map_err(|e| format!("page {page_no}: failed to encode stripped content stream: {e}"))?;
     let id = doc.add_object(Object::Stream(Stream::new(Dictionary::new(), encoded)));
-    if let Ok(page) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
-        page.set("Contents", Object::Reference(id));
-    }
-    removed
+    let page = doc
+        .get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| format!("page {page_no}: cannot update /Contents: {e}"))?;
+    page.set("Contents", Object::Reference(id));
+    Ok(removed)
 }
 
 // --- overlay drawing -------------------------------------------------------
@@ -519,8 +627,13 @@ fn draw_line(
             None => 0.0,
         };
         if line.char_spacing != 0.0 {
+            let spacing = if script.is_some() {
+                0.0
+            } else {
+                line.char_spacing
+            };
             ops.push(Op::SetCharacterSpacing {
-                multiplier: line.char_spacing as f32,
+                multiplier: spacing as f32,
             });
         }
         ops.push(Op::SetLineOffset {
@@ -711,26 +824,54 @@ fn page_resources_with_xobject(
     page_id: ObjectId,
     name: &[u8],
     form_id: ObjectId,
-) -> Dictionary {
+) -> Result<Dictionary, String> {
     let mut resources = match inherited(doc, page_id, b"Resources") {
+        None | Some(Object::Null) => Dictionary::new(),
         Some(Object::Dictionary(d)) => d.clone(),
         Some(Object::Reference(id)) => match doc.get_object(*id) {
             Ok(Object::Dictionary(d)) => d.clone(),
-            _ => Dictionary::new(),
+            Ok(other) => {
+                return Err(format!(
+                    "page /Resources reference {:?} is not a dictionary ({other:?})",
+                    id
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot resolve page /Resources reference {:?}: {e}",
+                    id
+                ));
+            }
         },
-        _ => Dictionary::new(),
+        Some(other) => {
+            return Err(format!("page /Resources is not a dictionary ({other:?})"));
+        }
     };
     let mut xobjects = match resources.get(b"XObject") {
+        Err(_) | Ok(Object::Null) => Dictionary::new(),
         Ok(Object::Dictionary(d)) => d.clone(),
         Ok(Object::Reference(id)) => match doc.get_object(*id) {
             Ok(Object::Dictionary(d)) => d.clone(),
-            _ => Dictionary::new(),
+            Ok(other) => {
+                return Err(format!(
+                    "page /XObject reference {:?} is not a dictionary ({other:?})",
+                    id
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot resolve page /XObject reference {:?}: {e}",
+                    id
+                ));
+            }
         },
-        _ => Dictionary::new(),
+        Ok(other) => {
+            return Err(format!("page /XObject is not a dictionary ({other:?})"));
+        }
     };
     xobjects.set(name, Object::Reference(form_id));
     resources.set("XObject", Object::Dictionary(xobjects));
-    resources
+    Ok(resources)
 }
 
 fn pages_root(doc: &Document) -> Result<ObjectId, String> {
@@ -756,9 +897,19 @@ pub fn compose_pdf(
         .map_err(|e| format!("cannot read {}: {e}", source_pdf.display()))?;
     let mut doc = Document::load_mem(&bytes)
         .or_else(|_| Document::load_mem_with_options(&bytes, lopdf::LoadOptions::with_password("")))
-        .map_err(|e| format!("cannot parse {}: {e}", source_pdf.display()))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("encrypt") || lower.contains("password") || lower.contains("decrypt")
+            {
+                "encrypted PDF requires a password".to_string()
+            } else {
+                format!("cannot parse {}: {msg}", source_pdf.display())
+            }
+        })?;
     if doc.is_encrypted() {
-        let _ = doc.decrypt("");
+        doc.decrypt("")
+            .map_err(|_| "encrypted PDF requires a password".to_string())?;
     }
 
     let src_pages = doc.get_pages();
@@ -819,7 +970,7 @@ pub fn compose_pdf(
             .get(page_no)
             .map(|rs| rs.iter().map(|r| map_layout_rect(r, &geom)).collect())
             .unwrap_or_default();
-        strip_page_text(&mut doc, *page_id, &rects);
+        strip_page_text(&mut doc, *page_no, *page_id, &rects)?;
     }
 
     // 2) Transparent overlay.
@@ -842,13 +993,12 @@ pub fn compose_pdf(
         let do_content = format!("q /{form_name} Do Q\n").into_bytes();
         if let Some(src_page_id) = src_pages.get(&page_no) {
             let resources =
-                page_resources_with_xobject(&doc, *src_page_id, form_name.as_bytes(), form_id);
-            if let Ok(page) = doc
+                page_resources_with_xobject(&doc, *src_page_id, form_name.as_bytes(), form_id)?;
+            let page = doc
                 .get_object_mut(*src_page_id)
                 .and_then(Object::as_dict_mut)
-            {
-                page.set("Resources", Object::Dictionary(resources));
-            }
+                .map_err(|e| format!("page {page_no}: cannot update /Resources: {e}"))?;
+            page.set("Resources", Object::Dictionary(resources));
             doc.add_page_contents(*src_page_id, do_content)
                 .map_err(|e| format!("cannot append overlay to page {page_no}: {e}"))?;
         } else {
@@ -1036,5 +1186,99 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(kept.iter().any(|o| o.operator == "T*"));
         assert!(!kept.iter().any(|o| o.operator == "'"));
+    }
+
+    #[test]
+    fn strip_handles_tj_kerning_and_q_state_restore() {
+        let ops = vec![
+            op("BT", vec![]),
+            op(
+                "Tf",
+                vec![Object::Name(b"F1".to_vec()), Object::Integer(10)],
+            ),
+            op("q", vec![]),
+            op(
+                "Tf",
+                vec![Object::Name(b"F2".to_vec()), Object::Integer(20)],
+            ),
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(50),
+                    Object::Integer(500),
+                ],
+            ),
+            op("Q", vec![]),
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(100),
+                    Object::Integer(700),
+                ],
+            ),
+            // Negative kerning pushes advance right by +5000/1000 * 10 = +50pt.
+            op(
+                "TJ",
+                vec![Object::Array(vec![
+                    Object::String(b"A".to_vec(), lopdf::StringFormat::Literal),
+                    Object::Integer(-5000),
+                    Object::String(b"B".to_vec(), lopdf::StringFormat::Literal),
+                ])],
+            ),
+            op("ET", vec![]),
+        ];
+        // Hit box at x=[150, 170] only intersects after the -5000 TJ kern shift!
+        let (_, removed) = strip_operations(ops, &[[150.0, 695.0, 170.0, 715.0]]);
+        assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn page_geometry_intersects_cropbox() {
+        let mut doc = Document::new();
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(600),
+                Object::Integer(800),
+            ],
+        );
+        page.set(
+            "CropBox",
+            vec![
+                Object::Integer(50),
+                Object::Integer(60),
+                Object::Integer(550),
+                Object::Integer(760),
+            ],
+        );
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let g = page_geometry(&doc, page_id).unwrap();
+        assert_eq!(g.left, 50.0);
+        assert_eq!(g.bottom, 60.0);
+        assert_eq!(g.width, 500.0);
+        assert_eq!(g.height, 700.0);
+    }
+
+    #[test]
+    fn page_resources_rejects_non_dict_resources() {
+        let mut doc = Document::new();
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Resources", Object::Integer(42));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let form_id = doc.add_object(Object::Null);
+        assert!(page_resources_with_xobject(&doc, page_id, b"PFOverlay1", form_id).is_err());
     }
 }

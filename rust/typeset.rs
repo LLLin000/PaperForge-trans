@@ -13,6 +13,7 @@
 //! compose); approx metrics (CJK = 1em) are used only when a face cannot be parsed.
 //! Coordinates are top-left origin, like Python.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -20,7 +21,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use printpdf::ParsedFont;
 
 use crate::models::{
-    role_in, Frame, LayoutSkeleton, Rect, TranslationUnit, BODY_ROLES, CAPTION_ROLES, HEADING_ROLES,
+    is_translatable, role_in, Frame, LayoutSkeleton, Rect, TranslationUnit, BODY_ROLES,
+    CAPTION_ROLES, HEADING_ROLES,
 };
 
 pub const FIT_SCALES: [f64; 6] = [1.0, 0.97, 0.94, 0.91, 0.88, 0.85];
@@ -105,11 +107,12 @@ impl Typography {
                 paths.push(spec.path.clone());
             }
         }
-        for spec in [&self.body_latin, &self.heading_latin, &self.fallback] {
-            if let Some(s) = spec {
-                if !paths.contains(&s.path) {
-                    paths.push(s.path.clone());
-                }
+        for s in [&self.body_latin, &self.heading_latin, &self.fallback]
+            .into_iter()
+            .flatten()
+        {
+            if !paths.contains(&s.path) {
+                paths.push(s.path.clone());
             }
         }
         paths
@@ -375,14 +378,91 @@ fn approx_char_em(ch: char) -> f64 {
 struct Measurer {
     typography: Typography,
     cache: HashMap<(String, i64, String), f64>,
+    /// Per-instance glyph advance cache in em units: (style_bucket, char) -> advance_em.
+    /// Avoids locking the global GLYPH_CACHE mutex or cloning FontSpec/PathBuf per char.
+    glyph_cache: RefCell<HashMap<(u8, char), f64>>,
+    fonts: Vec<(FontSpec, Option<Arc<ParsedFont>>)>,
 }
 
 impl Measurer {
     fn new(typography: &Typography) -> Self {
+        let fonts = typography
+            .specs()
+            .into_iter()
+            .map(|spec| {
+                let parsed = parsed_font(&spec);
+                (spec, parsed)
+            })
+            .collect();
         Self {
             typography: typography.clone(),
             cache: HashMap::new(),
+            glyph_cache: RefCell::new(HashMap::new()),
+            fonts,
         }
+    }
+
+    fn font_entry(&self, spec: &FontSpec) -> Option<&ParsedFont> {
+        self.fonts
+            .iter()
+            .find(|(s, _)| s == spec)
+            .and_then(|(_, f)| f.as_deref())
+    }
+
+    fn resolve_char_em(&self, style: &str, ch: char) -> f64 {
+        let style_bucket: u8 = if style == "title" || style == "heading" {
+            1
+        } else {
+            0
+        };
+        if let Some(&adv) = self.glyph_cache.borrow().get(&(style_bucket, ch)) {
+            return adv;
+        }
+        let cjk = is_cjk(ch);
+        let primary = self.typography.path_for(style, cjk);
+        let chosen_font: Option<&ParsedFont> = if ch.is_whitespace() {
+            self.font_entry(&primary)
+        } else {
+            let has_glyph = |spec: &FontSpec| -> Option<&ParsedFont> {
+                let font = self.font_entry(spec)?;
+                font.lookup_glyph_index(ch as u32)
+                    .filter(|&gid| gid != 0)
+                    .map(|_| font)
+            };
+            if let Some(font) = has_glyph(&primary) {
+                Some(font)
+            } else {
+                let other_primary = self.typography.path_for(style, !cjk);
+                let alternatives: [Option<&FontSpec>; 6] = [
+                    self.typography.fallback.as_ref(),
+                    Some(&other_primary),
+                    Some(&self.typography.body_cjk),
+                    Some(&self.typography.heading_cjk),
+                    self.typography.body_latin.as_ref(),
+                    self.typography.heading_latin.as_ref(),
+                ];
+                let found = alternatives
+                    .into_iter()
+                    .flatten()
+                    .find_map(has_glyph)
+                    .or_else(|| self.font_entry(&primary));
+                found
+            }
+        };
+        let adv = match chosen_font {
+            Some(font) => {
+                let upem = f64::from(font.font_metrics.units_per_em.max(1));
+                font.lookup_glyph_index(ch as u32)
+                    .filter(|&g| g != 0)
+                    .map(|gid| f64::from(font.get_horizontal_advance(gid)) / upem)
+                    .unwrap_or_else(|| approx_char_em(ch))
+            }
+            None => approx_char_em(ch),
+        };
+        self.glyph_cache
+            .borrow_mut()
+            .insert((style_bucket, ch), adv);
+        adv
     }
 
     fn width(&mut self, text: &str, font_size: f64, style: &str) -> f64 {
@@ -395,24 +475,16 @@ impl Measurer {
             return v;
         }
         let mut total = 0.0f64;
-        for run in styled_runs(text, style, &self.typography) {
-            let scale = run.script.map(|s| s.scale()).unwrap_or(1.0);
-            let run_fs = font_size * scale;
-            match parsed_font(&run.font) {
-                Some(font) => {
-                    let upem = f64::from(font.font_metrics.units_per_em.max(1));
-                    for ch in run.text.chars() {
-                        let adv = font
-                            .lookup_glyph_index(ch as u32)
-                            .filter(|&g| g != 0)
-                            .map(|gid| f64::from(font.get_horizontal_advance(gid)) / upem);
-                        total += adv.unwrap_or_else(|| approx_char_em(ch)) * run_fs;
-                    }
-                }
-                None => {
-                    for ch in run.text.chars() {
-                        total += approx_char_em(ch) * run_fs;
-                    }
+        if !text.contains('<') {
+            for ch in text.chars() {
+                total += self.resolve_char_em(style, ch) * font_size;
+            }
+        } else {
+            for (seg, script) in parse_rich_text(text) {
+                let scale = script.map(|s| s.scale()).unwrap_or(1.0);
+                let run_fs = font_size * scale;
+                for ch in seg.chars() {
+                    total += self.resolve_char_em(style, ch) * run_fs;
                 }
             }
         }
@@ -639,7 +711,7 @@ pub fn resolve_typography(
 pub fn font_source(spec: Option<&FontSpec>) -> Option<&'static str> {
     let spec = spec?;
     if let Ok(env) = std::env::var("PAPERFORGE_TRANS_FONT") {
-        if spec.path == PathBuf::from(&env) {
+        if spec.path == Path::new(&env) {
             return Some("PAPERFORGE_TRANS_FONT");
         }
     }
@@ -708,15 +780,16 @@ fn tokenize(line: &str) -> Vec<Token> {
                 continue;
             }
         }
+        if CLOSE_PUNCT.contains(ch) && (is_cjk(ch) || !pending_space) {
+            if let Some(last) = tokens.last_mut() {
+                last.text.push(ch);
+                pending_space = false;
+                i += 1;
+                continue;
+            }
+        }
         if is_cjk(ch) {
             i += 1;
-            if CLOSE_PUNCT.contains(ch) {
-                if let Some(last) = tokens.last_mut() {
-                    last.text.push(ch);
-                    pending_space = false;
-                    continue;
-                }
-            }
             let space_before = pending_space;
             pending_space = false;
             if let Some(last) = tokens.last_mut() {
@@ -752,6 +825,17 @@ fn tokenize(line: &str) -> Vec<Token> {
     tokens
 }
 
+fn wrap_script(seg: &str, script: Option<Script>) -> String {
+    if seg.is_empty() {
+        return String::new();
+    }
+    match script {
+        Some(Script::Sup) => format!("<sup>{seg}</sup>"),
+        Some(Script::Sub) => format!("<sub>{seg}</sub>"),
+        None => seg.to_string(),
+    }
+}
+
 fn split_token(
     token: &str,
     max_width: f64,
@@ -759,22 +843,42 @@ fn split_token(
     measurer: &mut Measurer,
     style: &str,
 ) -> Vec<String> {
-    let mut pieces: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in token.chars() {
-        if !cur.is_empty() {
-            let mut cand = cur.clone();
-            cand.push(ch);
-            if measurer.width(&cand, font_size, style) > max_width {
-                pieces.push(std::mem::take(&mut cur));
-                cur = ch.to_string();
-                continue;
-            }
-        }
-        cur.push(ch);
+    let segments = parse_rich_text(token);
+    if segments.is_empty() {
+        return vec![token.to_string()];
     }
-    if !cur.is_empty() {
-        pieces.push(cur);
+    let mut pieces: Vec<String> = Vec::new();
+    let mut done = String::new();
+    let mut active_script: Option<Script> = None;
+    let mut active_buf = String::new();
+    for (seg, script) in segments {
+        if !active_buf.is_empty() {
+            done.push_str(&wrap_script(&active_buf, active_script));
+            active_buf.clear();
+        }
+        active_script = script;
+        for ch in seg.chars() {
+            if !done.is_empty() || !active_buf.is_empty() {
+                let mut cand_buf = active_buf.clone();
+                cand_buf.push(ch);
+                let mut cand = done.clone();
+                cand.push_str(&wrap_script(&cand_buf, active_script));
+                if measurer.width(&cand, font_size, style) > max_width {
+                    let mut flushed = std::mem::take(&mut done);
+                    flushed.push_str(&wrap_script(&active_buf, active_script));
+                    pieces.push(flushed);
+                    active_buf = ch.to_string();
+                    continue;
+                }
+            }
+            active_buf.push(ch);
+        }
+    }
+    if !active_buf.is_empty() {
+        done.push_str(&wrap_script(&active_buf, active_script));
+    }
+    if !done.is_empty() {
+        pieces.push(done);
     }
     if pieces.is_empty() {
         vec![token.to_string()]
@@ -825,12 +929,7 @@ fn wrap_text(
             if measurer.width(&tok.text, font_size, style) <= limit {
                 cur = tok.text.clone();
             } else {
-                let tok_text = if tok.text.contains("<sup>") || tok.text.contains("<sub>") {
-                    strip_rich_tags(&tok.text)
-                } else {
-                    tok.text.clone()
-                };
-                let pieces = split_token(&tok_text, limit, font_size, measurer, style);
+                let pieces = split_token(&tok.text, limit, font_size, measurer, style);
                 let n = pieces.len();
                 lines.extend(pieces[..n - 1].iter().cloned());
                 cur = pieces.into_iter().last().unwrap_or_default();
@@ -939,9 +1038,20 @@ fn cjk_min_font(style: &str) -> f64 {
         "heading" => 7.5,
         "caption" => 7.0,
         "footnote" => 6.5,
-        "title" => 0.0,
+        "title" => 10.0,
         _ => 9.0,
     }
+}
+
+fn unit_min_font(style: &str, base_fs: f64, body_median: f64, cjk: bool) -> f64 {
+    let floor = if style == "title" {
+        (body_median * 0.9).max(10.0)
+    } else if cjk {
+        cjk_min_font(style)
+    } else {
+        4.0
+    };
+    floor.min(base_fs).max(4.0)
 }
 
 fn cjk_line_factor(style: &str) -> f64 {
@@ -954,8 +1064,26 @@ fn cjk_line_factor(style: &str) -> f64 {
     }
 }
 
-fn effective_font_size(unit: &TranslationUnit, body_median: f64) -> f64 {
-    let raw = if unit.font_size > 0.0 {
+fn heading_ratio(level: u32) -> f64 {
+    match level.min(4) {
+        1 => 1.30,
+        2 => 1.18,
+        3 => 1.08,
+        _ => 1.0,
+    }
+}
+
+fn is_heading_unit(unit: &TranslationUnit) -> bool {
+    !(unit.kind == "title" || unit.role == "paper_title")
+        && (unit.kind == "heading" || role_in(&unit.role, HEADING_ROLES))
+}
+
+fn effective_font_size_with_mode(
+    unit: &TranslationUnit,
+    body_median: f64,
+    use_raw_heading: bool,
+) -> f64 {
+    let raw = if unit.font_size > 0.0 && unit.font_size.is_finite() {
         unit.font_size
     } else {
         body_median
@@ -968,20 +1096,38 @@ fn effective_font_size(unit: &TranslationUnit, body_median: f64) -> f64 {
             raw.max(body_median * 1.8)
         };
     }
-    if unit.kind == "heading" || role_in(&unit.role, HEADING_ROLES) {
+    if is_heading_unit(unit) {
         let level = unit.heading_level.filter(|&l| l > 0).unwrap_or(1);
-        if raw >= body_median * 1.05 {
+        if use_raw_heading && raw >= body_median * 1.05 {
             return raw;
         }
-        let ratio = match level.min(4) {
-            1 => 1.30,
-            2 => 1.18,
-            3 => 1.08,
-            _ => 1.0,
-        };
-        return body_median * ratio;
+        return body_median * heading_ratio(level);
     }
     raw
+}
+
+fn heading_sizes_monotonic(units: &[TranslationUnit], body_median: f64) -> bool {
+    let mut mins: [Option<f64>; 5] = [None; 5];
+    let mut maxs: [Option<f64>; 5] = [None; 5];
+    for unit in units {
+        if !is_heading_unit(unit) {
+            continue;
+        }
+        let level = unit.heading_level.filter(|&l| l > 0).unwrap_or(1).min(4) as usize;
+        let size = effective_font_size_with_mode(unit, body_median, true);
+        mins[level] = Some(mins[level].map_or(size, |m| m.min(size)));
+        maxs[level] = Some(maxs[level].map_or(size, |m| m.max(size)));
+    }
+    for (l1, min_hi) in mins.iter().enumerate().skip(1) {
+        let Some(min_hi) = min_hi else { continue };
+        for max_lo in maxs.iter().skip(l1 + 1) {
+            let Some(max_lo) = max_lo else { continue };
+            if min_hi + 1e-6 < *max_lo {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn merge_flow_frames(
@@ -1016,6 +1162,15 @@ fn merge_flow_frames(
                 .iter()
                 .map(|f| (f.page, &f.rect))
                 .chain(layout.floats.iter().map(|f| (f.page, &f.rect)))
+                .chain(
+                    layout
+                        .blocks
+                        .iter()
+                        .filter(|b| {
+                            !is_translatable(b) && b.rect.width() > 0.0 && b.rect.height() > 0.0
+                        })
+                        .map(|b| (b.page, &b.rect)),
+                )
             {
                 if opage != frame.page {
                     continue;
@@ -1023,11 +1178,12 @@ fn merge_flow_frames(
                 if orect.horizontal_overlap(&candidate) <= 1.0 {
                     continue;
                 }
-                if orect.y0 >= prev.rect.y0 - 1.0 && orect.y1 <= frame.rect.y1 + 1.0 {
-                    if orect.vertical_overlap(&candidate) > 1.0 {
-                        blocked = true;
-                        break 'outer;
-                    }
+                if orect.y0 >= prev.rect.y0 - 1.0
+                    && orect.y1 <= frame.rect.y1 + 1.0
+                    && orect.vertical_overlap(&candidate) > 1.0
+                {
+                    blocked = true;
+                    break 'outer;
                 }
             }
         }
@@ -1071,6 +1227,7 @@ struct Ctx {
     allow_extension: bool,
     cjk: bool,
     body_median: f64,
+    use_raw_heading: bool,
     ext_next: u32,
     extension_pages: Vec<u32>,
     min_font_ratio: Option<f64>,
@@ -1176,6 +1333,7 @@ impl Stream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_line(
     ctx: &Ctx,
     unit_id: &str,
@@ -1252,11 +1410,12 @@ fn run_stream(
             .iter()
             .any(|u| !u.target_text.trim().is_empty());
         let style = unit_style(unit);
-        let mut raw_fs = effective_font_size(unit, ctx.body_median);
+        let mut raw_fs = effective_font_size_with_mode(unit, ctx.body_median, ctx.use_raw_heading);
         if ctx.cjk {
             raw_fs = raw_fs.max(cjk_min_font(&style));
         }
         let base_fs = (raw_fs * ctx.scale).max(4.0);
+        let min_fs = unit_min_font(&style, base_fs, ctx.body_median, ctx.cjk);
         let line_factor = if ctx.cjk {
             cjk_line_factor(&style)
         } else {
@@ -1304,7 +1463,7 @@ fn run_stream(
             let mut all_lines: Vec<String> = Vec::new();
             let mut k = 1.0f64;
             while k >= min_k - 1e-6 {
-                let cand_fs = (base_fs * k).max(4.0);
+                let cand_fs = (base_fs * k).max(min_fs);
                 let cand_lh = cand_fs * line_factor;
                 let candidate_lines =
                     wrap_text(&text, chain_width, cand_fs, &mut ctx.measurer, &style, 0.0);
@@ -1317,12 +1476,15 @@ fn run_stream(
                     all_lines = candidate_lines;
                     break;
                 }
+                if cand_fs <= min_fs + 1e-6 {
+                    break;
+                }
                 k -= 0.03;
             }
             let chosen = match chosen_fs {
                 Some(v) => v,
                 None => {
-                    let v = (base_fs * min_k).max(4.0);
+                    let v = (base_fs * min_k).max(min_fs);
                     all_lines = wrap_text(&text, chain_width, v, &mut ctx.measurer, &style, 0.0);
                     v
                 }
@@ -1339,7 +1501,7 @@ fn run_stream(
                 let cap_after: usize = capacities[idx + 1..].iter().sum();
                 let min_needed = remaining.saturating_sub(cap_after);
                 let remaining_frames = chain_frames.len() - idx;
-                let target = (remaining + remaining_frames - 1) / remaining_frames;
+                let target = remaining.div_ceil(remaining_frames);
                 let take = capacities[idx].min(min_needed.max(target)).min(remaining);
                 counts[idx] = take;
                 remaining -= take;
@@ -1353,10 +1515,10 @@ fn run_stream(
             for (cf, &count) in chain_frames.iter().zip(counts.iter()) {
                 let mut y = cf.rect.y0;
                 for line in &all_lines[cursor..cursor + count] {
-                    let width = ctx
-                        .measurer
-                        .width(line, chosen, &style)
-                        .min(cf.rect.width());
+                    let width = ctx.measurer.width(line, chosen, &style);
+                    if width > cf.rect.width() + 0.5 && !overflow_units.contains(&unit.unit_id) {
+                        overflow_units.push(unit.unit_id.clone());
+                    }
                     lines.push(make_line(
                         ctx,
                         &unit.unit_id,
@@ -1396,32 +1558,28 @@ fn run_stream(
         }
 
         // Make sure a frame can host the first line at base size.
-        loop {
-            if st.fi >= st.pool.len() {
-                if ctx.allow_extension {
-                    let before = st.pool.len();
-                    ctx.add_extension_frames(&mut st.pool, layout, anchor_stream);
-                    if st.pool.len() > before && st.fi < st.pool.len() {
-                        st.cursor_y = st.pool[st.fi].rect.y0;
-                        break;
-                    }
+        if st.fi >= st.pool.len() {
+            let mut extended = false;
+            if ctx.allow_extension {
+                let before = st.pool.len();
+                ctx.add_extension_frames(&mut st.pool, layout, anchor_stream);
+                if st.pool.len() > before && st.fi < st.pool.len() {
+                    st.cursor_y = st.pool[st.fi].rect.y0;
+                    extended = true;
                 }
+            }
+            if !extended {
                 overflow_units.push(unit.unit_id.clone());
                 stop = true;
-                break;
             }
-            let frame = st.pool[st.fi].clone();
-            if anchor_min.is_some() {
-                break;
+        } else if anchor_min.is_none() {
+            let frame = &st.pool[st.fi];
+            if st.cursor_y + fs * line_factor > frame.rect.y1 + 0.05
+                && !st.advance(ctx, layout, anchor_stream)
+            {
+                overflow_units.push(unit.unit_id.clone());
+                stop = true;
             }
-            if st.cursor_y + fs * line_factor > frame.rect.y1 + 0.05 {
-                if !st.advance(ctx, layout, anchor_stream) {
-                    overflow_units.push(unit.unit_id.clone());
-                    stop = true;
-                }
-                break;
-            }
-            break;
         }
         if stop {
             break 'units;
@@ -1435,7 +1593,7 @@ fn run_stream(
                 let mut fitted: Option<f64> = None;
                 let mut k = 1.0f64;
                 while k >= amin - 1e-6 {
-                    let cand_fs = (base_fs * k).max(4.0);
+                    let cand_fs = (base_fs * k).max(min_fs);
                     let cand_lh = cand_fs * line_factor;
                     let n_lines = wrap_text(
                         &text,
@@ -1448,6 +1606,9 @@ fn run_stream(
                     .len();
                     if (n_lines as f64) * cand_lh <= avail + 0.05 {
                         fitted = Some(cand_fs);
+                        break;
+                    }
+                    if cand_fs <= min_fs + 1e-6 {
                         break;
                     }
                     k -= 0.03;
@@ -1498,7 +1659,7 @@ fn run_stream(
             {
                 let mut k = 0.97f64;
                 while k >= 0.75 - 1e-6 {
-                    let cand_fs = (fs * k).max(4.0);
+                    let cand_fs = (fs * k).max(min_fs);
                     let cand_lh = cand_fs * line_factor;
                     let cand_indent = if indent_enabled
                         && !first_line_done
@@ -1519,6 +1680,9 @@ fn run_stream(
                     if (cand_lines.len() as f64) * cand_lh <= probe_avail + 0.05 {
                         fs = cand_fs;
                         line_h = cand_lh;
+                        break;
+                    }
+                    if cand_fs <= min_fs + 1e-6 {
                         break;
                     }
                     k -= 0.03;
@@ -1597,7 +1761,10 @@ fn run_stream(
                 }
                 let line_indent = if !first_line_done { indent } else { 0.0 };
                 let max_line_width = (frame.rect.width() - line_indent).max(1.0);
-                let width = ctx.measurer.width(line, fs, &style).min(max_line_width);
+                let width = ctx.measurer.width(line, fs, &style);
+                if width > max_line_width + 0.5 && !overflow_units.contains(&unit.unit_id) {
+                    overflow_units.push(unit.unit_id.clone());
+                }
                 let continues = consumed < wrapped.len() - 1;
                 let plain = strip_rich_tags(line);
                 let is_cjk_line = ctx.cjk && plain.chars().any(is_cjk);
@@ -1609,10 +1776,19 @@ fn run_stream(
                     && continues
                     && available > 0.0
                 {
+                    let normal_chars: usize = parse_rich_text(line)
+                        .into_iter()
+                        .filter(|(_, s)| s.is_none())
+                        .map(|(seg, _)| seg.chars().count())
+                        .sum();
+                    let gap_count = normal_chars.saturating_sub(1);
                     let extra = available - width;
-                    if extra > 0.0 && extra <= (0.12 * available).max(2.2 * fs) {
-                        char_spacing = extra / (plain.chars().count().max(1) as f64);
-                        justify = true;
+                    if gap_count > 0 && extra > 0.0 && extra <= (0.12 * available).max(2.2 * fs) {
+                        let spacing = extra / (gap_count as f64);
+                        if spacing <= 0.35 * fs {
+                            char_spacing = spacing;
+                            justify = true;
+                        }
                     }
                 }
                 let mut x0 = frame.rect.x0 + line_indent;
@@ -1678,13 +1854,13 @@ fn typeset_units_inner(
     let mut body_sizes: Vec<f64> = layout
         .blocks
         .iter()
-        .filter(|b| role_in(&b.role, BODY_ROLES) && b.font_size > 0.0)
+        .filter(|b| role_in(&b.role, BODY_ROLES) && b.font_size > 0.0 && b.font_size.is_finite())
         .map(|b| b.font_size)
         .collect();
     let body_median = if body_sizes.is_empty() {
         10.0
     } else {
-        body_sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        body_sizes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let n = body_sizes.len();
         if n % 2 == 1 {
             body_sizes[n / 2]
@@ -1726,19 +1902,22 @@ fn typeset_units_inner(
         .filter(|u| !is_anchor_unit(u, &anchor_block_ids))
         .collect();
 
+    let use_raw_heading = heading_sizes_monotonic(units, body_median);
     let mut ctx = Ctx {
         measurer: Measurer::new(&measurer.typography),
         scale,
         allow_extension,
         cjk,
         body_median,
+        use_raw_heading,
         ext_next: layout.page_count() + 1,
         extension_pages: Vec::new(),
         min_font_ratio: None,
         shrunken: HashSet::new(),
     };
-    // Carry over the caller's width cache by moving it in (swap).
+    // Carry over the caller's width and glyph caches by moving them in (swap).
     ctx.measurer.cache = std::mem::take(&mut measurer.cache);
+    ctx.measurer.glyph_cache = std::mem::take(&mut measurer.glyph_cache);
 
     let (anchor_lines, anchor_over, anchor_stop) =
         run_stream(&mut ctx, &anchor_units, &anchor_frames, layout, true);
@@ -1752,6 +1931,7 @@ fn typeset_units_inner(
         Some(ctx.min_font_ratio.unwrap_or(1.0))
     };
     measurer.cache = std::mem::take(&mut ctx.measurer.cache);
+    measurer.glyph_cache = std::mem::take(&mut ctx.measurer.glyph_cache);
 
     let overflow_units = anchor_over.len() + flow_over.len();
     let mut frames = anchor_frames.clone();
@@ -1807,4 +1987,178 @@ pub fn fit_typeset(
         true,
         cjk,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Block;
+
+    fn dummy_typography() -> Typography {
+        Typography {
+            body_cjk: FontSpec::new("nonexistent-body-cjk.ttf"),
+            heading_cjk: FontSpec::new("nonexistent-heading-cjk.ttf"),
+            body_latin: None,
+            heading_latin: None,
+            fallback: None,
+        }
+    }
+
+    #[test]
+    fn ascii_kinsoku_attaches_after_cjk_without_splitting_decimals() {
+        let toks: Vec<String> = tokenize("中文).").into_iter().map(|t| t.text).collect();
+        assert_eq!(toks, vec!["中", "文)."]);
+
+        let toks: Vec<String> = tokenize("中文,Next").into_iter().map(|t| t.text).collect();
+        assert_eq!(toks, vec!["中", "文,", "Next"]);
+
+        let toks: Vec<String> = tokenize("中文50%").into_iter().map(|t| t.text).collect();
+        assert_eq!(toks, vec!["中", "文", "50%"]);
+
+        let toks: Vec<String> = tokenize("中文%").into_iter().map(|t| t.text).collect();
+        assert_eq!(toks, vec!["中", "文%"]);
+
+        let toks: Vec<String> = tokenize("3.14 e.g.").into_iter().map(|t| t.text).collect();
+        assert_eq!(toks, vec!["3.14", "e.g."]);
+    }
+
+    #[test]
+    fn split_token_and_wrap_preserve_sup_sub_tags() {
+        let typo = dummy_typography();
+        let mut m = Measurer::new(&typo);
+        let pieces = split_token("Superlongword<sub>ij</sub>tail", 35.0, 10.0, &mut m, "body");
+        assert!(pieces.len() >= 2, "{pieces:?}");
+        assert!(pieces.iter().any(|p| p.contains("<sub>")), "{pieces:?}");
+        let joined: String = pieces.join("");
+        assert_eq!(
+            strip_rich_tags(&joined),
+            "Superlongwordijtail",
+            "pieces={pieces:?}"
+        );
+        for p in &pieces {
+            assert_eq!(
+                p.matches("<sub>").count(),
+                p.matches("</sub>").count(),
+                "unbalanced tags in {p:?}"
+            );
+        }
+
+        let wrapped = wrap_text("AB<sup>123456</sup>CD", 28.0, 10.0, &mut m, "body", 0.0);
+        assert!(wrapped.iter().any(|l| l.contains("<sup>")), "{wrapped:?}");
+        assert!(wrapped
+            .iter()
+            .all(|l| l.matches("<sup>").count() == l.matches("</sup>").count()));
+    }
+
+    #[test]
+    fn heading_hierarchy_monotonicity_fallback() {
+        let h1_inv = TranslationUnit {
+            unit_id: "h1".into(),
+            kind: "heading".into(),
+            role: "section_heading".into(),
+            font_size: 12.0,
+            heading_level: Some(1),
+            ..Default::default()
+        };
+        let h2_inv = TranslationUnit {
+            unit_id: "h2".into(),
+            kind: "heading".into(),
+            role: "subsection_heading".into(),
+            font_size: 14.0,
+            heading_level: Some(2),
+            ..Default::default()
+        };
+        let inverted = vec![h1_inv.clone(), h2_inv.clone()];
+        assert!(!heading_sizes_monotonic(&inverted, 10.0));
+        let s1 = effective_font_size_with_mode(&h1_inv, 10.0, false);
+        let s2 = effective_font_size_with_mode(&h2_inv, 10.0, false);
+        assert!(s1 >= s2, "expected H1({s1}) >= H2({s2})");
+
+        let h1_ok = TranslationUnit {
+            font_size: 16.0,
+            ..h1_inv
+        };
+        let h2_ok = TranslationUnit {
+            font_size: 13.0,
+            ..h2_inv
+        };
+        let monotonic = vec![h1_ok.clone(), h2_ok.clone()];
+        assert!(heading_sizes_monotonic(&monotonic, 10.0));
+        assert_eq!(effective_font_size_with_mode(&h1_ok, 10.0, true), 16.0);
+        assert_eq!(effective_font_size_with_mode(&h2_ok, 10.0, true), 13.0);
+    }
+
+    #[test]
+    fn font_floor_protects_title_and_cjk_body() {
+        assert_eq!(cjk_min_font("title"), 10.0);
+        assert!(unit_min_font("title", 18.0, 10.0, true) >= 10.0);
+        assert!(unit_min_font("title", 18.0, 14.0, false) >= 12.6);
+        assert_eq!(unit_min_font("body", 10.0, 10.0, true), 9.0);
+        assert_eq!(unit_min_font("title", 8.0, 10.0, true), 8.0);
+    }
+
+    #[test]
+    fn merge_flow_frames_respects_non_translatable_obstacles() {
+        let f1 = Frame {
+            frame_id: "f1".into(),
+            page: 1,
+            column: 0,
+            rect: Rect::new(40.0, 100.0, 260.0, 140.0),
+            order: 1,
+            block_ids: vec!["b1".into()],
+        };
+        let f2 = Frame {
+            frame_id: "f2".into(),
+            page: 1,
+            column: 0,
+            rect: Rect::new(40.0, 160.0, 260.0, 200.0),
+            order: 2,
+            block_ids: vec!["b2".into()],
+        };
+        let layout = LayoutSkeleton {
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            blocks: vec![Block {
+                block_id: "obs".into(),
+                page: 1,
+                role: "unknown".into(),
+                text: "Sidebar".into(),
+                rect: Rect::new(50.0, 142.0, 200.0, 158.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let merged = merge_flow_frames(&[f1, f2], &[], &layout);
+        assert_eq!(merged.len(), 2, "obstacle should block frame merge");
+    }
+
+    #[test]
+    fn narrow_frame_reports_overflow_honestly() {
+        let typo = dummy_typography();
+        let layout = LayoutSkeleton {
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            frames: vec![Frame {
+                frame_id: "f1".into(),
+                page: 1,
+                column: 0,
+                rect: Rect::new(10.0, 10.0, 12.0, 100.0),
+                order: 1,
+                block_ids: vec!["b1".into()],
+            }],
+            ..Default::default()
+        };
+        let units = vec![TranslationUnit {
+            unit_id: "u1".into(),
+            kind: "paragraph".into(),
+            role: "body_paragraph".into(),
+            block_ids: vec!["b1".into()],
+            font_size: 10.0,
+            target_text: "中".into(),
+            ..Default::default()
+        }];
+        let res = typeset_units(&units, &layout, &typo, true).unwrap();
+        assert!(res.overflow);
+        assert_eq!(res.overflow_units, 1);
+        assert!(!res.lines.is_empty());
+        assert!(res.lines[0].rect.width() > 2.0);
+    }
 }

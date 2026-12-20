@@ -199,7 +199,29 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     }
 
     let body_blocks: Vec<&Block> = body_by_page.values().flat_map(|v| v.iter()).collect();
-    let (page_w, page_h) = page_sizes.get(&1).copied().unwrap_or(DEFAULT_PAGE);
+    let (page_w, page_h) = {
+        type PageSizeCount = (usize, u32, (f64, f64));
+        let mut counts: HashMap<(i64, i64), PageSizeCount> = HashMap::new();
+        for (&p, &(w, h)) in &page_sizes {
+            if w > 0.0 && h > 0.0 {
+                let key = (w.round() as i64, h.round() as i64);
+                counts
+                    .entry(key)
+                    .and_modify(|(c, min_p, _)| {
+                        *c += 1;
+                        if p < *min_p {
+                            *min_p = p;
+                        }
+                    })
+                    .or_insert((1, p, (w, h)));
+            }
+        }
+        counts
+            .into_values()
+            .min_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)))
+            .map(|(_, _, sz)| sz)
+            .unwrap_or(DEFAULT_PAGE)
+    };
     let template_columns = if !body_blocks.is_empty() {
         vec![(
             body_blocks

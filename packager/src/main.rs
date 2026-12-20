@@ -99,8 +99,9 @@ fn run(mut command: Command) -> Result<(), String> {
     Ok(())
 }
 
-fn project_version(root: &Path) -> Result<String, String> {
-    let text = fs::read_to_string(root.join("Cargo.toml")).map_err(|e| e.to_string())?;
+fn cargo_package_version(manifest_path: &Path) -> Result<String, String> {
+    let text = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let mut in_package = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -114,7 +115,37 @@ fn project_version(root: &Path) -> Result<String, String> {
             }
         }
     }
-    Err("could not read [package].version from Cargo.toml".into())
+    Err(format!(
+        "could not read [package].version from {}",
+        manifest_path.display()
+    ))
+}
+
+fn project_version(root: &Path) -> Result<String, String> {
+    cargo_package_version(&root.join("Cargo.toml"))
+}
+
+fn verify_versions(root: &Path) -> Result<String, String> {
+    let version = project_version(root)?;
+    if let Some(python_version) = pyproject_version(root) {
+        if python_version != version {
+            return Err(format!(
+                "version mismatch: Cargo.toml has {version}, pyproject.toml has {python_version}; keep them aligned before packaging"
+            ));
+        }
+    }
+    for rel in ["gui/Cargo.toml", "packager/Cargo.toml"] {
+        let path = root.join(rel);
+        if path.is_file() {
+            let sub_version = cargo_package_version(&path)?;
+            if sub_version != version {
+                return Err(format!(
+                    "version mismatch: Cargo.toml has {version}, {rel} has {sub_version}; keep them aligned before packaging"
+                ));
+            }
+        }
+    }
+    Ok(version)
 }
 
 fn pyproject_version(root: &Path) -> Option<String> {
@@ -417,12 +448,50 @@ fn run_smoke(
         ));
     }
     if checks
+        .get("ocr_provider_status_error")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(format!(
+            "packaged doctor reported ocr_provider_status_error: {doctor}"
+        ));
+    }
+    if !checks
+        .get("ocr_provider_status")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return Err(format!(
+            "packaged doctor checks.ocr_provider_status is not a JSON array: {doctor}"
+        ));
+    }
+    if checks
         .get("preview_engine")
         .and_then(serde_json::Value::as_bool)
         != Some(true)
     {
         return Err(format!(
             "packaged doctor did not find bundled Pdfium: {doctor}"
+        ));
+    }
+
+    let ocr_exe = work.join("ocr").join(ocr_exe_name());
+    let ocr_doctor_output = Command::new(&ocr_exe)
+        .current_dir(work)
+        .args(["doctor", "--json"])
+        .output()
+        .map_err(|error| format!("bundled OCR sidecar doctor failed to start: {error}"))?;
+    if !ocr_doctor_output.status.success() {
+        return Err(format!(
+            "bundled OCR sidecar doctor failed with {}: stdout={} stderr={}",
+            ocr_doctor_output.status,
+            String::from_utf8_lossy(&ocr_doctor_output.stdout),
+            String::from_utf8_lossy(&ocr_doctor_output.stderr)
+        ));
+    }
+    let ocr_doctor: serde_json::Value = serde_json::from_slice(&ocr_doctor_output.stdout)
+        .map_err(|error| format!("bundled OCR sidecar doctor returned invalid JSON: {error}"))?;
+    if ocr_doctor.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
+        return Err(format!(
+            "bundled OCR sidecar doctor status != ok: {ocr_doctor}"
         ));
     }
 
@@ -587,14 +656,7 @@ fn main() -> ExitCode {
 fn run_packager() -> Result<(), String> {
     let opts = parse_args();
     let root = repo_root();
-    let version = project_version(&root)?;
-    if let Some(python_version) = pyproject_version(&root) {
-        if python_version != version {
-            return Err(format!(
-                "version mismatch: Cargo.toml has {version}, pyproject.toml has {python_version}; keep them aligned before packaging"
-            ));
-        }
-    }
+    let version = verify_versions(&root)?;
     let os = os_name();
     let arch = arch_name();
     if !opts.ocr_src.is_dir() {
@@ -627,6 +689,10 @@ fn run_packager() -> Result<(), String> {
     }
     copy_file(&root.join("LICENSE"), &work.join("LICENSE"))?;
     copy_file(&opts.ocr_src.join("LICENSE"), &work.join("OCR-LICENSE"))?;
+    copy_file(
+        &root.join("packaging").join("THIRD_PARTY_NOTICES.md"),
+        &work.join("THIRD_PARTY_NOTICES.md"),
+    )?;
     run_smoke(&root, &cli, &work, &opts.outdir, &opts)?;
 
     let archive = opts

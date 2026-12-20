@@ -1468,12 +1468,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "paperforge-sdk"
+version = "0.1.2"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+]
+
+[[package]]
 name = "paperforge-trans"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "clap",
  "hex",
  "lopdf",
+ "paperforge-sdk",
  "pdfium-render",
  "png",
  "printpdf",

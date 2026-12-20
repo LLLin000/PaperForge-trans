@@ -30,8 +30,6 @@ fn setup_non_interactive_json_contract() {
             "--json",
             "--api-key",
             "secret-should-not-leak",
-            "--ocr-provider",
-            "mineru",
             "--config",
         ])
         .arg(&config)
@@ -49,8 +47,8 @@ fn setup_non_interactive_json_contract() {
     let payload: Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(payload["ok"], true);
     assert_eq!(payload["api_key_set"], true);
-    assert_eq!(payload["ocr_provider"], "mineru");
-    assert_eq!(payload["ocr_token_set"], false);
+    assert!(payload.get("ocr_provider").is_none());
+    assert!(payload.get("ocr_token_set").is_none());
     assert_eq!(payload["tested"], false);
     assert_eq!(
         payload["config_path"].as_str().unwrap().replace('\\', "/"),
@@ -59,26 +57,31 @@ fn setup_non_interactive_json_contract() {
     assert!(config.is_file());
     let saved = std::fs::read_to_string(&config).unwrap();
     assert!(saved.contains("should-not-leak"));
+    assert!(!saved.contains("[ocr]"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn setup_missing_paddle_token_is_usage_error() {
-    let dir = temp_dir("missing-token");
+fn setup_succeeds_without_ocr_credentials() {
+    let dir = temp_dir("no-ocr-creds");
     let config = dir.join("config.toml");
     let output = Command::new(binary())
         .args(["setup", "--non-interactive", "--skip-test", "--config"])
         .arg(&config)
         .env_remove("PADDLEOCR_ACCESS_TOKEN")
         .env_remove("PADDLEOCR_API_TOKEN")
+        .env_remove("MINERU_API_KEY")
+        .env_remove("MINERU_ACCESS_KEY")
+        .env_remove("MINERU_SECRET_KEY")
         .env_remove("PAPERFORGE_TRANS_CONFIG")
         .env_remove("PAPERFORGE_TRANS_OCR_PROVIDER")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("https://aistudio.baidu.com/account/accessToken"));
-    assert!(!config.exists());
+    assert!(output.status.success(), "{:?}", output);
+    assert!(config.is_file());
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert!(saved.contains("[translation]"));
+    assert!(!saved.contains("[ocr]"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -120,5 +123,326 @@ token = "dummy-token"
         .as_str()
         .unwrap_or("")
         .contains("PaperForge-ocr runtime")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn find_python() -> String {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("PAPERFORGE_TRANS_PYTHON") {
+        if !explicit.trim().is_empty() {
+            candidates.push(explicit.trim().to_string());
+        }
+    }
+    candidates.push("python".to_string());
+    candidates.push("python3".to_string());
+    for candidate in candidates {
+        if Command::new(&candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return candidate;
+        }
+    }
+    panic!("python interpreter required for OCR stub contract tests");
+}
+
+fn write_minimal_pdf(path: &std::path::Path) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = vec![0usize];
+    let objects = [
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n",
+    ];
+    for obj in objects {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+    bytes.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn write_ocr_stub(dir: &std::path::Path) -> std::path::PathBuf {
+    let py_path = dir.join("ocr_stub.py");
+    let py_code = r#"import json, os, pathlib, sys
+
+args = sys.argv[1:]
+mode = os.environ.get("STUB_MODE", "ok")
+
+if "--version" in args:
+    print("paperforge-ocr 0.1.0-stub")
+    sys.exit(0)
+
+if args and args[0] == "providers":
+    if mode == "providers_fail":
+        sys.stderr.write("stub provider failure\n")
+        sys.exit(1)
+    print(json.dumps({
+        "providers": [
+            {"name": "stub-ocr", "ready": True}
+        ]
+    }))
+    sys.exit(0)
+
+if args and args[0] == "parse" and "--help" in args:
+    print("usage: paperforge-ocr parse [--cancel-stdin] [--provider-config-file PATH]")
+    sys.exit(0)
+
+if args and args[0] == "parse":
+    record_path = os.environ.get("STUB_RECORD_PATH")
+    cfg_payload = None
+    if "--provider-config-file" in args:
+        idx = args.index("--provider-config-file")
+        if idx + 1 < len(args):
+            cfg_payload = json.loads(pathlib.Path(args[idx + 1]).read_text(encoding="utf-8"))
+    if record_path:
+        pathlib.Path(record_path).write_text(
+            json.dumps({"argv": args, "provider_config": cfg_payload}),
+            encoding="utf-8",
+        )
+    if mode == "wait_cancel":
+        print(json.dumps({"event": "ocr_progress", "done": 0, "total": 2}), flush=True)
+        for line in sys.stdin:
+            if line.strip().lower() in ("cancel", "stop", "q"):
+                print(json.dumps({"cancelled": True}), flush=True)
+                sys.exit(130)
+        sys.exit(1)
+    print(json.dumps({
+        "consistency_passed": False,
+        "consistency_errors": ["stub stop after config check"],
+    }), flush=True)
+    sys.exit(2)
+
+sys.stderr.write(f"unexpected stub args: {args}\n")
+sys.exit(1)
+"#;
+    std::fs::write(&py_path, py_code).unwrap();
+    let python = find_python();
+    #[cfg(windows)]
+    {
+        let launcher = dir.join("ocr_stub.cmd");
+        let content = format!("@echo off\r\n\"{python}\" \"{}\" %*\r\n", py_path.display());
+        std::fs::write(&launcher, content).unwrap();
+        launcher
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let launcher = dir.join("ocr_stub.sh");
+        let content = format!(
+            "#!/bin/sh\nexec \"{python}\" \"{}\" \"$@\"\n",
+            py_path.display()
+        );
+        std::fs::write(&launcher, content).unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        launcher
+    }
+}
+
+#[test]
+fn doctor_emits_ocr_provider_status_as_array() {
+    let dir = temp_dir("doctor-provider-array");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        "[translation]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"m\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    let stub = write_ocr_stub(&dir);
+    let output = Command::new(binary())
+        .args(["doctor", "--json", "--config"])
+        .arg(&config)
+        .env("PAPERFORGE_OCR_BIN", &stub)
+        .env("STUB_MODE", "ok")
+        .env_remove("PAPERFORGE_TRANS_CONFIG")
+        .output()
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let providers = payload["checks"]["ocr_provider_status"]
+        .as_array()
+        .expect("checks.ocr_provider_status must be a JSON array");
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0]["name"], "stub-ocr");
+    assert_eq!(providers[0]["ready"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_fails_when_ocr_providers_command_fails() {
+    let dir = temp_dir("doctor-providers-fail");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        "[translation]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"m\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    let stub = write_ocr_stub(&dir);
+    let output = Command::new(binary())
+        .args(["doctor", "--json", "--config"])
+        .arg(&config)
+        .env("PAPERFORGE_OCR_BIN", &stub)
+        .env("STUB_MODE", "providers_fail")
+        .env_remove("PAPERFORGE_TRANS_CONFIG")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["checks"]["ocr_provider_status"], Value::Null);
+    assert!(payload["checks"]["ocr_provider_status_error"]
+        .as_str()
+        .is_some_and(|text| !text.is_empty()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_ocr_config_section_warns_without_leaking_token() {
+    let dir = temp_dir("legacy-ocr-warn");
+    let config = dir.join("config.toml");
+    let secret = "super-secret-ocr-token-999";
+    std::fs::write(
+        &config,
+        format!(
+            "[translation]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"m\"\napi_key = \"\"\n\n[ocr]\nprovider = \"paddleocr\"\ntoken = \"{secret}\"\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new(binary())
+        .args(["doctor", "--json", "--config"])
+        .arg(&config)
+        .env_remove("PAPERFORGE_OCR_BIN")
+        .env_remove("PAPERFORGE_TRANS_CONFIG")
+        .env("PAPERFORGE_TRANS_PYTHON", "definitely-not-a-python")
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("deprecated [ocr]"),
+        "expected deprecation warning in stderr, got: {stderr}"
+    );
+    assert!(!stderr.contains(secret), "token leaked to stderr: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn translate_ocr_config_file_keeps_secret_out_of_argv() {
+    let dir = temp_dir("ocr-config-file");
+    let pdf = dir.join("sample.pdf");
+    write_minimal_pdf(&pdf);
+    let out_dir = dir.join("out");
+    let cfg_file = dir.join("ocr_cfg.json");
+    let secret = "top-secret-ocr-key-42";
+    std::fs::write(
+        &cfg_file,
+        format!("{{\"token\": \"{secret}\", \"endpoint\": \"https://example.invalid\"}}"),
+    )
+    .unwrap();
+    let stub = write_ocr_stub(&dir);
+    let record = dir.join("record.json");
+    let output = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["--output"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "mock",
+            "--no-preview",
+            "--ocr-provider",
+            "stub-ocr",
+            "--ocr-config-file",
+        ])
+        .arg(&cfg_file)
+        .env("PAPERFORGE_OCR_BIN", &stub)
+        .env("STUB_MODE", "record")
+        .env("STUB_RECORD_PATH", &record)
+        .env_remove("PAPERFORGE_TRANS_CONFIG")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("stub stop after config check"),
+        "unexpected stderr: {stderr}"
+    );
+    let recorded: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    let argv = recorded["argv"].as_array().unwrap();
+    assert!(
+        !argv
+            .iter()
+            .any(|item| item.as_str().unwrap_or("").contains(secret)),
+        "secret appeared in argv: {argv:?}"
+    );
+    assert_eq!(recorded["provider_config"]["token"], secret);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn translate_cancel_stdin_propagates_to_ocr_and_exits_130() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let dir = temp_dir("ocr-cancel-stdin");
+    let pdf = dir.join("sample.pdf");
+    write_minimal_pdf(&pdf);
+    let out_dir = dir.join("out");
+    let stub = write_ocr_stub(&dir);
+    let mut child = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["--output"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "mock",
+            "--no-preview",
+            "--events",
+            "--cancel-stdin",
+        ])
+        .env("PAPERFORGE_OCR_BIN", &stub)
+        .env("STUB_MODE", "wait_cancel")
+        .env_remove("PAPERFORGE_TRANS_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut saw_progress = false;
+    let mut saw_cancelled = false;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if line.contains("\"ocr_progress\"") && !saw_progress {
+            saw_progress = true;
+            writeln!(stdin, "cancel").unwrap();
+            stdin.flush().unwrap();
+        }
+        if line.contains("\"cancelled\"") {
+            saw_cancelled = true;
+        }
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        saw_progress,
+        "expected ocr_progress event before cancelling"
+    );
+    assert!(saw_cancelled, "expected cancelled event on stdout");
+    assert_eq!(status.code(), Some(130));
     let _ = std::fs::remove_dir_all(&dir);
 }
