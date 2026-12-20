@@ -572,8 +572,9 @@ impl OpenAICompatProvider {
         let content = build_user_content(unit, target_lang, glossary);
         let max_tokens: i64 = match std::env::var("PAPERFORGE_TRANS_MAX_TOKENS") {
             Ok(value) => value
-                .parse()
-                .map_err(|err| format!("invalid translation generation setting: {err}"))?,
+                .parse::<i64>()
+                .map_err(|err| format!("invalid translation generation setting: {err}"))?
+                .max(1),
             Err(_) => 4096,
         };
         let temperature: f64 = match std::env::var("PAPERFORGE_TRANS_TEMPERATURE") {
@@ -660,7 +661,7 @@ impl OpenAICompatProvider {
                 if length_retried {
                     return Err("provider truncated the translation (finish_reason=length); increase PAPERFORGE_TRANS_MAX_TOKENS".to_string());
                 }
-                max_tokens_value = (max_tokens_value * 2).min(16384);
+                max_tokens_value = max_tokens_value.max(1).saturating_mul(2).min(16384);
                 length_retried = true;
                 user_content = format!("{content}\n\n{corrective}");
                 continue;

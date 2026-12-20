@@ -11,7 +11,7 @@ name = "paperforge-trans-gui"
 path = "src/main.rs"
 
 [dependencies]
-paperforge-sdk = { path = "../../PaperForge-sdk" }
+paperforge-sdk = { path = "../../PaperForge-sdk/crates/paperforge-sdk" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f9df866a8c54711daceaa5c5e51b19034071d06f", default-features = false }
 serde = { version = "1", features = ["derive"] }

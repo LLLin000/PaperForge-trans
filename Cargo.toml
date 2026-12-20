@@ -19,7 +19,7 @@ path = "rust/main.rs"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 lopdf = "0.47"
-paperforge-sdk = { path = "../PaperForge-sdk" }
+paperforge-sdk = { path = "../PaperForge-sdk/crates/paperforge-sdk" }
 printpdf = { version = "0.13.4", default-features = false, features = ["text_layout"] }
 png = "0.17"
 rayon = "1"

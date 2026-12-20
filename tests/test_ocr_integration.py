@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,8 +104,83 @@ def test_cli_ocr_arguments() -> None:
     assert args.bundle is None
     assert args.ocr_provider == "mineru-api"
     assert args.ocr_config == {"model": "x"}
+    assert args.ocr_config_file is None
     with pytest.raises(SystemExit):
         _build_parser().parse_args(["translate", "input.pdf", "--output", "out", "--ocr-config", "[]"])
+
+
+def test_cli_ocr_config_file_passes_secret_and_rejects_conflicts(monkeypatch, tmp_path: Path) -> None:
+    from paperforge_trans import cli as cli_mod
+
+    pdf = tmp_path / "sample.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    out_dir = tmp_path / "out"
+    cfg_file = tmp_path / "ocr_cfg.json"
+    secret = "secret-ocr-token-99"
+    cfg_file.write_text(json.dumps({"token": secret, "model": "vlm"}), encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    def fake_transform(request, progress=None):
+        captured["ocr_provider_config"] = request.ocr_provider_config
+        return SimpleNamespace(
+            doc_id="d1",
+            unit_count=0,
+            frame_count=0,
+            float_count=0,
+            scale=1.0,
+            extension_pages=[],
+            translated_pdf=None,
+            layout_json=out_dir / "layout.json",
+            translation_json=out_dir / "translation.json",
+            performance={},
+            warnings=[],
+        )
+
+    monkeypatch.setattr(cli_mod, "transform", fake_transform)
+    rc = cli_mod.main([
+        "translate",
+        str(pdf),
+        "--output",
+        str(out_dir),
+        "--provider",
+        "mock",
+        "--no-preview",
+        "--ocr-config-file",
+        str(cfg_file),
+    ])
+    assert rc == 0
+    assert captured["ocr_provider_config"] == {"token": secret, "model": "vlm"}
+
+    rc_conflict = cli_mod.main([
+        "translate",
+        str(pdf),
+        "--output",
+        str(out_dir),
+        "--provider",
+        "mock",
+        "--no-preview",
+        "--ocr-config",
+        '{"token":"a"}',
+        "--ocr-config-file",
+        str(cfg_file),
+    ])
+    assert rc_conflict != 0
+
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text("[]", encoding="utf-8")
+    rc_bad = cli_mod.main([
+        "translate",
+        str(pdf),
+        "--output",
+        str(out_dir),
+        "--provider",
+        "mock",
+        "--no-preview",
+        "--ocr-config-file",
+        str(bad_cfg),
+    ])
+    assert rc_bad != 0
 
 
 def test_failed_ocr_does_not_mark_bundle_ready(monkeypatch, tmp_path: Path) -> None:

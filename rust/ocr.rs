@@ -72,12 +72,15 @@ pub fn bundle_is_ready(bundle_dir: &Path, pdf_path: Option<&Path>) -> bool {
     if !resolved.is_file() {
         return false;
     }
-    let Some(pdf_path) = pdf_path else {
-        return true;
-    };
     let metadata = bundle_dir.join("trans_source.json");
+    let Some(pdf_path) = pdf_path else {
+        return bundle_dir.join("bundle.manifest.json").is_file();
+    };
     if !metadata.is_file() {
-        return true;
+        return bundle_dir.join("bundle.manifest.json").is_file();
+    }
+    if !bundle_dir.join("bundle.manifest.json").is_file() {
+        return false;
     }
     let Ok(recorded_text) = fs::read_to_string(&metadata) else {
         return false;

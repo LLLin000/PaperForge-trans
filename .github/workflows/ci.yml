@@ -6,7 +6,7 @@ on:
 
 env:
   OCR_REF: v0.1.6
-  SDK_REF: v0.1.2
+  SDK_REF: v0.2.0
 
 jobs:
   python:
@@ -82,4 +82,7 @@ jobs:
           ref: ${{ env.SDK_REF }}
           path: PaperForge-sdk
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --manifest-path packager/Cargo.toml --all-targets -- -D warnings
       - run: cargo check --manifest-path packager/Cargo.toml --locked

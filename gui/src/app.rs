@@ -6,8 +6,8 @@ use crate::{
     theme::{self, Ui},
 };
 use rune::{
-    col, el, icon, row, text, Color, Cursor, Cx, El, FileDialogOptions, Image,
-    ImageCache, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, Waker,
+    col, el, icon, row, text, Color, Cursor, Cx, El, FileDialogOptions, Image, ImageCache, Key,
+    KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, Waker,
 };
 use rune_kit::{
     root, Button, ButtonVariant, Callout, ControlSize, Dialog, Field, IconButton,
@@ -88,7 +88,6 @@ impl State {
                     .into_owned();
                 settings.output_auto = true;
             }
-
         }
         let (event_tx, event_rx) = mpsc::channel();
         Self {
@@ -222,7 +221,6 @@ impl State {
         self.save_settings();
         true
     }
-
 
     pub fn choose_output(&mut self, path: PathBuf) {
         self.settings.output = path.to_string_lossy().into_owned();
@@ -491,13 +489,12 @@ impl State {
         match self.phase {
             Phase::Layout => None,
             Phase::Translate => Some(
-                0.06
-                    + 0.76
-                        * if self.translate_total > 0 {
-                            (self.translate_done as f32 / self.translate_total as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        },
+                0.06 + 0.76
+                    * if self.translate_total > 0 {
+                        (self.translate_done as f32 / self.translate_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
             ),
             Phase::Typeset => Some(0.85),
             Phase::Compose => Some(0.93),
@@ -544,7 +541,11 @@ impl State {
             "ocr_progress" => {
                 self.phase = Phase::Layout;
                 self.ocr_running = true;
-                self.ocr_state = value.get("state").and_then(Value::as_str).unwrap_or("processing").into();
+                self.ocr_state = value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("processing")
+                    .into();
                 self.ocr_pages_done = value.get("extracted_pages").and_then(Value::as_u64);
                 self.ocr_pages_total = value.get("total_pages").and_then(Value::as_u64);
             }
@@ -560,7 +561,8 @@ impl State {
             }
             "translate_start" => {
                 self.phase = Phase::Translate;
-                self.translate_total = value.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                self.translate_total =
+                    value.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
                 self.translate_done = 0;
                 self.translate_units_total = self.translate_total;
                 self.translate_units_done = 0;
@@ -568,7 +570,8 @@ impl State {
             }
             "translate_progress" => {
                 self.phase = Phase::Translate;
-                self.translate_done = value.get("done").and_then(Value::as_u64).unwrap_or(0) as usize;
+                self.translate_done =
+                    value.get("done").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let total = value.get("tasks").and_then(Value::as_u64).unwrap_or(0);
                 if total > 0 {
                     self.translate_total = total as usize;
@@ -687,7 +690,10 @@ impl State {
             }
         } else if lower.contains("output directory is not writable") {
             "输出目录不可写。请在设置中选择一个有写入权限的位置。".into()
-        } else if lower.contains("local mineru") || lower.contains("mineru executable") || lower.contains("magic-pdf") {
+        } else if lower.contains("local mineru")
+            || lower.contains("mineru executable")
+            || lower.contains("magic-pdf")
+        {
             "未找到本机 MinerU。请安装并将 MinerU CLI 加入 PATH，或改用 MinerU 云端 API / PaddleOCR。".into()
         } else if lower.contains("no cjk") || lower.contains("font") {
             "找不到可用的中文字体。请确认系统已安装中文字体，或在高级选项中指定字体文件。".into()
@@ -852,7 +858,15 @@ fn primary_action(
         .radius(11.0)
         .fill(fill)
         .hover(if enabled {
-            ui.accent.mix(Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, 0.12)
+            ui.accent.mix(
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                0.12,
+            )
         } else {
             fill
         })
@@ -864,12 +878,7 @@ fn primary_action(
     e
 }
 
-fn secondary_action(
-    ui: &Ui,
-    key: &'static str,
-    label: &str,
-    glyph: &'static rune::Icon,
-) -> El {
+fn secondary_action(ui: &Ui, key: &'static str, label: &str, glyph: &'static rune::Icon) -> El {
     row()
         .key(key)
         .role("button")
@@ -922,15 +931,11 @@ fn top_bar(s: &State, ui: &Ui) -> El {
         .fill(ui.page)
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
         .child(
-            row()
-                .items_center()
-                .gap(10.0)
-                .child(mark)
-                .child(
-                    text("PaperForge-trans")
-                        .font(TextStyle::new(15.5, 600.0))
-                        .color(ui.text),
-                ),
+            row().items_center().gap(10.0).child(mark).child(
+                text("PaperForge-trans")
+                    .font(TextStyle::new(15.5, 600.0))
+                    .color(ui.text),
+            ),
         )
         .child(el().grow(1.0))
         .child(
@@ -954,7 +959,10 @@ fn recent_row(ui: &Ui, index: usize, item: &RecentProject) -> El {
     row()
         .key(format!("recent-{index}"))
         .role("button")
-        .label(format!("打开最近翻译：{}", file_stem_display(&item.pdf.to_string_lossy())))
+        .label(format!(
+            "打开最近翻译：{}",
+            file_stem_display(&item.pdf.to_string_lossy())
+        ))
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
@@ -994,21 +1002,27 @@ fn recent_row(ui: &Ui, index: usize, item: &RecentProject) -> El {
 // ---------- welcome ----------
 
 fn welcome_view(s: &State, ui: &Ui) -> El {
-    let mut content = col().w(720.0).max_w_full().gap(22.0).pt(16.0).pb(28.0).child(
-        col()
-            .gap(10.0)
-            .child(
-                text("翻译论文，版式保持原样")
-                    .font(ui.headline())
-                    .color(ui.text),
-            )
-            .child(
-                text("保留图表、公式和双栏排版，只把文字换成你熟悉的语言。")
-                    .font(TextStyle::new(15.5, 400.0).lh(24.0))
-                    .color(ui.muted)
-                    .wrap(),
-            ),
-    );
+    let mut content = col()
+        .w(720.0)
+        .max_w_full()
+        .gap(22.0)
+        .pt(16.0)
+        .pb(28.0)
+        .child(
+            col()
+                .gap(10.0)
+                .child(
+                    text("翻译论文，版式保持原样")
+                        .font(ui.headline())
+                        .color(ui.text),
+                )
+                .child(
+                    text("保留图表、公式和双栏排版，只把文字换成你熟悉的语言。")
+                        .font(TextStyle::new(15.5, 400.0).lh(24.0))
+                        .color(ui.muted)
+                        .wrap(),
+                ),
+        );
 
     if s.settings.pdf.trim().is_empty() {
         let border = if s.drop_hover {
@@ -1049,11 +1063,7 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                 .font(TextStyle::new(16.0, 600.0))
                 .color(ui.text),
         )
-        .child(
-            text("或点击选择文件")
-                .font(ui.small())
-                .color(ui.muted),
-        )
+        .child(text("或点击选择文件").font(ui.small()).color(ui.muted))
         .on_press(|_: &mut State, tx: &mut Tx| open_pdf_dialog(tx));
         content = content.child(zone);
     } else {
@@ -1112,7 +1122,11 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                     .items_center()
                     .gap(8.0)
                     .child(icon(&icons::CHECK, 15.0).color(ui.success))
-                    .child(text("已有版式解析缓存，将直接复用").font(ui.small_medium()).color(ui.success)),
+                    .child(
+                        text("已有版式解析缓存，将直接复用")
+                            .font(ui.small_medium())
+                            .color(ui.success),
+                    ),
             );
         } else {
             card = card.child(
@@ -1120,14 +1134,22 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                     .w_full()
                     .items_center()
                     .gap(8.0)
-                    .child(text(format!("将自动调用 {} 解析版式", ocr_provider_label(&s.settings.ocr_provider)))
-                        .font(ui.small()).color(ui.muted))
+                    .child(
+                        text(format!(
+                            "将自动调用 {} 解析版式",
+                            ocr_provider_label(&s.settings.ocr_provider)
+                        ))
+                        .font(ui.small())
+                        .color(ui.muted),
+                    )
                     .child(el().grow(1.0))
-                    .child(Button::new("配置")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.settings_open = true)
-                        .build(&ui.k)),
+                    .child(
+                        Button::new("配置")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.settings_open = true)
+                            .build(&ui.k),
+                    ),
             );
         }
         content = content.child(card);
@@ -1148,32 +1170,29 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
             );
         }
 
-        let target_idx = if s.settings.target_lang.to_ascii_lowercase().starts_with("zh") {
+        let target_idx = if s
+            .settings
+            .target_lang
+            .to_ascii_lowercase()
+            .starts_with("zh")
+        {
             0
         } else {
             1
         };
         let target_labels = ["中文", "English"];
-        let options = row()
-            .w_full()
-            .gap(24.0)
-            .items_start()
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(8.0)
-                    .child(
-                        text("翻译为")
-                            .font(ui.small_medium())
-                            .color(ui.muted),
-                    )
-                    .child(
-                        SegmentedControl::new(&target_labels, Some(target_idx))
-                            .fit()
-                            .on_pick(|s: &mut State, i, _| s.set_target(i))
-                            .build(&ui.k),
-                    ),
-            );
+        let options = row().w_full().gap(24.0).items_start().child(
+            col()
+                .grow(1.0)
+                .gap(8.0)
+                .child(text("翻译为").font(ui.small_medium()).color(ui.muted))
+                .child(
+                    SegmentedControl::new(&target_labels, Some(target_idx))
+                        .fit()
+                        .on_pick(|s: &mut State, i, _| s.set_target(i))
+                        .build(&ui.k),
+                ),
+        );
         content = content.child(options);
 
         if !ocr_ready(&s.settings) {
@@ -1186,10 +1205,12 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                 Callout::warning()
                     .title("需要配置 OCR API")
                     .description(description)
-                    .action(Button::new("配置 OCR")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut State| s.settings_open = true)
-                        .build(&ui.k))
+                    .action(
+                        Button::new("配置 OCR")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut State| s.settings_open = true)
+                            .build(&ui.k),
+                    )
                     .build(&ui.k),
             );
         }
@@ -1207,23 +1228,16 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
             action = action.on_press(|s: &mut State| s.start());
         }
         content = content.child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(action)
-                .child(
-                    text(if valid {
-                        format!(
-                            "译文将保存到 {}",
-                            folder_name_display(&s.settings.output)
-                        )
-                    } else {
-                        missing
-                    })
-                    .font(ui.small())
-                    .color(if valid { ui.muted } else { ui.warning })
-                    .truncate(),
-                ),
+            col().w_full().gap(8.0).child(action).child(
+                text(if valid {
+                    format!("译文将保存到 {}", folder_name_display(&s.settings.output))
+                } else {
+                    missing
+                })
+                .font(ui.small())
+                .color(if valid { ui.muted } else { ui.warning })
+                .truncate(),
+            ),
         );
     }
 
@@ -1247,11 +1261,7 @@ fn welcome_view(s: &State, ui: &Ui) -> El {
                 .gap(8.0)
                 .pt(4.0)
                 .child(divider(ui))
-                .child(
-                    text("最近翻译")
-                        .font(ui.small_medium())
-                        .color(ui.muted),
-                )
+                .child(text("最近翻译").font(ui.small_medium()).color(ui.muted))
                 .children(rows),
         );
     }
@@ -1284,16 +1294,13 @@ fn step_row(ui: &Ui, label: &str, detail: &str, state: StepState, duration: Opti
             .size(20.0, 20.0)
             .center()
             .child(icon(&icons::CHECK, 15.0).color(ui.success)),
-        StepState::Current => row()
-            .size(20.0, 20.0)
-            .center()
-            .child(
-                Loader::new()
-                    .size(16.0)
-                    .color(ui.accent)
-                    .essential(true)
-                    .build(&ui.k),
-            ),
+        StepState::Current => row().size(20.0, 20.0).center().child(
+            Loader::new()
+                .size(16.0)
+                .color(ui.accent)
+                .essential(true)
+                .build(&ui.k),
+        ),
         StepState::Upcoming => row()
             .size(20.0, 20.0)
             .center()
@@ -1301,11 +1308,7 @@ fn step_row(ui: &Ui, label: &str, detail: &str, state: StepState, duration: Opti
     };
     let mut right = col().items_end().gap(1.0);
     if let Some(ms) = duration {
-        right = right.child(
-            text(format_duration(ms))
-                .font(ui.tiny())
-                .color(ui.faint),
-        );
+        right = right.child(text(format_duration(ms)).font(ui.tiny()).color(ui.faint));
     } else if state == StepState::Current {
         right = right.child(text("进行中").font(ui.tiny()).color(ui.accent));
     }
@@ -1444,8 +1447,16 @@ fn running_view(s: &State, ui: &Ui) -> El {
     };
 
     let steps = [
-        ("解析论文版式", "调用 PaperForge-ocr 识别区块、图表和公式", "ocr"),
-        ("翻译正文与图注", "按结构分块翻译并保留术语和公式", "translate"),
+        (
+            "解析论文版式",
+            "调用 PaperForge-ocr 识别区块、图表和公式",
+            "ocr",
+        ),
+        (
+            "翻译正文与图注",
+            "按结构分块翻译并保留术语和公式",
+            "translate",
+        ),
         ("重排版面", "按原有栏宽与图文空隙重新断行", "typeset"),
         ("生成译文 PDF", "保留原图表与公式，只替换文字层", "compose"),
         ("渲染页面预览", "生成缩略图供快速检查", "preview"),
@@ -1570,11 +1581,7 @@ fn failure_view(s: &State, ui: &Ui) -> El {
                 .fill(ui.danger.alpha(0.12))
                 .child(icon(&icons::ERROR, 28.0).color(ui.danger)),
         )
-        .child(
-            text("翻译没有完成")
-                .font(ui.title())
-                .color(ui.text),
-        )
+        .child(text("翻译没有完成").font(ui.title()).color(ui.text))
         .child(
             text(s.error.as_deref().unwrap_or("请重试，或查看运行日志。"))
                 .font(ui.body())
@@ -1611,7 +1618,10 @@ fn summary_value(ui: &Ui, summary: &RunSummary) -> (String, Color) {
     if summary.overflow {
         ("有文字溢出".into(), ui.warning)
     } else if summary.extension_pages > 0 {
-        (format!("新增 {} 页承载溢出", summary.extension_pages), ui.warning)
+        (
+            format!("新增 {} 页承载溢出", summary.extension_pages),
+            ui.warning,
+        )
     } else if summary.shrunken_units > 0 {
         (
             format!("{} 处自动缩字适配", summary.shrunken_units),
@@ -1647,9 +1657,14 @@ fn result_view(s: &State, ui: &Ui) -> El {
         .or(s.total_ms)
         .unwrap_or(0);
 
-    let mut rail_scroll = col().w_full().grow(1.0).min_h(0.0).gap(16.0).scroll(ScrollSpec {
-        stick_bottom: false,
-    });
+    let mut rail_scroll = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(16.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
     rail_scroll = rail_scroll.child(
         col()
             .w_full()
@@ -1659,11 +1674,7 @@ fn result_view(s: &State, ui: &Ui) -> El {
                     .items_center()
                     .gap(6.0)
                     .child(icon(&icons::CHECK, 14.0).color(ui.success))
-                    .child(
-                        text("译文已完成")
-                            .font(ui.small_medium())
-                            .color(ui.success),
-                    ),
+                    .child(text("译文已完成").font(ui.small_medium()).color(ui.success)),
             )
             .child(
                 text(file_name)
@@ -1700,19 +1711,19 @@ fn result_view(s: &State, ui: &Ui) -> El {
     actions = actions.child(open_btn);
     if let Some(dir) = out_dir.clone() {
         actions = actions.child(
-            secondary_action(ui, "open-folder", "打开输出文件夹", &icons::FOLDER)
-                .on_press(move |_: &mut State, tx: &mut Tx| {
+            secondary_action(ui, "open-folder", "打开输出文件夹", &icons::FOLDER).on_press(
+                move |_: &mut State, tx: &mut Tx| {
                     let _ = tx.open_path(&dir);
-                }),
+                },
+            ),
         );
     }
     rail_scroll = rail_scroll.child(actions).child(divider(ui));
 
-    let mut overview = col().w_full().gap(8.0).child(
-        text("结果概览")
-            .font(ui.small_medium())
-            .color(ui.muted),
-    );
+    let mut overview = col()
+        .w_full()
+        .gap(8.0)
+        .child(text("结果概览").font(ui.small_medium()).color(ui.muted));
     if let Some(summary) = &s.summary {
         if let Some(pages) = summary.pages {
             overview = overview.child(summary_row(ui, "页数", &format!("{pages} 页"), ui.text));
@@ -1758,9 +1769,7 @@ fn result_view(s: &State, ui: &Ui) -> El {
         );
 
     let total_pages = s.previews.len();
-    let selected = s
-        .preview_selected
-        .min(total_pages.saturating_sub(1));
+    let selected = s.preview_selected.min(total_pages.saturating_sub(1));
     let has_prev = selected > 0;
     let has_next = selected + 1 < total_pages;
     let page_text = if total_pages == 0 {
@@ -1778,11 +1787,7 @@ fn result_view(s: &State, ui: &Ui) -> El {
         .gap(8.0)
         .fill(ui.surface)
         .border_sides([0.0, 0.0, 1.0, 0.0], ui.border)
-        .child(
-            text("译文预览")
-                .font(ui.section())
-                .color(ui.text),
-        )
+        .child(text("译文预览").font(ui.section()).color(ui.text))
         .child(el().w(14.0))
         .child(
             icon_btn(ui, &icons::CHEVRON_LEFT, "上一页")
@@ -1809,14 +1814,11 @@ fn result_view(s: &State, ui: &Ui) -> El {
                 .build(&ui.k),
         )
         .child(
-            row()
-                .w(48.0)
-                .center()
-                .child(
-                    text(format!("{:.0}%", (s.zoom * 100.0).round()))
-                        .font(ui.small())
-                        .color(ui.muted),
-                ),
+            row().w(48.0).center().child(
+                text(format!("{:.0}%", (s.zoom * 100.0).round()))
+                    .font(ui.small())
+                    .color(ui.muted),
+            ),
         )
         .child(
             icon_btn(ui, &icons::PLUS, "放大")
@@ -1867,11 +1869,7 @@ fn result_view(s: &State, ui: &Ui) -> El {
                             .essential(true)
                             .build(&ui.k),
                     )
-                    .child(
-                        text("正在加载页面预览…")
-                            .font(ui.small())
-                            .color(ui.muted),
-                    ),
+                    .child(text("正在加载页面预览…").font(ui.small()).color(ui.muted)),
             );
         }
     } else {
@@ -1956,13 +1954,7 @@ fn result_view(s: &State, ui: &Ui) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], ui.border)
         .scroll_x()
         .scroll_x_wheel(true)
-        .child(
-            row()
-                .px(16.0)
-                .gap(8.0)
-                .items_center()
-                .children(thumbs),
-        );
+        .child(row().px(16.0).gap(8.0).items_center().children(thumbs));
 
     let preview = col()
         .key("preview-pane")
@@ -2053,11 +2045,7 @@ fn details_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             col()
                 .w_full()
                 .gap(2.0)
-                .child(
-                    text("各阶段耗时")
-                        .font(ui.small_medium())
-                        .color(ui.muted),
-                )
+                .child(text("各阶段耗时").font(ui.small_medium()).color(ui.muted))
                 .children(rows),
         );
     } else if s.status == RunStatus::Running {
@@ -2088,11 +2076,7 @@ fn details_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(
-                    text("运行日志")
-                        .font(ui.small_medium())
-                        .color(ui.muted),
-                )
+                .child(text("运行日志").font(ui.small_medium()).color(ui.muted))
                 .child(
                     col()
                         .w_full()
@@ -2135,44 +2119,43 @@ fn field_wrap(ui: &Ui, label: &str, control: El, hint: &str) -> El {
 
 fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let mut content = col().w_full().gap(16.0);
-    content = content
-        .child(
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(text("翻译 API").font(ui.small_medium()).color(ui.muted))
-                .child(field_wrap(
-                    ui,
-                    "API 地址",
-                    TextInput::new(&s.edit_base_url)
-                        .placeholder("http://127.0.0.1:11434/v1")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.edit_base_url)
-                        .build(&ui.k),
-                    "",
-                ))
-                .child(field_wrap(
-                    ui,
-                    "模型",
-                    TextInput::new(&s.edit_model)
-                        .placeholder("hy-mt2-translate:latest")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.edit_model)
-                        .build(&ui.k),
-                    "",
-                ))
-                .child(field_wrap(
-                    ui,
-                    "API Key（可选）",
-                    TextInput::new(&s.edit_api_key)
-                        .secure()
-                        .placeholder("本地 Ollama 无需填写")
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.edit_api_key)
-                        .build(&ui.k),
-                    "本地 Ollama 可留空；云端服务填写密钥。密钥仅本次会话使用。",
-                )),
-        );
+    content = content.child(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(text("翻译 API").font(ui.small_medium()).color(ui.muted))
+            .child(field_wrap(
+                ui,
+                "API 地址",
+                TextInput::new(&s.edit_base_url)
+                    .placeholder("http://127.0.0.1:11434/v1")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.edit_base_url)
+                    .build(&ui.k),
+                "",
+            ))
+            .child(field_wrap(
+                ui,
+                "模型",
+                TextInput::new(&s.edit_model)
+                    .placeholder("hy-mt2-translate:latest")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.edit_model)
+                    .build(&ui.k),
+                "",
+            ))
+            .child(field_wrap(
+                ui,
+                "API Key（可选）",
+                TextInput::new(&s.edit_api_key)
+                    .secure()
+                    .placeholder("本地 Ollama 无需填写")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.edit_api_key)
+                    .build(&ui.k),
+                "本地 Ollama 可留空；云端服务填写密钥。密钥仅本次会话使用。",
+            )),
+    );
 
     let ocr_idx = match s.settings.ocr_provider.as_str() {
         "mineru" => 1,
@@ -2184,21 +2167,29 @@ fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         col()
             .w_full()
             .gap(8.0)
-            .child(text("版式解析（OCR）").font(ui.small_medium()).color(ui.muted))
-            .child(SegmentedControl::new(&ocr_labels, Some(ocr_idx))
-                .fit()
-                .on_pick(|s: &mut State, i, _| s.set_ocr_provider(i))
-                .build(&ui.k)),
+            .child(
+                text("版式解析（OCR）")
+                    .font(ui.small_medium())
+                    .color(ui.muted),
+            )
+            .child(
+                SegmentedControl::new(&ocr_labels, Some(ocr_idx))
+                    .fit()
+                    .on_pick(|s: &mut State, i, _| s.set_ocr_provider(i))
+                    .build(&ui.k),
+            ),
     );
     if s.settings.ocr_provider == "mineru" {
-        content = content.child(Callout::info()
-            .description("使用本机 MinerU CLI / Python SDK，无需云端 Token。")
-            .build(&ui.k));
+        content = content.child(
+            Callout::info()
+                .description("使用本机 MinerU CLI / Python SDK，无需云端 Token。")
+                .build(&ui.k),
+        );
     } else {
         let env_hint = if s.settings.ocr_provider == "mineru-api" {
-            "OCR 凭证由 PaperForge-ocr 管理；请在运行前设置环境变量 MINERU_API_KEY"
+            "当前会话通过临时配置文件安全传给 PaperForge-ocr（不落盘）；也可设置环境变量 MINERU_API_KEY"
         } else {
-            "OCR 凭证由 PaperForge-ocr 管理；请在运行前设置 PADDLEOCR_ACCESS_TOKEN 或 PADDLEOCR_API_TOKEN"
+            "当前会话通过临时配置文件安全传给 PaperForge-ocr（不落盘）；也可设置 PADDLEOCR_ACCESS_TOKEN 或 PADDLEOCR_API_TOKEN"
         };
         content = content.child(field_wrap(
             ui,
@@ -2213,16 +2204,11 @@ fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         ));
     }
 
-
     content = content.child(
         col()
             .w_full()
             .gap(6.0)
-            .child(
-                text("输出位置")
-                    .font(ui.small_medium())
-                    .color(ui.muted),
-            )
+            .child(text("输出位置").font(ui.small_medium()).color(ui.muted))
             .child(
                 row()
                     .w_full()
@@ -2266,11 +2252,7 @@ fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         col()
             .w_full()
             .gap(6.0)
-            .child(
-                text("外观")
-                    .font(ui.small_medium())
-                    .color(ui.muted),
-            )
+            .child(text("外观").font(ui.small_medium()).color(ui.muted))
             .child(
                 SegmentedControl::new(&theme_labels, Some(theme_idx))
                     .fit()
@@ -2353,11 +2335,7 @@ fn settings_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         .w_full()
         .justify_between()
         .items_center()
-        .child(
-            text("设置会自动保存")
-                .font(ui.tiny())
-                .color(ui.faint),
-        )
+        .child(text("设置会自动保存").font(ui.tiny()).color(ui.faint))
         .child(
             Button::new("完成")
                 .variant(ButtonVariant::Contrast)
@@ -2489,9 +2467,7 @@ fn scene_details(s: &mut State) {
 fn scene_failure(s: &mut State) {
     scene_ready(s);
     s.status = RunStatus::Failed;
-    s.error = Some(
-        "无法连接翻译 API。请确认服务正在运行，并检查 API 地址与模型名称。".into(),
-    );
+    s.error = Some("无法连接翻译 API。请确认服务正在运行，并检查 API 地址与模型名称。".into());
 }
 
 fn scene_dark(s: &mut State) {
@@ -2604,6 +2580,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let pdf = Path::new("/papers/attn_full.pdf");
         let out = auto_output(pdf);
-        assert_eq!(out.file_name().unwrap().to_string_lossy(), "attn_translated");
+        assert_eq!(
+            out.file_name().unwrap().to_string_lossy(),
+            "attn_translated"
+        );
     }
 }

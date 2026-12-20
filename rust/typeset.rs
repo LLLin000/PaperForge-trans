@@ -1359,13 +1359,26 @@ fn make_line(
     }
 }
 
+struct StreamOutput {
+    lines: Vec<PlacedLine>,
+    overflow_units: Vec<String>,
+    stop: bool,
+    vertical_overflow: bool,
+}
+
+fn push_overflow(overflow_units: &mut Vec<String>, unit_id: &str) {
+    if !overflow_units.iter().any(|id| id == unit_id) {
+        overflow_units.push(unit_id.to_string());
+    }
+}
+
 fn run_stream(
     ctx: &mut Ctx,
     stream_units: &[&TranslationUnit],
     base_frames: &[Frame],
     layout: &LayoutSkeleton,
     anchor_stream: bool,
-) -> (Vec<PlacedLine>, Vec<String>, bool) {
+) -> StreamOutput {
     let mut st = Stream {
         pool: base_frames.to_vec(),
         fi: 0,
@@ -1373,13 +1386,15 @@ fn run_stream(
     };
     let mut lines: Vec<PlacedLine> = Vec::new();
     let mut overflow_units: Vec<String> = Vec::new();
+    let mut vertical_overflow = false;
 
     if !stream_units.is_empty() && !st.ensure_first(ctx, layout, anchor_stream) {
-        return (
+        return StreamOutput {
             lines,
-            stream_units.iter().map(|u| u.unit_id.clone()).collect(),
-            true,
-        );
+            overflow_units: stream_units.iter().map(|u| u.unit_id.clone()).collect(),
+            stop: true,
+            vertical_overflow: true,
+        };
     }
 
     let mut initial_block_frame: HashMap<String, usize> = HashMap::new();
@@ -1452,6 +1467,19 @@ fn run_stream(
                 .map(|(i, _)| i)
                 .collect();
         }
+        let anchor_slot_end: Option<usize> = if anchor_stream {
+            if !chain.is_empty() {
+                chain.last().copied()
+            } else if let Some(tf) = target_frame {
+                Some(tf)
+            } else if st.fi < st.pool.len() {
+                Some(st.fi)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if chain.len() >= 2 {
             let chain_frames: Vec<Frame> = chain.iter().map(|&i| st.pool[i].clone()).collect();
             let chain_width = chain_frames
@@ -1507,17 +1535,16 @@ fn run_stream(
                 remaining -= take;
             }
             if remaining > 0 {
-                overflow_units.push(unit.unit_id.clone());
-                stop = true;
-                break 'units;
+                push_overflow(&mut overflow_units, &unit.unit_id);
+                vertical_overflow = true;
             }
             let mut cursor = 0usize;
             for (cf, &count) in chain_frames.iter().zip(counts.iter()) {
                 let mut y = cf.rect.y0;
                 for line in &all_lines[cursor..cursor + count] {
                     let width = ctx.measurer.width(line, chosen, &style);
-                    if width > cf.rect.width() + 0.5 && !overflow_units.contains(&unit.unit_id) {
-                        overflow_units.push(unit.unit_id.clone());
+                    if width > cf.rect.width() + 0.5 {
+                        push_overflow(&mut overflow_units, &unit.unit_id);
                     }
                     lines.push(make_line(
                         ctx,
@@ -1536,6 +1563,7 @@ fn run_stream(
             }
             if has_next_unit {
                 st.fi = chain[chain.len() - 1];
+                st.cursor_y = st.pool[st.fi].rect.y1;
             }
             continue 'units;
         }
@@ -1560,7 +1588,7 @@ fn run_stream(
         // Make sure a frame can host the first line at base size.
         if st.fi >= st.pool.len() {
             let mut extended = false;
-            if ctx.allow_extension {
+            if !anchor_stream && ctx.allow_extension {
                 let before = st.pool.len();
                 ctx.add_extension_frames(&mut st.pool, layout, anchor_stream);
                 if st.pool.len() > before && st.fi < st.pool.len() {
@@ -1569,7 +1597,11 @@ fn run_stream(
                 }
             }
             if !extended {
-                overflow_units.push(unit.unit_id.clone());
+                push_overflow(&mut overflow_units, &unit.unit_id);
+                vertical_overflow = true;
+                if anchor_stream {
+                    continue 'units;
+                }
                 stop = true;
             }
         } else if anchor_min.is_none() {
@@ -1577,7 +1609,8 @@ fn run_stream(
             if st.cursor_y + fs * line_factor > frame.rect.y1 + 0.05
                 && !st.advance(ctx, layout, anchor_stream)
             {
-                overflow_units.push(unit.unit_id.clone());
+                push_overflow(&mut overflow_units, &unit.unit_id);
+                vertical_overflow = true;
                 stop = true;
             }
         }
@@ -1587,6 +1620,7 @@ fn run_stream(
 
         if let Some(amin) = anchor_min {
             let mut attempts = 0;
+            let mut fit_found = false;
             while attempts < 3 && st.fi < st.pool.len() {
                 let frame = st.pool[st.fi].clone();
                 let avail = frame.rect.y1 - st.cursor_y;
@@ -1615,20 +1649,21 @@ fn run_stream(
                 }
                 if let Some(v) = fitted {
                     fs = v;
+                    fit_found = true;
                     break;
                 }
-                if st.cursor_y > frame.rect.y0 + 1.0 && st.advance(ctx, layout, anchor_stream) {
-                    attempts += 1;
-                    continue;
-                }
-                if anchor_stream
-                    && st.fi + 1 < st.pool.len()
-                    && st.advance(ctx, layout, anchor_stream)
-                {
+                // Clamp anchor units to their own frame chain; never steal an adjacent caption slot.
+                let can_advance_own_slot = anchor_slot_end.is_some_and(|end| st.fi < end);
+                if can_advance_own_slot && st.fi + 1 < st.pool.len() {
+                    st.fi += 1;
+                    st.cursor_y = st.pool[st.fi].rect.y0;
                     attempts += 1;
                     continue;
                 }
                 break;
+            }
+            if !fit_found {
+                fs = (base_fs * amin).max(min_fs);
             }
             ctx.note_shrink(&unit.unit_id, fs / base_fs);
         }
@@ -1708,9 +1743,10 @@ fn run_stream(
         };
 
         while !text.is_empty() {
+            let mut unit_overflow_break = false;
             loop {
                 if st.fi >= st.pool.len() {
-                    if ctx.allow_extension {
+                    if !anchor_stream && ctx.allow_extension {
                         let before = st.pool.len();
                         ctx.add_extension_frames(&mut st.pool, layout, anchor_stream);
                         if st.pool.len() > before && st.fi < st.pool.len() {
@@ -1718,14 +1754,33 @@ fn run_stream(
                             break;
                         }
                     }
-                    overflow_units.push(unit.unit_id.clone());
-                    stop = true;
+                    push_overflow(&mut overflow_units, &unit.unit_id);
+                    vertical_overflow = true;
+                    if anchor_stream {
+                        unit_overflow_break = true;
+                    } else {
+                        stop = true;
+                    }
                     break;
                 }
                 let frame = &st.pool[st.fi];
                 if st.cursor_y + line_h > frame.rect.y1 + 0.05 {
+                    if anchor_stream {
+                        if anchor_slot_end.is_some_and(|end| st.fi < end)
+                            && st.fi + 1 < st.pool.len()
+                        {
+                            st.fi += 1;
+                            st.cursor_y = st.pool[st.fi].rect.y0;
+                            continue;
+                        }
+                        push_overflow(&mut overflow_units, &unit.unit_id);
+                        vertical_overflow = true;
+                        unit_overflow_break = true;
+                        break;
+                    }
                     if !st.advance(ctx, layout, anchor_stream) {
-                        overflow_units.push(unit.unit_id.clone());
+                        push_overflow(&mut overflow_units, &unit.unit_id);
+                        vertical_overflow = true;
                         stop = true;
                         break;
                     }
@@ -1733,7 +1788,7 @@ fn run_stream(
                 }
                 break;
             }
-            if stop {
+            if stop || unit_overflow_break {
                 break;
             }
             let frame = st.pool[st.fi].clone();
@@ -1762,8 +1817,8 @@ fn run_stream(
                 let line_indent = if !first_line_done { indent } else { 0.0 };
                 let max_line_width = (frame.rect.width() - line_indent).max(1.0);
                 let width = ctx.measurer.width(line, fs, &style);
-                if width > max_line_width + 0.5 && !overflow_units.contains(&unit.unit_id) {
-                    overflow_units.push(unit.unit_id.clone());
+                if width > max_line_width + 0.5 {
+                    push_overflow(&mut overflow_units, &unit.unit_id);
                 }
                 let continues = consumed < wrapped.len() - 1;
                 let plain = strip_rich_tags(line);
@@ -1814,8 +1869,11 @@ fn run_stream(
                 text = String::new();
                 st.cursor_y += after_gap;
                 if anchor_stream {
-                    if has_next_unit {
-                        st.advance(ctx, layout, anchor_stream);
+                    if has_next_unit && st.fi + 1 < st.pool.len() {
+                        st.fi += 1;
+                        st.cursor_y = st.pool[st.fi].rect.y0;
+                    } else if st.fi < st.pool.len() {
+                        st.cursor_y = st.pool[st.fi].rect.y1;
                     }
                 } else if st.fi < st.pool.len()
                     && st.pool[st.fi].column == -1
@@ -1825,8 +1883,18 @@ fn run_stream(
                 }
             } else {
                 text = join_wrapped(&wrapped[consumed..]);
-                if !st.advance(ctx, layout, anchor_stream) {
-                    overflow_units.push(unit.unit_id.clone());
+                if anchor_stream {
+                    if anchor_slot_end.is_some_and(|end| st.fi < end) && st.fi + 1 < st.pool.len() {
+                        st.fi += 1;
+                        st.cursor_y = st.pool[st.fi].rect.y0;
+                    } else {
+                        push_overflow(&mut overflow_units, &unit.unit_id);
+                        vertical_overflow = true;
+                        break;
+                    }
+                } else if !st.advance(ctx, layout, anchor_stream) {
+                    push_overflow(&mut overflow_units, &unit.unit_id);
+                    vertical_overflow = true;
                     stop = true;
                     break;
                 }
@@ -1836,7 +1904,12 @@ fn run_stream(
             break 'units;
         }
     }
-    (lines, overflow_units, stop)
+    StreamOutput {
+        lines,
+        overflow_units,
+        stop,
+        vertical_overflow,
+    }
 }
 
 fn typeset_units_inner(
@@ -1846,7 +1919,7 @@ fn typeset_units_inner(
     scale: f64,
     allow_extension: bool,
     cjk: bool,
-) -> TypesetResult {
+) -> (TypesetResult, bool) {
     let mut role_by_id: HashMap<&str, &str> = HashMap::new();
     for b in &layout.blocks {
         role_by_id.insert(&b.block_id, &b.role);
@@ -1919,13 +1992,11 @@ fn typeset_units_inner(
     ctx.measurer.cache = std::mem::take(&mut measurer.cache);
     ctx.measurer.glyph_cache = std::mem::take(&mut measurer.glyph_cache);
 
-    let (anchor_lines, anchor_over, anchor_stop) =
-        run_stream(&mut ctx, &anchor_units, &anchor_frames, layout, true);
-    let (flow_lines, flow_over, flow_stop) =
-        run_stream(&mut ctx, &flow_units, &flow_frames, layout, false);
+    let anchor = run_stream(&mut ctx, &anchor_units, &anchor_frames, layout, true);
+    let flow = run_stream(&mut ctx, &flow_units, &flow_frames, layout, false);
 
     let shrunken_units = ctx.shrunken.len();
-    let min_font_ratio = if anchor_lines.is_empty() && flow_lines.is_empty() {
+    let min_font_ratio = if anchor.lines.is_empty() && flow.lines.is_empty() {
         None
     } else {
         Some(ctx.min_font_ratio.unwrap_or(1.0))
@@ -1933,19 +2004,24 @@ fn typeset_units_inner(
     measurer.cache = std::mem::take(&mut ctx.measurer.cache);
     measurer.glyph_cache = std::mem::take(&mut ctx.measurer.glyph_cache);
 
-    let overflow_units = anchor_over.len() + flow_over.len();
+    let overflow_units = anchor.overflow_units.len() + flow.overflow_units.len();
+    let needs_extension =
+        flow.vertical_overflow || (anchor_frames.is_empty() && !anchor_units.is_empty());
     let mut frames = anchor_frames.clone();
     frames.extend(flow_frames.iter().cloned());
-    TypesetResult {
-        lines: [anchor_lines, flow_lines].concat(),
-        scale,
-        extension_pages: ctx.extension_pages,
-        overflow: overflow_units > 0 || anchor_stop || flow_stop,
-        overflow_units,
-        frames,
-        min_font_ratio,
-        shrunken_units,
-    }
+    (
+        TypesetResult {
+            lines: [anchor.lines, flow.lines].concat(),
+            scale,
+            extension_pages: ctx.extension_pages,
+            overflow: overflow_units > 0 || anchor.stop || flow.stop,
+            overflow_units,
+            frames,
+            min_font_ratio,
+            shrunken_units,
+        },
+        needs_extension,
+    )
 }
 
 pub fn typeset_units(
@@ -1955,14 +2031,7 @@ pub fn typeset_units(
     cjk: bool,
 ) -> Result<TypesetResult, String> {
     let mut measurer = Measurer::new(typography);
-    Ok(typeset_units_inner(
-        units,
-        layout,
-        &mut measurer,
-        1.0,
-        false,
-        cjk,
-    ))
+    Ok(typeset_units_inner(units, layout, &mut measurer, 1.0, false, cjk).0)
 }
 
 pub fn fit_typeset(
@@ -1973,9 +2042,17 @@ pub fn fit_typeset(
 ) -> Result<TypesetResult, String> {
     let _ = typography.specs();
     let mut measurer = Measurer::new(typography);
+    let mut last_result: Option<(TypesetResult, bool)> = None;
     for &scale in &FIT_SCALES {
-        let result = typeset_units_inner(units, layout, &mut measurer, scale, false, cjk);
+        let (result, needs_extension) =
+            typeset_units_inner(units, layout, &mut measurer, scale, false, cjk);
         if !result.overflow {
+            return Ok(result);
+        }
+        last_result = Some((result, needs_extension));
+    }
+    if let Some((result, needs_extension)) = last_result {
+        if !needs_extension {
             return Ok(result);
         }
     }
@@ -1986,7 +2063,8 @@ pub fn fit_typeset(
         *FIT_SCALES.last().unwrap(),
         true,
         cjk,
-    ))
+    )
+    .0)
 }
 
 #[cfg(test)]
@@ -2160,5 +2238,219 @@ mod tests {
         assert_eq!(res.overflow_units, 1);
         assert!(!res.lines.is_empty());
         assert!(res.lines[0].rect.width() > 2.0);
+    }
+
+    #[test]
+    fn multi_frame_caption_overflow_does_not_drop_subsequent_anchors() {
+        let typo = dummy_typography();
+        let layout = LayoutSkeleton {
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            blocks: vec![
+                Block {
+                    block_id: "c1a".into(),
+                    page: 1,
+                    role: "figure_caption".into(),
+                    rect: Rect::new(40.0, 100.0, 200.0, 118.0),
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "c1b".into(),
+                    page: 1,
+                    role: "figure_caption".into(),
+                    rect: Rect::new(40.0, 122.0, 200.0, 140.0),
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "c2".into(),
+                    page: 1,
+                    role: "table_caption".into(),
+                    rect: Rect::new(40.0, 200.0, 200.0, 260.0),
+                    ..Default::default()
+                },
+            ],
+            frames: vec![
+                Frame {
+                    frame_id: "f_c1a".into(),
+                    page: 1,
+                    column: -1,
+                    rect: Rect::new(40.0, 100.0, 200.0, 118.0),
+                    order: 1,
+                    block_ids: vec!["c1a".into()],
+                },
+                Frame {
+                    frame_id: "f_c1b".into(),
+                    page: 1,
+                    column: -1,
+                    rect: Rect::new(40.0, 122.0, 200.0, 140.0),
+                    order: 2,
+                    block_ids: vec!["c1b".into()],
+                },
+                Frame {
+                    frame_id: "f_c2".into(),
+                    page: 1,
+                    column: -1,
+                    rect: Rect::new(40.0, 200.0, 200.0, 260.0),
+                    order: 3,
+                    block_ids: vec!["c2".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        let units = vec![
+            TranslationUnit {
+                unit_id: "cap_multi".into(),
+                kind: "caption".into(),
+                role: "figure_caption".into(),
+                block_ids: vec!["c1a".into(), "c1b".into()],
+                font_size: 10.0,
+                target_text: "图一超长说明文字".repeat(30),
+                ..Default::default()
+            },
+            TranslationUnit {
+                unit_id: "cap_after".into(),
+                kind: "caption".into(),
+                role: "table_caption".into(),
+                block_ids: vec!["c2".into()],
+                font_size: 10.0,
+                target_text: "表一：正常标题".into(),
+                ..Default::default()
+            },
+        ];
+        let res = typeset_units(&units, &layout, &typo, true).unwrap();
+        assert!(res.overflow);
+        assert_eq!(res.overflow_units, 1);
+        let after_lines: Vec<_> = res
+            .lines
+            .iter()
+            .filter(|l| l.unit_id == "cap_after")
+            .collect();
+        assert_eq!(after_lines.len(), 1, "subsequent anchor must still render");
+        assert!(after_lines[0].rect.y0 >= 200.0 - 0.5);
+        assert!(after_lines[0].rect.y1 <= 260.0 + 0.5);
+        for l in res.lines.iter().filter(|l| l.unit_id == "cap_multi") {
+            assert!(
+                l.rect.y0 < 150.0,
+                "overflowing multi-frame caption leaked into sibling slot: {:?}",
+                l.rect
+            );
+        }
+    }
+
+    #[test]
+    fn single_anchor_overflow_clamps_to_own_slot_without_stealing_sibling() {
+        let typo = dummy_typography();
+        let layout = LayoutSkeleton {
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            blocks: vec![
+                Block {
+                    block_id: "c1".into(),
+                    page: 1,
+                    role: "figure_caption".into(),
+                    rect: Rect::new(40.0, 100.0, 160.0, 118.0),
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "c2".into(),
+                    page: 1,
+                    role: "table_caption".into(),
+                    rect: Rect::new(40.0, 220.0, 240.0, 280.0),
+                    ..Default::default()
+                },
+            ],
+            frames: vec![
+                Frame {
+                    frame_id: "f_c1".into(),
+                    page: 1,
+                    column: -1,
+                    rect: Rect::new(40.0, 100.0, 160.0, 118.0),
+                    order: 1,
+                    block_ids: vec!["c1".into()],
+                },
+                Frame {
+                    frame_id: "f_c2".into(),
+                    page: 1,
+                    column: -1,
+                    rect: Rect::new(40.0, 220.0, 240.0, 280.0),
+                    order: 2,
+                    block_ids: vec!["c2".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        let units = vec![
+            TranslationUnit {
+                unit_id: "cap1".into(),
+                kind: "caption".into(),
+                role: "figure_caption".into(),
+                block_ids: vec!["c1".into()],
+                font_size: 10.0,
+                target_text: "很长的图注内容".repeat(25),
+                ..Default::default()
+            },
+            TranslationUnit {
+                unit_id: "cap2".into(),
+                kind: "caption".into(),
+                role: "table_caption".into(),
+                block_ids: vec!["c2".into()],
+                font_size: 10.0,
+                target_text: "表二：独立标题".into(),
+                ..Default::default()
+            },
+        ];
+        let res = fit_typeset(&units, &layout, &typo, true).unwrap();
+        assert!(res.overflow);
+        assert_eq!(res.overflow_units, 1);
+        assert!(
+            res.extension_pages.is_empty(),
+            "clamped anchor overflow must not allocate extension pages"
+        );
+        for l in res.lines.iter().filter(|l| l.unit_id == "cap1") {
+            assert!(
+                l.rect.y1 <= 118.5,
+                "cap1 stole adjacent frame slot: {:?}",
+                l.rect
+            );
+        }
+        let cap2_lines: Vec<_> = res.lines.iter().filter(|l| l.unit_id == "cap2").collect();
+        assert_eq!(cap2_lines.len(), 1);
+        assert!(cap2_lines[0].rect.y0 >= 220.0 - 0.5);
+        assert!(cap2_lines[0].rect.y1 <= 280.0 + 0.5);
+    }
+
+    #[test]
+    fn horizontal_only_overflow_does_not_add_extension_pages() {
+        let typo = dummy_typography();
+        let layout = LayoutSkeleton {
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            template_columns: vec![(10.0, 12.0)],
+            template_top: 10.0,
+            template_bottom: 200.0,
+            frames: vec![Frame {
+                frame_id: "f1".into(),
+                page: 1,
+                column: 0,
+                rect: Rect::new(10.0, 10.0, 12.0, 200.0),
+                order: 1,
+                block_ids: vec!["b1".into()],
+            }],
+            ..Default::default()
+        };
+        let units = vec![TranslationUnit {
+            unit_id: "u1".into(),
+            kind: "paragraph".into(),
+            role: "body_paragraph".into(),
+            block_ids: vec!["b1".into()],
+            font_size: 10.0,
+            target_text: "中".into(),
+            ..Default::default()
+        }];
+        let res = fit_typeset(&units, &layout, &typo, true).unwrap();
+        assert!(res.overflow);
+        assert_eq!(res.overflow_units, 1);
+        assert!(
+            res.extension_pages.is_empty(),
+            "horizontal width overflow must not trigger extension pages, got {:?}",
+            res.extension_pages
+        );
     }
 }

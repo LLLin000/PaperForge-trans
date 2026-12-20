@@ -35,6 +35,7 @@ impl Runner {
             std::env::var_os("PAPERFORGE_TRANS_PYTHON").as_deref(),
         );
         let request = build_request(settings);
+        let run_envs = build_run_envs(settings);
         let (tx, events) = mpsc::channel();
         let (cancel_tx, cancel_rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -62,6 +63,7 @@ impl Runner {
                 &request,
                 RunOptions::new()
                     .on_event(&mut on_event)
+                    .envs(run_envs)
                     .cancel(cancel_flag),
             );
             let _ = on_event;
@@ -148,6 +150,14 @@ pub fn build_request(s: &AppSettings) -> ToolRequest {
     if !s.ocr_provider.trim().is_empty() {
         request = request.option("ocr_provider", s.ocr_provider.trim());
     }
+    if s.ocr_provider != "mineru" && !s.ocr_token.trim().is_empty() {
+        let mut cfg = Map::new();
+        cfg.insert(
+            "token".to_owned(),
+            Value::String(s.ocr_token.trim().to_owned()),
+        );
+        request = request.option("ocr_provider_config", Value::Object(cfg));
+    }
     if s.provider == Provider::Openai {
         if !s.base_url.trim().is_empty() {
             request = request.option("base_url", s.base_url.trim());
@@ -169,6 +179,13 @@ pub fn build_request(s: &AppSettings) -> ToolRequest {
         }
     }
     request
+}
+
+pub fn build_run_envs(s: &AppSettings) -> Vec<(String, String)> {
+    vec![(
+        "PAPERFORGE_TRANS_WORKERS".to_owned(),
+        s.workers.clamp(1, 64).to_string(),
+    )]
 }
 
 fn legacy_event_name(stage: &str, state: &str) -> Option<&'static str> {
@@ -380,6 +397,29 @@ mod tests {
             Some(false)
         );
         assert!(!req.options.contains_key("ocr_token"));
+        assert_eq!(
+            req.options
+                .get("ocr_provider_config")
+                .and_then(|v| v.get("token"))
+                .and_then(Value::as_str),
+            Some("should-not-leak")
+        );
+        let envs = build_run_envs(&s);
+        assert_eq!(
+            envs,
+            vec![("PAPERFORGE_TRANS_WORKERS".to_owned(), "4".to_owned())]
+        );
+
+        let mut mineru = AppSettings::default();
+        mineru.ocr_provider = "mineru".into();
+        mineru.ocr_token = "ignored-for-local".into();
+        mineru.workers = 12;
+        let mineru_req = build_request(&mineru);
+        assert!(!mineru_req.options.contains_key("ocr_provider_config"));
+        assert_eq!(
+            build_run_envs(&mineru),
+            vec![("PAPERFORGE_TRANS_WORKERS".to_owned(), "12".to_owned())]
+        );
     }
 
     #[test]

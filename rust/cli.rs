@@ -992,6 +992,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
     let ok = ocr_probe.is_some() && !provider_status_failed && font.is_some() && preview_engine;
     let ready = ok && (local_endpoint || !settings.api_key.is_empty()) && output_writable;
     let payload = json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "ok": ok,
         "ready_to_translate": ready,
         "warnings": warnings,

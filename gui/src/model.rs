@@ -147,9 +147,10 @@ pub fn effect_summary(stage: &str, effect: &Value) -> String {
     };
     keys.iter()
         .filter_map(|key| {
-            effect.get(*key).filter(|v| !v.is_null()).map(|v| {
-                format!("{key}: {}", v)
-            })
+            effect
+                .get(*key)
+                .filter(|v| !v.is_null())
+                .map(|v| format!("{key}: {}", v))
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -160,7 +161,11 @@ pub fn format_duration(ms: u64) -> String {
         "不到 1 毫秒".into()
     } else if ms >= 60_000 {
         let total = ms as f64 / 1000.0;
-        format!("{} 分 {:.0} 秒", (total / 60.0).floor() as u64, total % 60.0)
+        format!(
+            "{} 分 {:.0} 秒",
+            (total / 60.0).floor() as u64,
+            total % 60.0
+        )
     } else if ms >= 10_000 {
         format!("{:.1} 秒", ms as f64 / 1000.0)
     } else if ms >= 1_000 {
@@ -193,12 +198,20 @@ pub fn metric_detail(stage: &StageMetric) -> String {
     let e = &stage.effect;
     let parts: Vec<Option<String>> = match stage.stage.as_str() {
         "ocr" => vec![
-            e.get("provider").and_then(Value::as_str).map(|v| v.to_owned()),
+            e.get("provider")
+                .and_then(Value::as_str)
+                .map(|v| v.to_owned()),
             number(e, "pages").map(|v| format!("{v} 页")),
             number(e, "blocks").map(|v| format!("{v} 个区块")),
             number(e, "figures").map(|v| format!("{v} 个图")),
             number(e, "tables").map(|v| format!("{v} 个表")),
-            e.get("cached").and_then(Value::as_bool).map(|v| if v { "复用缓存".into() } else { "新解析".into() }),
+            e.get("cached").and_then(Value::as_bool).map(|v| {
+                if v {
+                    "复用缓存".into()
+                } else {
+                    "新解析".into()
+                }
+            }),
         ],
         "load_bundle" => vec![
             number(e, "pages").map(|v| format!("{v} 页")),
@@ -214,26 +227,42 @@ pub fn metric_detail(stage: &StageMetric) -> String {
             number(e, "units").map(|v| format!("{v} 个单元")),
             number(e, "tasks").map(|v| format!("{v} 批任务")),
             number(e, "provider_calls").map(|v| format!("{v} 次模型调用")),
-            number(e, "retranslated").filter(|v| *v > 0).map(|v| format!("{v} 次补译")),
-            number(e, "missing_math").filter(|v| *v > 0).map(|v| format!("{v} 处公式缺失")),
+            number(e, "retranslated")
+                .filter(|v| *v > 0)
+                .map(|v| format!("{v} 次补译")),
+            number(e, "missing_math")
+                .filter(|v| *v > 0)
+                .map(|v| format!("{v} 处公式缺失")),
         ],
         "typography" => vec![
-            e.get("body_cjk").and_then(Value::as_str).map(|v| format!("正文 {v}")),
-            e.get("heading_cjk").and_then(Value::as_str).map(|v| format!("标题 {v}")),
+            e.get("body_cjk")
+                .and_then(Value::as_str)
+                .map(|v| format!("正文 {v}")),
+            e.get("heading_cjk")
+                .and_then(Value::as_str)
+                .map(|v| format!("标题 {v}")),
         ],
         "typeset" => vec![
             number(e, "lines").map(|v| format!("{v} 行")),
-            e.get("scale").and_then(Value::as_f64).map(|v| format!("缩放 {:.0}%", v * 100.0)),
-            number(e, "extension_pages").filter(|v| *v > 0).map(|v| format!("新增 {v} 页")),
-            e.get("overflow").and_then(Value::as_bool).map(|v| if v { "有溢出".into() } else { "无溢出".into() }),
+            e.get("scale")
+                .and_then(Value::as_f64)
+                .map(|v| format!("缩放 {:.0}%", v * 100.0)),
+            number(e, "extension_pages")
+                .filter(|v| *v > 0)
+                .map(|v| format!("新增 {v} 页")),
+            e.get("overflow").and_then(Value::as_bool).map(|v| {
+                if v {
+                    "有溢出".into()
+                } else {
+                    "无溢出".into()
+                }
+            }),
         ],
         "compose" => vec![
             number(e, "pages").map(|v| format!("{v} 页")),
             number(e, "lines_drawn").map(|v| format!("{v} 行文字")),
         ],
-        "preview" => vec![
-            number(e, "previews").map(|v| format!("{v} 张预览")),
-        ],
+        "preview" => vec![number(e, "previews").map(|v| format!("{v} 张预览"))],
         _ => vec![],
     };
     parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
@@ -241,7 +270,12 @@ pub fn metric_detail(stage: &StageMetric) -> String {
 
 pub fn metric_warning(stage: &StageMetric) -> bool {
     stage.effect.get("overflow").and_then(|v| v.as_bool()) == Some(true)
-        || stage.effect.get("missing_math").and_then(|v| v.as_u64()).unwrap_or(0) > 0
+        || stage
+            .effect
+            .get("missing_math")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
 }
 
 #[derive(Clone, Debug, Default)]
@@ -268,9 +302,21 @@ impl RunSummary {
                     out.lines = stage.effect.get("lines_drawn").and_then(Value::as_u64);
                 }
                 "typeset" => {
-                    out.overflow = stage.effect.get("overflow").and_then(Value::as_bool).unwrap_or(false);
-                    out.extension_pages = stage.effect.get("extension_pages").and_then(Value::as_u64).unwrap_or(0);
-                    out.shrunken_units = stage.effect.get("shrunken_units").and_then(Value::as_u64).unwrap_or(0);
+                    out.overflow = stage
+                        .effect
+                        .get("overflow")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    out.extension_pages = stage
+                        .effect
+                        .get("extension_pages")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    out.shrunken_units = stage
+                        .effect
+                        .get("shrunken_units")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                 }
                 "translate" => {
                     out.units = stage.effect.get("units").and_then(Value::as_u64);

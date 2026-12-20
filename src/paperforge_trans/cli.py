@@ -32,14 +32,21 @@ from .typeset import font_source, resolve_font_path
 __version__ = "0.1.4"
 
 
-def _json_object(value: str) -> dict[str, object]:
+def _parse_json_object(value: str, source: str) -> dict[str, object]:
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as exc:
-        raise argparse.ArgumentTypeError(f"invalid JSON: {exc}") from exc
+        raise ValueError(f"invalid JSON in {source}: {exc}") from exc
     if not isinstance(parsed, dict):
-        raise argparse.ArgumentTypeError("must be a JSON object")
+        raise ValueError(f"{source} must be a JSON object")
     return parsed
+
+
+def _json_object(value: str) -> dict[str, object]:
+    try:
+        return _parse_json_object(value, "value")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -64,6 +71,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Pass-through PaperForge-ocr provider name (default: OCR library chooses by source type).",
     )
     p_run.add_argument("--ocr-config", type=_json_object, default=None, help="OCR provider configuration as a JSON object.")
+    p_run.add_argument(
+        "--ocr-config-file",
+        default=None,
+        help="Path to a JSON file containing OCR provider configuration (avoids secrets in argv).",
+    )
     p_run.add_argument("--config", default=None, help="Config file path (default: standard user config directory).")
     p_run.add_argument("--base-url", default=None, help="Override translation API base URL (default: config or local Ollama).")
     p_run.add_argument("--model", default=None, help="Override translation model name.")
@@ -435,7 +447,17 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         provider = OpenAICompatProvider(
             api_key=settings.api_key, base_url=settings.base_url, model=settings.model
         )
-    ocr_config = dict(args.ocr_config or {})
+    if args.ocr_config is not None and args.ocr_config_file is not None:
+        raise ValueError("cannot specify both --ocr-config and --ocr-config-file")
+    if args.ocr_config_file is not None:
+        cfg_path = Path(args.ocr_config_file).expanduser()
+        try:
+            raw_ocr_cfg = cfg_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"failed to read --ocr-config-file {cfg_path}: {exc}") from exc
+        ocr_config = _parse_json_object(raw_ocr_cfg, "--ocr-config-file")
+    else:
+        ocr_config = dict(args.ocr_config or {})
     preview_pages = None
     if args.preview_pages:
         try:
@@ -603,7 +625,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         and not checks.get("ocr_provider_status_error")
     )
     ready = bool(ok and checks["translation_key_ready"] and checks["output_writable"])
-    payload = {"ok": ok, "ready_to_translate": ready, "warnings": warnings, "checks": checks}
+    payload = {"version": __version__, "ok": ok, "ready_to_translate": ready, "warnings": warnings, "checks": checks}
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

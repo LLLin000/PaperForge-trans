@@ -35,8 +35,5 @@ fn main() {
         on_key: Some(app::on_key),
         ..AppSpec::new("PaperForge-trans", (1280.0, 820.0), app::init, app::view)
     };
-    rune::App::new(spec)
-        .args(args)
-        .init(move || state)
-        .run();
+    rune::App::new(spec).args(args).init(move || state).run();
 }

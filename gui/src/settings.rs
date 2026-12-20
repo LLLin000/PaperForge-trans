@@ -73,7 +73,8 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn config_path() -> Option<PathBuf> {
         #[cfg(target_os = "macos")]
-        let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
+        let base =
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
         #[cfg(not(target_os = "macos"))]
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -88,7 +89,10 @@ impl AppSettings {
             .unwrap_or_default();
         s.prefill_translation_api();
         s.output_auto = s.output.trim().is_empty();
-        if !matches!(s.ocr_provider.as_str(), "paddleocr" | "mineru" | "mineru-api") {
+        if !matches!(
+            s.ocr_provider.as_str(),
+            "paddleocr" | "mineru" | "mineru-api"
+        ) {
             s.ocr_provider = "paddleocr".into();
         }
         s.prefill_ocr_token();
@@ -274,11 +278,12 @@ fn writable_dir(dir: &Path) -> bool {
     writable
 }
 
-
 pub fn is_pdf(path: &Path) -> bool {
-    path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
 }
-
 
 pub fn auto_output(pdf: &Path) -> PathBuf {
     let stem = pdf
@@ -324,7 +329,9 @@ pub fn ocr_provider_label(provider: &str) -> &'static str {
 }
 
 pub fn ocr_ready(settings: &AppSettings) -> bool {
-    ocr_bundle_ready(settings) || settings.ocr_provider == "mineru" || !settings.ocr_token.trim().is_empty()
+    ocr_bundle_ready(settings)
+        || settings.ocr_provider == "mineru"
+        || !settings.ocr_token.trim().is_empty()
 }
 
 pub fn select_pdf_path(settings: &mut AppSettings, path: PathBuf) -> bool {
@@ -435,7 +442,15 @@ mod tests {
         assert_eq!(s.output, "out");
         assert_eq!(s.provider, Provider::Mock);
         assert_eq!(s.ocr_provider, "mineru-api");
-        assert_eq!(args, vec!["--bundle".to_string(), "ignored".to_string(), "--snap".to_string(), "a.png".to_string()]);
+        assert_eq!(
+            args,
+            vec![
+                "--bundle".to_string(),
+                "ignored".to_string(),
+                "--snap".to_string(),
+                "a.png".to_string()
+            ]
+        );
         assert_eq!(s.output, "out");
     }
 

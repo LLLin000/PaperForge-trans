@@ -165,19 +165,11 @@ fn pyproject_version(root: &Path) -> Option<String> {
 }
 
 fn os_name() -> &'static str {
-    match env::consts::OS {
-        "macos" => "macos",
-        "windows" => "windows",
-        other => other,
-    }
+    env::consts::OS
 }
 
 fn arch_name() -> &'static str {
-    match env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        other => other,
-    }
+    env::consts::ARCH
 }
 
 fn target_exe_name() -> &'static str {
