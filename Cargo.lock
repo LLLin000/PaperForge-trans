@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1477,7 +1477,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-sdk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "paperforge-protocol",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-trans"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "hex",

@@ -6,7 +6,7 @@ on:
 
 env:
   OCR_REF: v0.1.6
-  SDK_REF: v0.2.0
+  SDK_REF: v0.2.1
 
 jobs:
   python:
