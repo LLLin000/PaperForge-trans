@@ -29,7 +29,7 @@ from .pipeline import TransformRequest, load_glossary, transform
 from .translate import MockProvider, OllamaProvider, OpenAICompatProvider, WorkflowCancelled
 from .typeset import font_source, resolve_font_path
 
-__version__ = "0.1.5"
+__version__ = "0.2.0"
 
 
 def _parse_json_object(value: str, source: str) -> dict[str, object]:

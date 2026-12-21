@@ -9,6 +9,7 @@ pub mod cli;
 pub mod compose;
 pub mod config;
 pub mod layout;
+pub mod live_layout;
 pub mod mathrich;
 pub mod models;
 pub mod ocr;

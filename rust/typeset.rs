@@ -361,7 +361,7 @@ pub fn styled_runs(text: &str, style: &str, typography: &Typography) -> Vec<Rich
 
 // -------------------------------------------------------------- measurer ---
 
-fn approx_char_em(ch: char) -> f64 {
+pub(crate) fn approx_char_em(ch: char) -> f64 {
     if ch.is_whitespace() {
         0.3
     } else if is_cjk(ch) {

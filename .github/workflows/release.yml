@@ -10,7 +10,7 @@ permissions:
 
 env:
   OCR_REF: v0.1.6
-  SDK_REF: v0.2.1
+  SDK_REF: v0.3.0
 
 jobs:
   desktop:
