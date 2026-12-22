@@ -535,6 +535,91 @@ pub fn bundled_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontPreset {
+    #[default]
+    MediumSerif,
+    EditorialSerif,
+    ClassicSong,
+    ModernSans,
+}
+
+impl FontPreset {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "medium_serif" | "medium-serif" | "zhongsong" => Ok(Self::MediumSerif),
+            "editorial_serif" | "editorial-serif" | "noto_serif" => Ok(Self::EditorialSerif),
+            "classic_song" | "classic-song" | "simsun" => Ok(Self::ClassicSong),
+            "modern_sans" | "modern-sans" | "deng" | "sans" => Ok(Self::ModernSans),
+            _ => Err(format!(
+                "unknown font preset '{raw}'; expected one of: medium_serif (zhongsong), editorial_serif (noto_serif), classic_song (simsun), modern_sans (deng, sans)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MediumSerif => "medium_serif",
+            Self::EditorialSerif => "editorial_serif",
+            Self::ClassicSong => "classic_song",
+            Self::ModernSans => "modern_sans",
+        }
+    }
+}
+
+impl std::fmt::Display for FontPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn resolve_font_preset_env() -> Result<Option<FontPreset>, String> {
+    match std::env::var("PAPERFORGE_TRANS_FONT_PRESET") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                FontPreset::parse(trimmed).map(Some)
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+pub fn cached_font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Ok(val) = std::env::var("PAPERFORGE_FONTS_DIR") {
+        for p in std::env::split_paths(&val) {
+            push(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        push(PathBuf::from(home).join(".paperforge").join("fonts"));
+    }
+    dirs
+}
+
+fn cached_fonts(name: &str) -> Vec<PathBuf> {
+    cached_font_dirs().iter().map(|d| d.join(name)).collect()
+}
+
+fn static_fonts(name: &str) -> Vec<PathBuf> {
+    let mut out = cached_fonts(name);
+    for p in bundled_fonts(name) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn bundled_fonts(name: &str) -> Vec<PathBuf> {
     bundled_font_dirs().iter().map(|d| d.join(name)).collect()
 }
@@ -546,48 +631,168 @@ fn first_existing(candidates: &[PathBuf]) -> Option<FontSpec> {
         .map(|p| FontSpec::new(p.clone()))
 }
 
-fn font_candidates() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        let fonts = windows_fonts_dir();
-        for n in [
-            "STSONG.TTF",
-            "simsun.ttc",
-            "simsun.ttf",
-            "msyh.ttc",
-            "simhei.ttf",
-        ] {
-            out.push(fonts.join(n));
-        }
-    } else if cfg!(target_os = "macos") {
+fn push_macos_song_candidates(out: &mut Vec<PathBuf>) {
+    if cfg!(target_os = "macos") {
         for p in [
             "/System/Library/Fonts/Supplemental/Songti.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/STSong.ttf",
+            "/System/Library/Fonts/Songti.ttc",
         ] {
             out.push(PathBuf::from(p));
         }
+    }
+}
+
+fn push_serif_system_fallbacks(out: &mut Vec<PathBuf>) {
+    if cfg!(windows) {
+        let fonts = windows_fonts_dir();
+        for n in ["simsun.ttc", "simsun.ttf", "STSONG.TTF", "msyh.ttc", "simhei.ttf"] {
+            let p = fonts.join(n);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        out.push(PathBuf::from("/System/Library/Fonts/PingFang.ttc"));
     } else {
         for p in [
-            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         ] {
-            out.push(PathBuf::from(p));
+            let p = PathBuf::from(p);
+            if !out.contains(&p) {
+                out.push(p);
+            }
         }
     }
-    out.extend(bundled_fonts("NotoSerifSC-VF.ttf"));
-    out.extend(bundled_fonts("NotoSansSC-VF.ttf"));
+}
+
+fn push_vf_fallbacks(out: &mut Vec<PathBuf>, sans_first: bool) {
+    let names = if sans_first {
+        ["NotoSansSC-VF.ttf", "NotoSerifSC-VF.ttf"]
+    } else {
+        ["NotoSerifSC-VF.ttf", "NotoSansSC-VF.ttf"]
+    };
+    for name in names {
+        for p in static_fonts(name) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn font_candidates_for(preset: FontPreset) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    match preset {
+        FontPreset::MediumSerif => {
+            if cfg!(windows) {
+                out.push(windows_fonts_dir().join("STZHONGS.TTF"));
+            }
+            out.extend(static_fonts("NotoSerifSC-Medium.otf"));
+            out.extend(static_fonts("NotoSerifSC-Medium.ttf"));
+            push_macos_song_candidates(&mut out);
+            if cfg!(all(not(windows), not(target_os = "macos"))) {
+                for p in [
+                    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSerifCJK-Medium.ttc",
+                    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                ] {
+                    out.push(PathBuf::from(p));
+                }
+            }
+            out.extend(static_fonts("NotoSerifSC-Regular.otf"));
+            out.extend(static_fonts("NotoSerifSC-Regular.ttf"));
+            push_serif_system_fallbacks(&mut out);
+            push_vf_fallbacks(&mut out, false);
+        }
+        FontPreset::EditorialSerif => {
+            out.extend(static_fonts("NotoSerifSC-Regular.otf"));
+            out.extend(static_fonts("NotoSerifSC-Regular.ttf"));
+            if cfg!(windows) {
+                out.push(windows_fonts_dir().join("STZHONGS.TTF"));
+            }
+            push_macos_song_candidates(&mut out);
+            if cfg!(all(not(windows), not(target_os = "macos"))) {
+                for p in [
+                    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                ] {
+                    out.push(PathBuf::from(p));
+                }
+            }
+            push_serif_system_fallbacks(&mut out);
+            push_vf_fallbacks(&mut out, false);
+        }
+        FontPreset::ClassicSong => {
+            if cfg!(windows) {
+                let fonts = windows_fonts_dir();
+                out.push(fonts.join("simsun.ttc"));
+                out.push(fonts.join("simsun.ttf"));
+            }
+            push_macos_song_candidates(&mut out);
+            if cfg!(all(not(windows), not(target_os = "macos"))) {
+                for p in [
+                    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+                ] {
+                    out.push(PathBuf::from(p));
+                }
+            }
+            out.extend(static_fonts("NotoSerifSC-Regular.otf"));
+            out.extend(static_fonts("NotoSerifSC-Regular.ttf"));
+            if cfg!(windows) {
+                let fonts = windows_fonts_dir();
+                for n in ["STZHONGS.TTF", "STSONG.TTF", "msyh.ttc", "simhei.ttf"] {
+                    out.push(fonts.join(n));
+                }
+            } else {
+                push_serif_system_fallbacks(&mut out);
+            }
+            push_vf_fallbacks(&mut out, false);
+        }
+        FontPreset::ModernSans => {
+            if cfg!(windows) {
+                out.push(windows_fonts_dir().join("Deng.ttf"));
+            } else if cfg!(target_os = "macos") {
+                out.push(PathBuf::from("/System/Library/Fonts/PingFang.ttc"));
+            }
+            out.extend(static_fonts("NotoSansSC-Regular.otf"));
+            out.extend(static_fonts("NotoSansSC-Regular.ttf"));
+            if cfg!(windows) {
+                let fonts = windows_fonts_dir();
+                out.push(fonts.join("msyh.ttc"));
+                out.push(fonts.join("simhei.ttf"));
+            } else if cfg!(target_os = "macos") {
+                push_macos_song_candidates(&mut out);
+            } else {
+                for p in [
+                    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                ] {
+                    out.push(PathBuf::from(p));
+                }
+            }
+            push_vf_fallbacks(&mut out, true);
+        }
+    }
     out
 }
 
-fn heading_candidates() -> Vec<PathBuf> {
+fn heading_candidates_for(preset: FontPreset) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
         let fonts = windows_fonts_dir();
-        for n in ["msyhbd.ttc", "simhei.ttf", "msyh.ttc"] {
+        let names = match preset {
+            FontPreset::ModernSans => ["Dengb.ttf", "msyhbd.ttc", "simhei.ttf", "msyh.ttc"],
+            _ => ["msyhbd.ttc", "simhei.ttf", "msyh.ttc", "Dengb.ttf"],
+        };
+        for n in names {
             out.push(fonts.join(n));
         }
     } else if cfg!(target_os = "macos") {
@@ -607,7 +812,13 @@ fn heading_candidates() -> Vec<PathBuf> {
             out.push(PathBuf::from(p));
         }
     }
-    out.extend(bundled_fonts("NotoSansSC-VF.ttf"));
+    out.extend(static_fonts("NotoSansSC-Bold.otf"));
+    out.extend(static_fonts("NotoSansSC-Bold.ttf"));
+    for p in static_fonts("NotoSansSC-VF.ttf") {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
     out
 }
 
@@ -671,6 +882,15 @@ fn latin_candidates() -> (Option<FontSpec>, Option<FontSpec>) {
 }
 
 pub fn resolve_font_path(target_lang: &str, explicit: Option<&Path>) -> Result<FontSpec, String> {
+    let preset = resolve_font_preset_env()?.unwrap_or_default();
+    resolve_font_path_with_preset(target_lang, explicit, preset)
+}
+
+pub fn resolve_font_path_with_preset(
+    target_lang: &str,
+    explicit: Option<&Path>,
+    preset: FontPreset,
+) -> Result<FontSpec, String> {
     let _ = target_lang;
     if let Some(p) = explicit {
         if !p.is_file() {
@@ -684,19 +904,31 @@ pub fn resolve_font_path(target_lang: &str, explicit: Option<&Path>) -> Result<F
             return Ok(FontSpec::new(p));
         }
     }
-    first_existing(&font_candidates())
-        .ok_or_else(|| "no CJK-capable font found (install STSONG/simsun/msyh on Windows, Noto CJK on Linux/macOS, or bundle fonts under build/fonts, or set PAPERFORGE_TRANS_FONT)".to_string())
+    first_existing(&font_candidates_for(preset))
+        .ok_or_else(|| "no CJK-capable font found (install STZHONGS/simsun/Deng/msyh on Windows, Songti/PingFang on macOS, Noto CJK on Linux, cache static Noto fonts under ~/.paperforge/fonts, or set PAPERFORGE_TRANS_FONT)".to_string())
 }
 
 pub fn resolve_typography(
     target_lang: &str,
     font_path: Option<&Path>,
 ) -> Result<Typography, String> {
-    let body = resolve_font_path(target_lang, font_path)?;
+    resolve_typography_with_preset(target_lang, font_path, None)
+}
+
+pub fn resolve_typography_with_preset(
+    target_lang: &str,
+    font_path: Option<&Path>,
+    preset: Option<FontPreset>,
+) -> Result<Typography, String> {
+    let effective_preset = match preset {
+        Some(p) => p,
+        None => resolve_font_preset_env()?.unwrap_or_default(),
+    };
+    let body = resolve_font_path_with_preset(target_lang, font_path, effective_preset)?;
     let heading = if font_path.is_some() {
         body.clone()
     } else {
-        first_existing(&heading_candidates()).unwrap_or_else(|| body.clone())
+        first_existing(&heading_candidates_for(effective_preset)).unwrap_or_else(|| body.clone())
     };
     let (body_latin, heading_latin) = latin_candidates();
     Ok(Typography {
@@ -716,6 +948,9 @@ pub fn font_source(spec: Option<&FontSpec>) -> Option<&'static str> {
         }
     }
     if let Some(parent) = spec.path.parent() {
+        if cached_font_dirs().iter().any(|d| d == parent) {
+            return Some("cache");
+        }
         if bundled_font_dirs().iter().any(|d| d == parent) {
             return Some("bundled");
         }
@@ -2452,5 +2687,122 @@ mod tests {
             "horizontal width overflow must not trigger extension pages, got {:?}",
             res.extension_pages
         );
+    }
+
+    #[test]
+    fn font_preset_parse_and_aliases() {
+        assert_eq!(FontPreset::default(), FontPreset::MediumSerif);
+        for (raw, expected) in [
+            ("medium_serif", FontPreset::MediumSerif),
+            ("medium-serif", FontPreset::MediumSerif),
+            ("zhongsong", FontPreset::MediumSerif),
+            ("MEDIUM_SERIF", FontPreset::MediumSerif),
+            ("editorial_serif", FontPreset::EditorialSerif),
+            ("editorial-serif", FontPreset::EditorialSerif),
+            ("noto_serif", FontPreset::EditorialSerif),
+            ("classic_song", FontPreset::ClassicSong),
+            ("classic-song", FontPreset::ClassicSong),
+            ("simsun", FontPreset::ClassicSong),
+            ("modern_sans", FontPreset::ModernSans),
+            ("modern-sans", FontPreset::ModernSans),
+            ("deng", FontPreset::ModernSans),
+            ("sans", FontPreset::ModernSans),
+        ] {
+            assert_eq!(FontPreset::parse(raw).unwrap(), expected, "raw={raw}");
+        }
+        assert!(FontPreset::parse("unknown_preset").is_err());
+        assert_eq!(FontPreset::MediumSerif.as_str(), "medium_serif");
+        assert_eq!(FontPreset::EditorialSerif.as_str(), "editorial_serif");
+        assert_eq!(FontPreset::ClassicSong.as_str(), "classic_song");
+        assert_eq!(FontPreset::ModernSans.as_str(), "modern_sans");
+    }
+
+    #[test]
+    fn font_preset_candidate_order_prefers_static_over_vf() {
+        let medium = font_candidates_for(FontPreset::MediumSerif);
+        let editorial = font_candidates_for(FontPreset::EditorialSerif);
+        let classic = font_candidates_for(FontPreset::ClassicSong);
+        let sans = font_candidates_for(FontPreset::ModernSans);
+
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().to_string();
+        let pos = |list: &[PathBuf], target: &str| list.iter().position(|p| name(p) == target);
+
+        if cfg!(windows) {
+            assert_eq!(name(&medium[0]), "STZHONGS.TTF");
+            assert_eq!(name(&classic[0]), "simsun.ttc");
+            assert_eq!(name(&sans[0]), "Deng.ttf");
+            let medium_heading = heading_candidates_for(FontPreset::MediumSerif);
+            assert_eq!(name(&medium_heading[0]), "msyhbd.ttc");
+            let sans_heading = heading_candidates_for(FontPreset::ModernSans);
+            assert_eq!(name(&sans_heading[0]), "Dengb.ttf");
+        }
+
+        // Across all platforms, static Noto candidates precede -VF.ttf fallbacks.
+        for (label, list, static_name, vf_name) in [
+            ("editorial", &editorial, "NotoSerifSC-Regular.otf", "NotoSerifSC-VF.ttf"),
+            ("editorial-ttf", &editorial, "NotoSerifSC-Regular.ttf", "NotoSerifSC-VF.ttf"),
+            ("medium", &medium, "NotoSerifSC-Medium.otf", "NotoSerifSC-VF.ttf"),
+            ("sans", &sans, "NotoSansSC-Regular.otf", "NotoSansSC-VF.ttf"),
+        ] {
+            if let (Some(si), Some(vi)) = (pos(list, static_name), pos(list, vf_name)) {
+                assert!(
+                    si < vi,
+                    "{label}: expected static {static_name} ({si}) before {vf_name} ({vi})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn editorial_serif_uses_cached_static_before_system_and_vf() {
+        let dir = std::env::temp_dir().join(format!(
+            "paperforge-trans-font-preset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let static_regular = dir.join("NotoSerifSC-Regular.ttf");
+        let vf_font = dir.join("NotoSerifSC-VF.ttf");
+        std::fs::write(&static_regular, b"stub-static").unwrap();
+        std::fs::write(&vf_font, b"stub-vf").unwrap();
+
+        let prev_fonts_dir = std::env::var_os("PAPERFORGE_FONTS_DIR");
+        let prev_font = std::env::var_os("PAPERFORGE_TRANS_FONT");
+        let prev_preset = std::env::var_os("PAPERFORGE_TRANS_FONT_PRESET");
+        std::env::set_var("PAPERFORGE_FONTS_DIR", &dir);
+        std::env::remove_var("PAPERFORGE_TRANS_FONT");
+        std::env::remove_var("PAPERFORGE_TRANS_FONT_PRESET");
+
+        let resolved =
+            resolve_typography_with_preset("zh", None, Some(FontPreset::EditorialSerif)).unwrap();
+        assert_eq!(resolved.body_cjk.path, static_regular);
+        assert_eq!(font_source(Some(&resolved.body_cjk)), Some("cache"));
+        assert_ne!(
+            resolved.heading_cjk.path, resolved.body_cjk.path,
+            "preset without explicit --font must keep bold heading font"
+        );
+
+        let explicit =
+            resolve_typography_with_preset("zh", Some(&vf_font), Some(FontPreset::EditorialSerif))
+                .unwrap();
+        assert_eq!(explicit.body_cjk.path, vf_font);
+        assert_eq!(
+            explicit.heading_cjk.path, vf_font,
+            "explicit --font must force heading = body"
+        );
+
+        match prev_fonts_dir {
+            Some(v) => std::env::set_var("PAPERFORGE_FONTS_DIR", v),
+            None => std::env::remove_var("PAPERFORGE_FONTS_DIR"),
+        }
+        match prev_font {
+            Some(v) => std::env::set_var("PAPERFORGE_TRANS_FONT", v),
+            None => std::env::remove_var("PAPERFORGE_TRANS_FONT"),
+        }
+        match prev_preset {
+            Some(v) => std::env::set_var("PAPERFORGE_TRANS_FONT_PRESET", v),
+            None => std::env::remove_var("PAPERFORGE_TRANS_FONT_PRESET"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

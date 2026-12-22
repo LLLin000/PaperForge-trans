@@ -41,12 +41,12 @@ paperforge-trans translate <pdf> --output <dir> --events --cancel-stdin
   [--provider openai|ollama|mock] [--base-url ...] [--model ...]
   [--config <path>] [--ocr-provider <name>]
   [--ocr-config-file <path> | --ocr-config <json>] [--from <lang>] [--to <lang>]
-  [--bundle <bundle_dir>] [--glossary <path>] [--font <path>]
+  [--bundle <bundle_dir>] [--glossary <path>] [--font <path>] [--font-preset <preset>]
   [--cache-in <path>] [--cache-out <path>]
   [--layout-only] [--no-preview] [--preview-pages 1,2]
 
 paperforge-trans render <pdf> -b <bundle_dir> --cache <path>
-  [--from <lang>] [--to <lang>] [--font <path>] [--glossary <path>]
+  [--from <lang>] [--to <lang>] [--font <path>] [--font-preset <preset>] [--glossary <path>]
   [--provider <name>] [--model <name>]
   (--stdout | -o <out_pdf> [--json])
 
@@ -133,14 +133,21 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
   SDK/host integrations must prefer config or environment.
 - SDK `glossary` object values are written to a temporary JSON file and removed after the
   run; string values are treated as a path.
-- SDK `preview`, `preview_pages`, `layout_only`, `font_path`/`font`, `ocr_provider_config`,
-  `source_lang`, `target_lang`, `bundle_dir`, `config_path`, `base_url`, `model`,
-  `provider`, `cache_in`, `cache_out` map to the CLI flags above; `api_key` maps to the
-  environment variable `PAPERFORGE_TRANS_API_KEY`.
+- SDK `preview`, `preview_pages`, `layout_only`, `font_path`/`font`, `font_preset`,
+  `ocr_provider_config`, `source_lang`, `target_lang`, `bundle_dir`, `config_path`,
+  `base_url`, `model`, `provider`, `cache_in`, `cache_out` map to the CLI flags above;
+  `api_key` maps to the environment variable `PAPERFORGE_TRANS_API_KEY`.
+- `--font-preset <preset>` (env `PAPERFORGE_TRANS_FONT_PRESET`) selects cross-platform
+  Chinese body typography while keeping bold heading fonts intact:
+  `medium_serif` (default, alias `zhongsong`), `editorial_serif` (alias `noto_serif`),
+  `classic_song` (alias `simsun`), `modern_sans` (aliases `deng`, `sans`). Static Noto
+  files in `PAPERFORGE_FONTS_DIR`, `~/.paperforge/fonts`, and `build/fonts` take
+  precedence over variable `-VF.ttf` fallbacks. Explicit `--font <path>` still takes
+  highest precedence (and forces heading = body).
 - `trans.render` accepts `input.path` (or `input.pdf`), `bundle_dir`/`bundle`,
   `cache`/`cache_path`, optional `output_pdf`/`output` (or `output_dir`, defaulting to
   `<output_dir>/rendered.pdf`), `source_lang`, `target_lang`, `font_path`/`font`,
-  `glossary`, `provider`, and `model`.
+  `font_preset`, `glossary`, `provider`, and `model`.
 - `paperforge-trans setup` writes translation settings only; use
   `paperforge-ocr providers --json` / `paperforge-ocr doctor --json` for OCR
   readiness and credentials.

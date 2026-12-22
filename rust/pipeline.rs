@@ -10,7 +10,9 @@ use crate::translate::{
     candidate_provider_names, load_cache_file, populate_units_from_cache,
     translate_units_with_cache, CacheEnvelopeMeta, OpenAICompatProvider, TranslationProvider,
 };
-use crate::typeset::{fit_typeset, resolve_typography, Typography};
+use crate::typeset::{
+    fit_typeset, resolve_font_preset_env, resolve_typography_with_preset, FontPreset, Typography,
+};
 use crate::units::build_units;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +36,7 @@ pub struct TransformRequest {
     pub provider: Option<Arc<dyn TranslationProvider>>,
     pub glossary: BTreeMap<String, String>,
     pub font_path: Option<PathBuf>,
+    pub font_preset: Option<FontPreset>,
     pub layout_only: bool,
     pub preview: bool,
     pub preview_pages: Option<Vec<u32>>,
@@ -61,6 +64,7 @@ impl TransformRequest {
             provider: None,
             glossary: BTreeMap::new(),
             font_path: None,
+            font_preset: None,
             layout_only: false,
             preview: true,
             preview_pages: None,
@@ -84,6 +88,7 @@ pub struct RenderRequest {
     pub target_lang: String,
     pub glossary: BTreeMap<String, String>,
     pub font_path: Option<PathBuf>,
+    pub font_preset: Option<FontPreset>,
     pub provider_hint: Option<String>,
     pub model_hint: Option<String>,
 }
@@ -523,10 +528,18 @@ pub fn transform(
 
     check_cancel(cancel)?;
     let started = Instant::now();
-    let typography: Typography =
-        resolve_typography(&request.target_lang, request.font_path.as_deref())?;
+    let effective_preset = match request.font_preset {
+        Some(p) => p,
+        None => resolve_font_preset_env()?.unwrap_or_default(),
+    };
+    let typography: Typography = resolve_typography_with_preset(
+        &request.target_lang,
+        request.font_path.as_deref(),
+        Some(effective_preset),
+    )?;
     let mut typography_effect = Map::new();
     typography_effect.insert("measurer".into(), json!("RustFontMetrics"));
+    typography_effect.insert("font_preset".into(), json!(effective_preset.as_str()));
     typography_effect.insert(
         "body_cjk".into(),
         json!(typography
@@ -809,8 +822,11 @@ pub fn render_to_bytes(request: &RenderRequest) -> Result<RenderResult, String> 
         &request.glossary,
         &providers,
     );
-    let typography: Typography =
-        resolve_typography(&request.target_lang, request.font_path.as_deref())?;
+    let typography: Typography = resolve_typography_with_preset(
+        &request.target_lang,
+        request.font_path.as_deref(),
+        request.font_preset,
+    )?;
     let cjk_target = target_is_cjk(&request.target_lang);
     let typeset = fit_typeset(&units, &layout, &typography, cjk_target)?;
     let pdf_bytes = compose_pdf_to_bytes(&request.pdf_path, &layout, &typeset, &typography)?;

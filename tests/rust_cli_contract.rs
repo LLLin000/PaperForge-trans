@@ -901,3 +901,183 @@ fn translate_without_cache_flags_preserves_legacy_outputs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn write_title_and_body_bundle(dir: &std::path::Path) {
+    let derived = dir.join("derived");
+    std::fs::create_dir_all(&derived).unwrap();
+    std::fs::write(dir.join("bundle.manifest.json"), "{}").unwrap();
+    let resolved = serde_json::json!({
+        "doc_id": "preset_sample",
+        "pages": [
+            {
+                "page": 1,
+                "width": 595.0,
+                "height": 842.0,
+                "blocks": [
+                    {
+                        "block_id": "p1_title",
+                        "page": 1,
+                        "reading_order": 1,
+                        "role": "paper_title",
+                        "bbox": [40.0, 40.0, 550.0, 80.0],
+                        "text": "Attention Is All You Need",
+                        "font_size": 18.0
+                    },
+                    {
+                        "block_id": "p1_body",
+                        "page": 1,
+                        "reading_order": 2,
+                        "role": "body_paragraph",
+                        "bbox": [40.0, 100.0, 550.0, 220.0],
+                        "text": "Transformer networks rely entirely on self-attention.",
+                        "font_size": 10.5
+                    }
+                ]
+            }
+        ]
+    });
+    std::fs::write(
+        derived.join("resolved_document.json"),
+        serde_json::to_string_pretty(&resolved).unwrap(),
+    )
+    .unwrap();
+    let structured = [
+        r#"{"block_id":"p1_title","page":1,"reading_order":1,"role":"paper_title","bbox":[40.0,40.0,550.0,80.0],"text":"Attention Is All You Need","font_size":18.0}"#,
+        r#"{"block_id":"p1_body","page":1,"reading_order":2,"role":"body_paragraph","bbox":[40.0,100.0,550.0,220.0],"text":"Transformer networks rely entirely on self-attention.","font_size":10.5}"#,
+    ]
+    .join("\n");
+    std::fs::write(derived.join("blocks.structured.jsonl"), format!("{structured}\n")).unwrap();
+}
+
+fn pdf_base_fonts(pdf_bytes: &[u8]) -> Vec<String> {
+    let doc = lopdf::Document::load_mem(pdf_bytes).expect("rendered output must be a valid PDF");
+    let mut names = Vec::new();
+    for obj in doc.objects.values() {
+        if let Ok(dict) = obj.as_dict() {
+            if let Ok(base_font) = dict.get(b"BaseFont").and_then(lopdf::Object::as_name) {
+                let name = String::from_utf8_lossy(base_font).into_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn render_font_presets_embed_expected_fonts_and_keep_bold_headings() {
+    let dir = temp_dir("font-presets-render");
+    let pdf = dir.join("sample.pdf");
+    let bundle = dir.join("bundle");
+    let out_dir = dir.join("out");
+    let cache_out = dir.join("trans-cache.zh.json");
+    write_minimal_pdf(&pdf);
+    write_title_and_body_bundle(&bundle);
+
+    // Export canonical cache with mock provider (offline, deterministic).
+    let export = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["-o"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "mock",
+            "--from",
+            "en",
+            "--to",
+            "zh",
+            "--font-preset",
+            "medium_serif",
+            "--layout-only",
+            "--no-preview",
+            "--cache-out",
+        ])
+        .arg(&cache_out)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let translation: Value =
+        serde_json::from_slice(&std::fs::read(out_dir.join("translation.json")).unwrap()).unwrap();
+    let typo_stage = translation["performance"]["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "typography")
+        .expect("typography stage missing");
+    assert_eq!(typo_stage["effect"]["font_preset"], "medium_serif");
+    if cfg!(windows) {
+        assert_eq!(typo_stage["effect"]["body_cjk"], "STZHONGS.TTF");
+        assert_eq!(typo_stage["effect"]["heading_cjk"], "msyhbd.ttc");
+    }
+
+    // Replace mock translations with Chinese text so both body and heading CJK fonts embed.
+    let mut cache: Value = serde_json::from_slice(&std::fs::read(&cache_out).unwrap()).unwrap();
+    for (_key, val) in cache["entries"].as_object_mut().unwrap().iter_mut() {
+        let s = val.as_str().unwrap_or("");
+        if s.contains("Attention") {
+            *val = Value::String("注意力机制就是一切".to_string());
+        } else {
+            *val = Value::String("变换器网络完全依赖自注意力机制进行并行序列建模。".to_string());
+        }
+    }
+    std::fs::write(&cache_out, serde_json::to_vec(&cache).unwrap()).unwrap();
+
+    for preset in ["medium_serif", "editorial_serif", "classic_song", "modern_sans"] {
+        let render = Command::new(binary())
+            .args(["render"])
+            .arg(&pdf)
+            .args(["-b"])
+            .arg(&bundle)
+            .args(["--cache"])
+            .arg(&cache_out)
+            .args(["--from", "en", "--to", "zh", "--font-preset", preset, "--stdout"])
+            .output()
+            .unwrap();
+        assert!(
+            render.status.success(),
+            "preset {preset} failed: {}",
+            String::from_utf8_lossy(&render.stderr)
+        );
+        assert!(render.stdout.starts_with(b"%PDF-"));
+        let fonts = pdf_base_fonts(&render.stdout);
+        assert!(!fonts.is_empty(), "preset {preset}: expected embedded fonts");
+        if cfg!(windows) && preset == "medium_serif" {
+            let joined = fonts.join(", ");
+            assert!(
+                fonts.iter().any(|f| f.to_ascii_lowercase().contains("stzhongsong")),
+                "expected STZhongsong in embedded fonts for medium_serif, got: {joined}"
+            );
+            assert!(
+                fonts.iter().any(|f| {
+                    let lower = f.to_ascii_lowercase();
+                    lower.contains("yahei") && lower.contains("bold")
+                }),
+                "expected bold heading font (MicrosoftYaHei-Bold) alongside medium_serif body, got: {joined}"
+            );
+        }
+    }
+
+    // Invalid --font-preset exits cleanly with clap error code 2.
+    let invalid = Command::new(binary())
+        .args(["render"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["--cache"])
+        .arg(&cache_out)
+        .args(["--font-preset", "bogus_preset", "--stdout"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

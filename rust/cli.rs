@@ -10,7 +10,7 @@ use crate::pipeline::{load_glossary, render_to_bytes, transform, RenderRequest, 
 use crate::translate::{
     safe_duration_secs, MockProvider, OllamaProvider, OpenAICompatProvider, TranslationProvider,
 };
-use crate::typeset::resolve_typography;
+use crate::typeset::{resolve_typography, FontPreset};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -90,6 +90,9 @@ struct TranslateArgs {
     /// CJK-capable font file (auto-detected if omitted).
     #[arg(long)]
     font: Option<PathBuf>,
+    /// Chinese typography preset: medium_serif (default), editorial_serif, classic_song, modern_sans.
+    #[arg(long = "font-preset", value_parser = FontPreset::parse)]
+    font_preset: Option<FontPreset>,
     /// Run layout + translation without PDF composition.
     #[arg(long)]
     layout_only: bool,
@@ -130,6 +133,9 @@ struct RenderArgs {
     /// CJK-capable font file (auto-detected if omitted).
     #[arg(long)]
     font: Option<PathBuf>,
+    /// Chinese typography preset: medium_serif (default), editorial_serif, classic_song, modern_sans.
+    #[arg(long = "font-preset", value_parser = FontPreset::parse)]
+    font_preset: Option<FontPreset>,
     /// Optional glossary JSON path used during translation.
     #[arg(long)]
     glossary: Option<PathBuf>,
@@ -894,6 +900,7 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
         provider: Some(provider),
         glossary,
         font_path: args.font.clone(),
+        font_preset: args.font_preset,
         layout_only: args.layout_only,
         preview: !args.no_preview,
         preview_pages,
@@ -993,6 +1000,7 @@ fn cmd_render(args: RenderArgs) -> Result<i32, String> {
         target_lang: args.target_lang,
         glossary,
         font_path: args.font,
+        font_preset: args.font_preset,
         provider_hint: args.provider,
         model_hint: args.model,
     };
