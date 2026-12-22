@@ -1025,8 +1025,25 @@ fn render_font_presets_embed_expected_fonts_and_keep_bold_headings() {
         .find(|s| s["stage"] == "typography")
         .expect("typography stage missing");
     assert_eq!(typo_stage["effect"]["font_preset"], "medium_serif");
+    let has_stzhongsong = cfg!(windows) && {
+        let win_dir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        win_dir.join("Fonts").join("STZHONGS.TTF").is_file()
+    };
     if cfg!(windows) {
-        assert_eq!(typo_stage["effect"]["body_cjk"], "STZHONGS.TTF");
+        if has_stzhongsong {
+            assert_eq!(typo_stage["effect"]["body_cjk"], "STZHONGS.TTF");
+        } else {
+            let body = typo_stage["effect"]["body_cjk"].as_str().unwrap_or("");
+            assert!(
+                matches!(
+                    body,
+                    "simsun.ttc" | "simsun.ttf" | "STSONG.TTF" | "msyh.ttc" | "simhei.ttf"
+                ),
+                "unexpected Windows fallback body font for medium_serif: {body}"
+            );
+        }
         assert_eq!(typo_stage["effect"]["heading_cjk"], "msyhbd.ttc");
     }
 
@@ -1079,12 +1096,14 @@ fn render_font_presets_embed_expected_fonts_and_keep_bold_headings() {
         );
         if cfg!(windows) && preset == "medium_serif" {
             let joined = fonts.join(", ");
-            assert!(
-                fonts
-                    .iter()
-                    .any(|f| f.to_ascii_lowercase().contains("stzhongsong")),
-                "expected STZhongsong in embedded fonts for medium_serif, got: {joined}"
-            );
+            if has_stzhongsong {
+                assert!(
+                    fonts
+                        .iter()
+                        .any(|f| f.to_ascii_lowercase().contains("stzhongsong")),
+                    "expected STZhongsong in embedded fonts for medium_serif, got: {joined}"
+                );
+            }
             assert!(
                 fonts.iter().any(|f| {
                     let lower = f.to_ascii_lowercase();
