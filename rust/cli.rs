@@ -145,6 +145,9 @@ struct RenderArgs {
     /// Output PDF path.
     #[arg(long, short = 'o', conflicts_with = "stdout")]
     output: Option<PathBuf>,
+    /// Emit machine-readable JSON summary on stdout when writing with `-o <OUT_PDF>`.
+    #[arg(long, conflicts_with = "stdout")]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -975,6 +978,9 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
 }
 
 fn cmd_render(args: RenderArgs) -> Result<i32, String> {
+    if args.stdout && args.json {
+        return Err("--json cannot be used with --stdout".to_string());
+    }
     if !args.stdout && args.output.is_none() {
         return Err("specify either --stdout or -o <OUT_PDF>".to_string());
     }
@@ -1021,18 +1027,39 @@ fn cmd_render(args: RenderArgs) -> Result<i32, String> {
         std::fs::write(output_path, &result.pdf_bytes).map_err(|error| {
             format!("failed to write {}: {error}", output_path.display())
         })?;
-        println!(
-            "doc={} pages={} units={} cache_hits={} cache_misses={} lines={} bytes={} duration_ms={} out={}",
-            result.doc_id,
-            result.page_count,
-            result.unit_count,
-            result.cache_hits,
-            result.cache_misses,
-            result.lines_drawn,
-            result.pdf_bytes.len(),
-            result.duration_ms,
-            output_path.display()
-        );
+        if args.json {
+            let payload = json!({
+                "ok": true,
+                "doc_id": result.doc_id,
+                "output_pdf": output_path.to_string_lossy(),
+                "bytes": result.pdf_bytes.len(),
+                "pages": result.page_count,
+                "units": result.unit_count,
+                "cache_hit": result.cache_hits,
+                "cache_missing": result.missing_units,
+                "cache_misses": result.cache_misses,
+                "lines": result.lines_drawn,
+                "duration_ms": result.duration_ms,
+                "warnings": result.warnings,
+            });
+            println!(
+                "{}",
+                serde_json::to_string(&payload).map_err(|error| error.to_string())?
+            );
+        } else {
+            println!(
+                "doc={} pages={} units={} cache_hits={} cache_misses={} lines={} bytes={} duration_ms={} out={}",
+                result.doc_id,
+                result.page_count,
+                result.unit_count,
+                result.cache_hits,
+                result.cache_misses,
+                result.lines_drawn,
+                result.pdf_bytes.len(),
+                result.duration_ms,
+                output_path.display()
+            );
+        }
     }
     Ok(0)
 }

@@ -770,5 +770,134 @@ fn render_stdout_streams_valid_pdf_with_zero_disk_writes() {
     assert!(written.windows(5).any(|w| w == b"%%EOF"));
     assert_eq!(written.len(), render.stdout.len());
 
+    // Verify `-o <OUT_PDF> --json` emits the machine-readable summary JSON contract.
+    let out_pdf_json = dir.join("rendered_out_json.pdf");
+    let render_json = Command::new(binary())
+        .args(["render"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["--cache"])
+        .arg(&cache_out)
+        .args(["--from", "en", "--to", "zh", "-o"])
+        .arg(&out_pdf_json)
+        .args(["--json"])
+        .output()
+        .unwrap();
+    assert!(
+        render_json.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&render_json.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&render_json.stdout).unwrap_or_else(|err| {
+        panic!(
+            "expected valid JSON on stdout: {err}; stdout={}",
+            String::from_utf8_lossy(&render_json.stdout)
+        )
+    });
+    assert_eq!(summary["ok"], true);
+    assert_eq!(
+        summary["output_pdf"].as_str().unwrap().replace('\\', "/"),
+        out_pdf_json.to_string_lossy().replace('\\', "/")
+    );
+    assert_eq!(
+        summary["bytes"].as_u64().unwrap() as usize,
+        std::fs::read(&out_pdf_json).unwrap().len()
+    );
+    assert!(summary["pages"].as_u64().unwrap() >= 1);
+    assert!(summary["cache_hit"].as_u64().unwrap() >= 1);
+    assert_eq!(summary["cache_missing"], 0);
+    assert!(summary["duration_ms"].is_u64());
+
+    // Verify `--stdout` + `--json` fails cleanly with non-zero exit and error on stderr.
+    let render_conflict = Command::new(binary())
+        .args(["render"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["--cache"])
+        .arg(&cache_out)
+        .args(["--stdout", "--json"])
+        .output()
+        .unwrap();
+    assert!(!render_conflict.status.success());
+    assert!(
+        render_conflict.stdout.is_empty(),
+        "expected empty stdout on --stdout --json conflict"
+    );
+    assert!(
+        !render_conflict.stderr.is_empty(),
+        "expected error message on stderr on --stdout --json conflict"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn translate_without_cache_flags_preserves_legacy_outputs() {
+    let dir = temp_dir("legacy-translate-outputs");
+    let pdf = dir.join("sample.pdf");
+    let bundle = dir.join("bundle");
+    let out_dir = dir.join("out");
+    write_minimal_pdf(&pdf);
+    write_minimal_bundle(&bundle);
+
+    let output = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["-o"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "mock",
+            "--from",
+            "en",
+            "--to",
+            "zh",
+            "--no-preview",
+            "--events",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(out_dir.join("translated.pdf").is_file());
+    assert!(out_dir.join("layout.json").is_file());
+    assert!(out_dir.join("translation.json").is_file());
+    let flat_cache_path = out_dir.join(".translation_cache.json");
+    assert!(flat_cache_path.is_file());
+    let flat_cache: Value =
+        serde_json::from_slice(&std::fs::read(&flat_cache_path).unwrap()).unwrap();
+    let flat_obj = flat_cache.as_object().unwrap();
+    assert!(!flat_obj.is_empty());
+    assert!(
+        !flat_obj.contains_key("schema_version") && !flat_obj.contains_key("entries"),
+        "legacy flat .translation_cache.json must not be wrapped in canonical envelope"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let events: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|ev| ev["event"].as_str().map(str::to_string))
+        .collect();
+    for expected in [
+        "layout_done",
+        "translated",
+        "typeset_done",
+        "composed",
+        "artifacts_written",
+    ] {
+        assert!(
+            events.iter().any(|ev| ev == expected),
+            "missing expected event {expected} in {events:?}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -30,9 +30,9 @@ The SDK does **not** import this Python package. It invokes the stable
 6. **Do not add a second SDK inside this repo.** The developer-facing SDK lives only in
    `PaperForge-sdk`; this repo owns translation runtime and CLI behavior.
 
-## Current SDK 0.1.2 / protocol 0.1.0 contract
+## Current SDK contract (protocol 0.1.0)
 
-Tool name: `trans`. Operations: `trans.translate`, `trans.doctor`.
+Tool name: `trans`. Operations: `trans.translate`, `trans.render`, `trans.doctor`.
 
 Commands used by the SDK:
 
@@ -42,13 +42,27 @@ paperforge-trans translate <pdf> --output <dir> --events --cancel-stdin
   [--config <path>] [--ocr-provider <name>]
   [--ocr-config-file <path> | --ocr-config <json>] [--from <lang>] [--to <lang>]
   [--bundle <bundle_dir>] [--glossary <path>] [--font <path>]
+  [--cache-in <path>] [--cache-out <path>]
   [--layout-only] [--no-preview] [--preview-pages 1,2]
+
+paperforge-trans render <pdf> -b <bundle_dir> --cache <path>
+  [--from <lang>] [--to <lang>] [--font <path>] [--glossary <path>]
+  [--provider <name>] [--model <name>]
+  (--stdout | -o <out_pdf> [--json])
 
 paperforge-trans doctor --json [--config <path>] [--base-url <url>] [--model <name>] [--output <dir>]
 ```
 
 For `trans.translate`, `input.path` (or `input.pdf`) is the source PDF and `output_dir` is required.
 When `ocr_provider_config` is supplied and the CLI advertises `--ocr-config-file`, the SDK writes a temporary JSON file (cleaned up after the run) instead of passing secrets on the command line.
+Optional additive flags `--cache-in <path>` and `--cache-out <path>` pre-load an existing cache (canonical envelope or legacy flat `.translation_cache.json`) for crash-safe resume and export a compact canonical cache envelope (`schema_version = 1`) without emitting a duplicate `.translation_cache.json`. When `--cache-in` and `--cache-out` are both omitted, behavior is unchanged from `v0.2.0` (writes legacy flat `<output>/.translation_cache.json`).
+
+For `trans.render`, `input.path` (or `input.pdf`) is the source PDF, `bundle_dir` (alias `bundle`) is the existing PaperForge-ocr bundle directory, and `cache` (alias `cache_path`) is a canonical or legacy flat translation cache JSON file. It performs **zero network calls, zero LLM calls, and zero extra disk writes** (no temp files, no cache rewrite, no `layout.json` / `translation.json`).
+- `--stdout`: streams raw `%PDF-` bytes strictly on stdout; warnings and errors go strictly to stderr.
+- `-o <out_pdf>`: writes only the target PDF file. With `--json`, stdout is a single machine-readable JSON summary object:
+  `{ "ok": true, "doc_id": "...", "output_pdf": "...", "bytes": 12345, "pages": 1, "units": 1, "cache_hit": 1, "cache_missing": 0, "cache_misses": 0, "lines": 2, "duration_ms": 18, "warnings": [] }`.
+- `--stdout` and `--json` are mutually exclusive; passing both exits cleanly with code `2` and an error message on stderr.
+
 For `trans.doctor`, optional options are `config_path`, `base_url`, `model`, and `output` (or `output_dir`).
 
 ### Events (stdout JSONL)
@@ -85,10 +99,20 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
 - `previews/page_*.png` — SDK role `preview_png` (one artifact per file).
 - `<output>/ocr_bundle` or the `--bundle` directory — SDK role `document_bundle` when
   `bundle.manifest.json` exists.
+- `--cache-out <path>` — SDK role `translation_cache` (`application/json`) when produced
+  by `trans.translate`. Canonical envelope (`schema_version = 1`):
+  `schema_version`, `source_lang`, `target_lang`, `model`, `provider` (optional),
+  `source_pdf_sha256`, `updated_at` (unix seconds), `entries` (map of content-addressed
+  cache key to translated text). Contains zero secrets (no API keys, base URLs, or OCR
+  tokens).
+- `trans.render` output PDF (`-o <out_pdf>`) — SDK role `translated_pdf`
+  (`application/pdf`).
 
 ### Exit codes and cancellation
 
 - `0` success.
+- `2` invalid CLI invocation (for example passing `--stdout` together with `--json` on
+  `render`, or missing both `--stdout` and `-o`).
 - `130` cancelled (the SDK also passes `--cancel-stdin` and treats the cancellation flag
   as authoritative; cancellation grace is 3 seconds).
 - Other non-zero: failure; stderr is captured and mapped to protocol error codes.
@@ -111,8 +135,12 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
   run; string values are treated as a path.
 - SDK `preview`, `preview_pages`, `layout_only`, `font_path`/`font`, `ocr_provider_config`,
   `source_lang`, `target_lang`, `bundle_dir`, `config_path`, `base_url`, `model`,
-  `provider` map to the CLI flags above; `api_key` maps to the environment variable
-  `PAPERFORGE_TRANS_API_KEY`.
+  `provider`, `cache_in`, `cache_out` map to the CLI flags above; `api_key` maps to the
+  environment variable `PAPERFORGE_TRANS_API_KEY`.
+- `trans.render` accepts `input.path` (or `input.pdf`), `bundle_dir`/`bundle`,
+  `cache`/`cache_path`, optional `output_pdf`/`output` (or `output_dir`, defaulting to
+  `<output_dir>/rendered.pdf`), `source_lang`, `target_lang`, `font_path`/`font`,
+  `glossary`, `provider`, and `model`.
 - `paperforge-trans setup` writes translation settings only; use
   `paperforge-ocr providers --json` / `paperforge-ocr doctor --json` for OCR
   readiness and credentials.
