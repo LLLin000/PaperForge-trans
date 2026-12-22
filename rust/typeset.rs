@@ -2783,8 +2783,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let static_regular = dir.join("NotoSerifSC-Regular.ttf");
+        let static_bold = dir.join("NotoSansSC-Bold.ttf");
         let vf_font = dir.join("NotoSerifSC-VF.ttf");
         std::fs::write(&static_regular, b"stub-static").unwrap();
+        std::fs::write(&static_bold, b"stub-bold").unwrap();
         std::fs::write(&vf_font, b"stub-vf").unwrap();
 
         let prev_fonts_dir = std::env::var_os("PAPERFORGE_FONTS_DIR");
