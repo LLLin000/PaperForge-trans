@@ -64,6 +64,7 @@ jobs:
       - run: python -m pip install pypdfium2 pillow
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: python scripts/fetch_fonts.py --outdir build/fonts
       - run: cargo test --locked
       - run: cargo build --release --locked
 
