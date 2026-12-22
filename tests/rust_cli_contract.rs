@@ -536,7 +536,11 @@ fn write_minimal_bundle(dir: &std::path::Path) {
     )
     .unwrap();
     let structured = r#"{"block_id":"p1_b1","page":1,"reading_order":1,"role":"body_paragraph","bbox":[20.0,30.0,180.0,90.0],"text":"Attention mechanisms enable parallel sequence modeling.","font_size":10.0}"#;
-    std::fs::write(derived.join("blocks.structured.jsonl"), format!("{structured}\n")).unwrap();
+    std::fs::write(
+        derived.join("blocks.structured.jsonl"),
+        format!("{structured}\n"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -581,7 +585,11 @@ fn translate_layout_only_exports_canonical_cache_without_pdf() {
     assert!(cache_out.is_file());
 
     let raw = std::fs::read(&cache_out).unwrap();
-    assert!(raw.len() < 64 * 1024, "expected compact cache <64KB, got {}", raw.len());
+    assert!(
+        raw.len() < 64 * 1024,
+        "expected compact cache <64KB, got {}",
+        raw.len()
+    );
     let cache: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(cache["schema_version"], 1);
     assert_eq!(cache["source_lang"], "en");
@@ -946,7 +954,11 @@ fn write_title_and_body_bundle(dir: &std::path::Path) {
         r#"{"block_id":"p1_body","page":1,"reading_order":2,"role":"body_paragraph","bbox":[40.0,100.0,550.0,220.0],"text":"Transformer networks rely entirely on self-attention.","font_size":10.5}"#,
     ]
     .join("\n");
-    std::fs::write(derived.join("blocks.structured.jsonl"), format!("{structured}\n")).unwrap();
+    std::fs::write(
+        derived.join("blocks.structured.jsonl"),
+        format!("{structured}\n"),
+    )
+    .unwrap();
 }
 
 fn pdf_base_fonts(pdf_bytes: &[u8]) -> Vec<String> {
@@ -1030,7 +1042,12 @@ fn render_font_presets_embed_expected_fonts_and_keep_bold_headings() {
     }
     std::fs::write(&cache_out, serde_json::to_vec(&cache).unwrap()).unwrap();
 
-    for preset in ["medium_serif", "editorial_serif", "classic_song", "modern_sans"] {
+    for preset in [
+        "medium_serif",
+        "editorial_serif",
+        "classic_song",
+        "modern_sans",
+    ] {
         let render = Command::new(binary())
             .args(["render"])
             .arg(&pdf)
@@ -1038,7 +1055,15 @@ fn render_font_presets_embed_expected_fonts_and_keep_bold_headings() {
             .arg(&bundle)
             .args(["--cache"])
             .arg(&cache_out)
-            .args(["--from", "en", "--to", "zh", "--font-preset", preset, "--stdout"])
+            .args([
+                "--from",
+                "en",
+                "--to",
+                "zh",
+                "--font-preset",
+                preset,
+                "--stdout",
+            ])
             .output()
             .unwrap();
         assert!(
@@ -1048,11 +1073,16 @@ fn render_font_presets_embed_expected_fonts_and_keep_bold_headings() {
         );
         assert!(render.stdout.starts_with(b"%PDF-"));
         let fonts = pdf_base_fonts(&render.stdout);
-        assert!(!fonts.is_empty(), "preset {preset}: expected embedded fonts");
+        assert!(
+            !fonts.is_empty(),
+            "preset {preset}: expected embedded fonts"
+        );
         if cfg!(windows) && preset == "medium_serif" {
             let joined = fonts.join(", ");
             assert!(
-                fonts.iter().any(|f| f.to_ascii_lowercase().contains("stzhongsong")),
+                fonts
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains("stzhongsong")),
                 "expected STZhongsong in embedded fonts for medium_serif, got: {joined}"
             );
             assert!(

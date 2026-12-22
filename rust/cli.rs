@@ -1027,14 +1027,12 @@ fn cmd_render(args: RenderArgs) -> Result<i32, String> {
     } else if let Some(ref output_path) = args.output {
         if let Some(parent) = output_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|error| {
-                    format!("failed to create {}: {error}", parent.display())
-                })?;
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
             }
         }
-        std::fs::write(output_path, &result.pdf_bytes).map_err(|error| {
-            format!("failed to write {}: {error}", output_path.display())
-        })?;
+        std::fs::write(output_path, &result.pdf_bytes)
+            .map_err(|error| format!("failed to write {}: {error}", output_path.display()))?;
         if args.json {
             let payload = json!({
                 "ok": true,

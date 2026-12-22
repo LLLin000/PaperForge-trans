@@ -646,7 +646,13 @@ fn push_macos_song_candidates(out: &mut Vec<PathBuf>) {
 fn push_serif_system_fallbacks(out: &mut Vec<PathBuf>) {
     if cfg!(windows) {
         let fonts = windows_fonts_dir();
-        for n in ["simsun.ttc", "simsun.ttf", "STSONG.TTF", "msyh.ttc", "simhei.ttf"] {
+        for n in [
+            "simsun.ttc",
+            "simsun.ttf",
+            "STSONG.TTF",
+            "msyh.ttc",
+            "simhei.ttf",
+        ] {
             let p = fonts.join(n);
             if !out.contains(&p) {
                 out.push(p);
@@ -2739,9 +2745,24 @@ mod tests {
 
         // Across all platforms, static Noto candidates precede -VF.ttf fallbacks.
         for (label, list, static_name, vf_name) in [
-            ("editorial", &editorial, "NotoSerifSC-Regular.otf", "NotoSerifSC-VF.ttf"),
-            ("editorial-ttf", &editorial, "NotoSerifSC-Regular.ttf", "NotoSerifSC-VF.ttf"),
-            ("medium", &medium, "NotoSerifSC-Medium.otf", "NotoSerifSC-VF.ttf"),
+            (
+                "editorial",
+                &editorial,
+                "NotoSerifSC-Regular.otf",
+                "NotoSerifSC-VF.ttf",
+            ),
+            (
+                "editorial-ttf",
+                &editorial,
+                "NotoSerifSC-Regular.ttf",
+                "NotoSerifSC-VF.ttf",
+            ),
+            (
+                "medium",
+                &medium,
+                "NotoSerifSC-Medium.otf",
+                "NotoSerifSC-VF.ttf",
+            ),
             ("sans", &sans, "NotoSansSC-Regular.otf", "NotoSansSC-VF.ttf"),
         ] {
             if let (Some(si), Some(vi)) = (pos(list, static_name), pos(list, vf_name)) {

@@ -20,7 +20,9 @@ pub mod typeset;
 pub mod units;
 
 pub use compose::{compose_pdf, compose_pdf_to_bytes};
-pub use pipeline::{render_to_bytes, transform, RenderRequest, RenderResult, TransformRequest, TransformResult};
+pub use pipeline::{
+    render_to_bytes, transform, RenderRequest, RenderResult, TransformRequest, TransformResult,
+};
 pub use typeset::FontPreset;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

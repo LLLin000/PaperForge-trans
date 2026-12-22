@@ -1065,10 +1065,7 @@ where
         Value::Number(num) => num
             .as_u64()
             .ok_or_else(|| serde::de::Error::custom("expected unsigned integer")),
-        Value::String(text) => text
-            .trim()
-            .parse::<u64>()
-            .map_err(serde::de::Error::custom),
+        Value::String(text) => text.trim().parse::<u64>().map_err(serde::de::Error::custom),
         Value::Null => Ok(0),
         _ => Err(serde::de::Error::custom("expected unix seconds")),
     }
@@ -1122,8 +1119,12 @@ fn unix_secs_now() -> u64 {
 /// Load either a canonical `trans-cache.<lang>.json` envelope or a legacy flat
 /// `.translation_cache.json` map (`{ "<cache_key>": "<translated_text>" }`).
 pub fn load_cache_file(path: &Path) -> Result<CanonicalTranslationCache, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|error| format!("failed to read translation cache {}: {error}", path.display()))?;
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        format!(
+            "failed to read translation cache {}: {error}",
+            path.display()
+        )
+    })?;
     let trimmed = raw.trim_start_matches('\u{feff}');
     let value: Value = serde_json::from_str(trimmed)
         .map_err(|error| format!("invalid translation cache JSON {}: {error}", path.display()))?;
