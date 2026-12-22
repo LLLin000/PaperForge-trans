@@ -504,3 +504,271 @@ fn layout_cli_dry_run_stream_and_incremental_cache() {
     assert_eq!(lines[3]["stats"]["preserved"], 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn write_minimal_bundle(dir: &std::path::Path) {
+    let derived = dir.join("derived");
+    std::fs::create_dir_all(&derived).unwrap();
+    std::fs::write(dir.join("bundle.manifest.json"), "{}").unwrap();
+    let resolved = serde_json::json!({
+        "doc_id": "contract_sample",
+        "pages": [
+            {
+                "page": 1,
+                "width": 200.0,
+                "height": 200.0,
+                "blocks": [
+                    {
+                        "block_id": "p1_b1",
+                        "page": 1,
+                        "reading_order": 1,
+                        "role": "body_paragraph",
+                        "bbox": [20.0, 30.0, 180.0, 90.0],
+                        "text": "Attention mechanisms enable parallel sequence modeling.",
+                        "font_size": 10.0
+                    }
+                ]
+            }
+        ]
+    });
+    std::fs::write(
+        derived.join("resolved_document.json"),
+        serde_json::to_string_pretty(&resolved).unwrap(),
+    )
+    .unwrap();
+    let structured = r#"{"block_id":"p1_b1","page":1,"reading_order":1,"role":"body_paragraph","bbox":[20.0,30.0,180.0,90.0],"text":"Attention mechanisms enable parallel sequence modeling.","font_size":10.0}"#;
+    std::fs::write(derived.join("blocks.structured.jsonl"), format!("{structured}\n")).unwrap();
+}
+
+#[test]
+fn translate_layout_only_exports_canonical_cache_without_pdf() {
+    let dir = temp_dir("scheme-a-cache-out");
+    let pdf = dir.join("sample.pdf");
+    let bundle = dir.join("bundle");
+    let out_dir = dir.join("out");
+    let cache_out = dir.join("trans-cache.zh.json");
+    write_minimal_pdf(&pdf);
+    write_minimal_bundle(&bundle);
+
+    let output = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["-o"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "mock",
+            "--from",
+            "en",
+            "--to",
+            "zh",
+            "--layout-only",
+            "--no-preview",
+            "--cache-out",
+        ])
+        .arg(&cache_out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!out_dir.join("translated.pdf").exists());
+    assert!(!out_dir.join(".translation_cache.json").exists());
+    assert!(cache_out.is_file());
+
+    let raw = std::fs::read(&cache_out).unwrap();
+    assert!(raw.len() < 64 * 1024, "expected compact cache <64KB, got {}", raw.len());
+    let cache: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(cache["schema_version"], 1);
+    assert_eq!(cache["source_lang"], "en");
+    assert_eq!(cache["target_lang"], "zh");
+    assert_eq!(cache["model"], "mock");
+    assert_eq!(cache["source_pdf_sha256"].as_str().unwrap().len(), 64);
+    assert!(cache["updated_at"].as_u64().unwrap() > 0);
+    let entries = cache["entries"].as_object().unwrap();
+    assert!(!entries.is_empty());
+
+    // Resume via --cache-in into a second canonical cache file must hit 100% cache.
+    let cache_out_2 = dir.join("trans-cache.zh.resumed.json");
+    let out_dir_2 = dir.join("out2");
+    let run2 = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["-o"])
+        .arg(&out_dir_2)
+        .args([
+            "--provider",
+            "mock",
+            "--from",
+            "en",
+            "--to",
+            "zh",
+            "--layout-only",
+            "--no-preview",
+            "--events",
+            "--cache-in",
+        ])
+        .arg(&cache_out)
+        .args(["--cache-out"])
+        .arg(&cache_out_2)
+        .output()
+        .unwrap();
+    assert!(
+        run2.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert!(!out_dir_2.join("translated.pdf").exists());
+    assert!(cache_out_2.is_file());
+    let events_stdout = String::from_utf8_lossy(&run2.stdout);
+    let translated_event = events_stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|ev| ev["event"] == "translated")
+        .expect("expected translated event");
+    assert_eq!(translated_event["effect"]["provider_calls"], 0);
+    assert_eq!(translated_event["effect"]["cache_hits"], entries.len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn render_stdout_streams_valid_pdf_with_zero_disk_writes() {
+    let dir = temp_dir("scheme-a-render-stdout");
+    let pdf = dir.join("sample.pdf");
+    let bundle = dir.join("bundle");
+    let out_dir = dir.join("out");
+    let cache_out = dir.join("trans-cache.zh.json");
+    write_minimal_pdf(&pdf);
+    write_minimal_bundle(&bundle);
+
+    let export = Command::new(binary())
+        .args(["translate"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["-o"])
+        .arg(&out_dir)
+        .args([
+            "--provider",
+            "mock",
+            "--from",
+            "en",
+            "--to",
+            "zh",
+            "--layout-only",
+            "--no-preview",
+            "--cache-out",
+        ])
+        .arg(&cache_out)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+
+    // Snapshot an isolated render cwd to verify ZERO disk files are created.
+    let render_cwd = dir.join("render_cwd");
+    std::fs::create_dir_all(&render_cwd).unwrap();
+
+    let render = Command::new(binary())
+        .current_dir(&render_cwd)
+        .args(["render"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["--cache"])
+        .arg(&cache_out)
+        .args(["--from", "en", "--to", "zh", "--stdout"])
+        .output()
+        .unwrap();
+    assert!(
+        render.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&render.stderr)
+    );
+    assert!(
+        render.stdout.starts_with(b"%PDF-"),
+        "expected raw %PDF- bytes on stdout, got {} bytes starting with {:?}",
+        render.stdout.len(),
+        &render.stdout[..render.stdout.len().min(16)]
+    );
+    assert!(
+        render.stdout.windows(5).any(|w| w == b"%%EOF"),
+        "expected %%EOF marker in rendered PDF stream"
+    );
+    assert!(
+        std::fs::read_dir(&render_cwd).unwrap().next().is_none(),
+        "expected zero files written in render cwd"
+    );
+    let stderr = String::from_utf8_lossy(&render.stderr);
+    assert!(
+        !stderr.contains("missed"),
+        "expected 100% cache hit with zero missing units, stderr: {stderr}"
+    );
+
+    // Also verify legacy flat `.translation_cache.json` map format works seamlessly.
+    let envelope: Value = serde_json::from_slice(&std::fs::read(&cache_out).unwrap()).unwrap();
+    let legacy_cache = dir.join("legacy_flat_cache.json");
+    std::fs::write(
+        &legacy_cache,
+        serde_json::to_string(&envelope["entries"]).unwrap(),
+    )
+    .unwrap();
+    let render_legacy = Command::new(binary())
+        .current_dir(&render_cwd)
+        .args(["render"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["--cache"])
+        .arg(&legacy_cache)
+        .args(["--from", "en", "--to", "zh", "--stdout"])
+        .output()
+        .unwrap();
+    assert!(
+        render_legacy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&render_legacy.stderr)
+    );
+    assert!(render_legacy.stdout.starts_with(b"%PDF-"));
+    assert!(
+        !String::from_utf8_lossy(&render_legacy.stderr).contains("missed"),
+        "expected 100% legacy flat cache hit, stderr: {}",
+        String::from_utf8_lossy(&render_legacy.stderr)
+    );
+
+    // Also verify `-o <OUT_PDF>` writes an identical valid PDF to disk.
+    let out_pdf = dir.join("rendered_out.pdf");
+    let render_file = Command::new(binary())
+        .args(["render"])
+        .arg(&pdf)
+        .args(["-b"])
+        .arg(&bundle)
+        .args(["--cache"])
+        .arg(&cache_out)
+        .args(["--from", "en", "--to", "zh", "-o"])
+        .arg(&out_pdf)
+        .output()
+        .unwrap();
+    assert!(
+        render_file.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&render_file.stderr)
+    );
+    let written = std::fs::read(&out_pdf).unwrap();
+    assert!(written.starts_with(b"%PDF-"));
+    assert!(written.windows(5).any(|w| w == b"%%EOF"));
+    assert_eq!(written.len(), render.stdout.len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

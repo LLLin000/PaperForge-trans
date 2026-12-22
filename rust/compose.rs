@@ -882,14 +882,13 @@ fn pages_root(doc: &Document) -> Result<ObjectId, String> {
         .map_err(|_| "catalog has no /Pages".to_string())
 }
 
-/// Public entry point (see crate pipeline).
-pub fn compose_pdf(
+/// Compose translated PDF purely in memory and return raw PDF bytes.
+pub fn compose_pdf_to_bytes(
     source_pdf: &Path,
-    output_pdf: &Path,
     layout: &LayoutSkeleton,
     typeset: &TypesetResult,
     typography: &Typography,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<u8>, String> {
     if !source_pdf.is_file() {
         return Err(format!("source PDF not found: {}", source_pdf.display()));
     }
@@ -1040,13 +1039,28 @@ pub fn compose_pdf(
         pages.set("Count", Object::Integer(total_pages as i64));
     }
 
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| format!("cannot serialize composed PDF: {e}"))?;
+    Ok(out)
+}
+
+/// Public entry point (see crate pipeline).
+pub fn compose_pdf(
+    source_pdf: &Path,
+    output_pdf: &Path,
+    layout: &LayoutSkeleton,
+    typeset: &TypesetResult,
+    typography: &Typography,
+) -> Result<PathBuf, String> {
+    let bytes = compose_pdf_to_bytes(source_pdf, layout, typeset, typography)?;
     if let Some(parent) = output_pdf.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
     }
-    doc.save(output_pdf)
+    std::fs::write(output_pdf, &bytes)
         .map_err(|e| format!("cannot write {}: {e}", output_pdf.display()))?;
     Ok(output_pdf.to_path_buf())
 }

@@ -6,7 +6,7 @@ use crate::config::{
 };
 use crate::models::TranslationUnit;
 use crate::ocr::{ocr_provider_statuses, probe_ocr_version, CANCELLED};
-use crate::pipeline::{load_glossary, transform, TransformRequest};
+use crate::pipeline::{load_glossary, render_to_bytes, transform, RenderRequest, TransformRequest};
 use crate::translate::{
     safe_duration_secs, MockProvider, OllamaProvider, OpenAICompatProvider, TranslationProvider,
 };
@@ -35,6 +35,8 @@ struct Cli {
 enum Commands {
     /// Translate an academic PDF preserving layout.
     Translate(Box<TranslateArgs>),
+    /// Pure in-memory PDF render from an OCR bundle and translation cache JSON (zero LLM/network calls).
+    Render(RenderArgs),
     /// Build or incrementally update block-level live translation layout IR (`trans-layout.json`).
     Layout(LayoutArgs),
     /// Inspect bundle layout skeleton inference.
@@ -103,6 +105,46 @@ struct TranslateArgs {
     /// Read cancel/stop/q from stdin.
     #[arg(long)]
     cancel_stdin: bool,
+    /// Pre-load existing translation cache JSON (canonical or legacy flat) before translating.
+    #[arg(long)]
+    cache_in: Option<PathBuf>,
+    /// Write canonical compact translation cache JSON (e.g. `trans-cache.zh.json`).
+    #[arg(long)]
+    cache_out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct RenderArgs {
+    /// Source PDF path.
+    pdf: PathBuf,
+    /// Existing PaperForge-ocr bundle directory.
+    #[arg(long, short = 'b')]
+    bundle: PathBuf,
+    /// Translation cache JSON path (canonical `trans-cache.<lang>.json` or legacy flat `.translation_cache.json`).
+    #[arg(long)]
+    cache: PathBuf,
+    #[arg(long = "from", default_value = "en")]
+    source_lang: String,
+    #[arg(long = "to", default_value = "zh")]
+    target_lang: String,
+    /// CJK-capable font file (auto-detected if omitted).
+    #[arg(long)]
+    font: Option<PathBuf>,
+    /// Optional glossary JSON path used during translation.
+    #[arg(long)]
+    glossary: Option<PathBuf>,
+    /// Optional provider hint for resolving legacy flat cache keys (e.g. `mock`, `openai:gpt-4o-mini`).
+    #[arg(long)]
+    provider: Option<String>,
+    /// Optional model hint for resolving legacy flat cache keys.
+    #[arg(long)]
+    model: Option<String>,
+    /// Write raw PDF bytes directly to stdout (all logs/errors go strictly to stderr).
+    #[arg(long, conflicts_with = "output")]
+    stdout: bool,
+    /// Output PDF path.
+    #[arg(long, short = 'o', conflicts_with = "stdout")]
+    output: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -203,6 +245,7 @@ pub fn run_from(args: Vec<String>) -> i32 {
     };
     let result = match cli.command {
         Commands::Translate(args) => cmd_translate(*args),
+        Commands::Render(args) => cmd_render(args),
         Commands::Layout(args) => cmd_layout(args),
         Commands::Inspect(args) => cmd_inspect(args),
         Commands::Doctor(args) => cmd_doctor(args),
@@ -829,6 +872,11 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
         None => None,
     };
     let glossary = load_glossary(args.glossary.as_deref())?;
+    let model_name = if args.provider == "mock" {
+        "mock".to_string()
+    } else {
+        settings.model.clone()
+    };
     let output_dir = args.output.clone();
     let bundle_dir = args
         .bundle
@@ -854,6 +902,9 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
         },
         bundle_explicit: args.bundle.is_some(),
         cancel: Some(cancel_flag),
+        cache_in: args.cache_in.clone(),
+        cache_out: args.cache_out.clone(),
+        model_name: Some(model_name),
     };
     let mut progress = |event: &str, payload: Map<String, Value>| {
         if !events_enabled {
@@ -919,6 +970,69 @@ fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {
         for warning in &result.warnings {
             eprintln!("warning: {warning}");
         }
+    }
+    Ok(0)
+}
+
+fn cmd_render(args: RenderArgs) -> Result<i32, String> {
+    if !args.stdout && args.output.is_none() {
+        return Err("specify either --stdout or -o <OUT_PDF>".to_string());
+    }
+    let glossary = load_glossary(args.glossary.as_deref())?;
+    let request = RenderRequest {
+        pdf_path: args.pdf,
+        bundle_dir: args.bundle,
+        cache_path: args.cache,
+        source_lang: args.source_lang,
+        target_lang: args.target_lang,
+        glossary,
+        font_path: args.font,
+        provider_hint: args.provider,
+        model_hint: args.model,
+    };
+    let result = render_to_bytes(&request)?;
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if result.missing_units > 0 {
+        eprintln!(
+            "warning: render cache missed {} unit(s) ({}/{} tasks hit); fell back to source text",
+            result.missing_units,
+            result.cache_hits,
+            result.cache_hits + result.cache_misses
+        );
+    }
+    if args.stdout {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(&result.pdf_bytes)
+            .map_err(|error| format!("failed to write PDF bytes to stdout: {error}"))?;
+        stdout
+            .flush()
+            .map_err(|error| format!("failed to flush stdout: {error}"))?;
+    } else if let Some(ref output_path) = args.output {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!("failed to create {}: {error}", parent.display())
+                })?;
+            }
+        }
+        std::fs::write(output_path, &result.pdf_bytes).map_err(|error| {
+            format!("failed to write {}: {error}", output_path.display())
+        })?;
+        println!(
+            "doc={} pages={} units={} cache_hits={} cache_misses={} lines={} bytes={} duration_ms={} out={}",
+            result.doc_id,
+            result.page_count,
+            result.unit_count,
+            result.cache_hits,
+            result.cache_misses,
+            result.lines_drawn,
+            result.pdf_bytes.len(),
+            result.duration_ms,
+            output_path.display()
+        );
     }
     Ok(0)
 }

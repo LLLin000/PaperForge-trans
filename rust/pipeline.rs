@@ -1,12 +1,15 @@
 //! End-to-end transformation pipeline with the stable JSON artifact contract.
 
 use crate::bundle::load_bundle;
-use crate::compose::compose_pdf;
+use crate::compose::{compose_pdf, compose_pdf_to_bytes};
 use crate::layout::build_layout;
 use crate::models::{LayoutSkeleton, TranslationUnit, SCHEMA_VERSION};
 use crate::ocr::{bundle_is_ready, check_cancel, ensure_bundle, source_fingerprint, CANCELLED};
 use crate::preview::render_previews;
-use crate::translate::{translate_units, OpenAICompatProvider, TranslationProvider};
+use crate::translate::{
+    candidate_provider_names, load_cache_file, populate_units_from_cache,
+    translate_units_with_cache, CacheEnvelopeMeta, OpenAICompatProvider, TranslationProvider,
+};
 use crate::typeset::{fit_typeset, resolve_typography, Typography};
 use crate::units::build_units;
 use serde_json::{json, Map, Value};
@@ -38,6 +41,9 @@ pub struct TransformRequest {
     pub ocr_provider_config: Option<Map<String, Value>>,
     pub bundle_explicit: bool,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub cache_in: Option<PathBuf>,
+    pub cache_out: Option<PathBuf>,
+    pub model_name: Option<String>,
 }
 
 impl TransformRequest {
@@ -62,8 +68,38 @@ impl TransformRequest {
             ocr_provider_config: None,
             bundle_explicit: false,
             cancel: None,
+            cache_in: None,
+            cache_out: None,
+            model_name: None,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderRequest {
+    pub pdf_path: PathBuf,
+    pub bundle_dir: PathBuf,
+    pub cache_path: PathBuf,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub glossary: BTreeMap<String, String>,
+    pub font_path: Option<PathBuf>,
+    pub provider_hint: Option<String>,
+    pub model_hint: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderResult {
+    pub doc_id: String,
+    pub pdf_bytes: Vec<u8>,
+    pub page_count: u32,
+    pub unit_count: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub missing_units: usize,
+    pub lines_drawn: usize,
+    pub duration_ms: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -409,14 +445,46 @@ pub fn transform(
         None => Arc::new(OpenAICompatProvider::from_env()),
     };
     let provider_name = provider.name();
-    let cache_path = output_dir.join(".translation_cache.json");
-    let stats = translate_units(
+    let default_cache = output_dir.join(".translation_cache.json");
+    let mut cache_read_paths: Vec<PathBuf> = Vec::new();
+    if let Some(ref cache_in) = request.cache_in {
+        cache_read_paths.push(cache_in.clone());
+    }
+    let (cache_write_path, cache_meta) = if let Some(ref cache_out) = request.cache_out {
+        cache_read_paths.push(cache_out.clone());
+        let source_pdf_sha256 = source_fingerprint(&pdf_path)?
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let model = request
+            .model_name
+            .clone()
+            .unwrap_or_else(|| provider_name.clone());
+        (
+            cache_out.clone(),
+            Some(CacheEnvelopeMeta {
+                source_lang: request.source_lang.clone(),
+                target_lang: request.target_lang.clone(),
+                model,
+                provider: provider_name.clone(),
+                source_pdf_sha256,
+            }),
+        )
+    } else {
+        cache_read_paths.push(default_cache.clone());
+        (default_cache, None)
+    };
+    let cache_read_refs: Vec<&Path> = cache_read_paths.iter().map(PathBuf::as_path).collect();
+    let stats = translate_units_with_cache(
         &mut units,
         provider.as_ref(),
         &request.source_lang,
         &request.target_lang,
         &request.glossary,
-        Some(&cache_path),
+        &cache_read_refs,
+        Some(&cache_write_path),
+        cache_meta,
         progress,
         cancel,
     )
@@ -688,6 +756,76 @@ pub fn transform(
         frame_count: layout.frames.len(),
         float_count: layout.floats.len(),
         performance,
+    })
+}
+
+/// Pure in-memory PDF render from an OCR bundle and translation cache JSON.
+/// Performs ZERO network calls, ZERO LLM calls, and writes ZERO files to disk.
+pub fn render_to_bytes(request: &RenderRequest) -> Result<RenderResult, String> {
+    let started = Instant::now();
+    if !request.pdf_path.is_file() {
+        return Err(format!(
+            "PDF file not found: {}",
+            request.pdf_path.display()
+        ));
+    }
+    crate::ocr::preflight_pdf(&request.pdf_path)?;
+    let cache = load_cache_file(&request.cache_path)?;
+    let mut warnings: Vec<String> = Vec::new();
+    if !cache.source_pdf_sha256.is_empty() {
+        let actual_sha = source_fingerprint(&request.pdf_path)?
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !actual_sha.is_empty() && actual_sha != cache.source_pdf_sha256 {
+            warnings.push(format!(
+                "translation cache source_pdf_sha256 ({}) does not match PDF ({})",
+                cache.source_pdf_sha256, actual_sha
+            ));
+        }
+    }
+
+    let bundle = load_bundle(&request.bundle_dir, Some(&request.pdf_path))?;
+    if bundle.blocks.is_empty() {
+        return Err(format!(
+            "OCR bundle {} contains no text blocks; the PDF may be scanned, encrypted, or damaged",
+            request.bundle_dir.display()
+        ));
+    }
+    let layout = build_layout(&bundle);
+    warnings.extend(layout.warnings.clone());
+    let mut units = build_units(&layout);
+    let providers = candidate_provider_names(
+        request.provider_hint.as_deref(),
+        request.model_hint.as_deref(),
+        &cache,
+    );
+    let cache_stats = populate_units_from_cache(
+        &mut units,
+        &cache,
+        &request.source_lang,
+        &request.target_lang,
+        &request.glossary,
+        &providers,
+    );
+    let typography: Typography =
+        resolve_typography(&request.target_lang, request.font_path.as_deref())?;
+    let cjk_target = target_is_cjk(&request.target_lang);
+    let typeset = fit_typeset(&units, &layout, &typography, cjk_target)?;
+    let pdf_bytes = compose_pdf_to_bytes(&request.pdf_path, &layout, &typeset, &typography)?;
+    let page_count = layout.page_count() + typeset.extension_pages.len() as u32;
+    Ok(RenderResult {
+        doc_id: layout.doc_id,
+        pdf_bytes,
+        page_count,
+        unit_count: units.len(),
+        cache_hits: cache_stats.cache_hits,
+        cache_misses: cache_stats.cache_misses,
+        missing_units: cache_stats.missing_units,
+        lines_drawn: typeset.lines.len(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        warnings,
     })
 }
 

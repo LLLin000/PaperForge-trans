@@ -19,6 +19,7 @@ pub mod translate;
 pub mod typeset;
 pub mod units;
 
-pub use pipeline::{transform, TransformRequest, TransformResult};
+pub use compose::{compose_pdf, compose_pdf_to_bytes};
+pub use pipeline::{render_to_bytes, transform, RenderRequest, RenderResult, TransformRequest, TransformResult};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

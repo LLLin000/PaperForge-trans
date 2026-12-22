@@ -6,6 +6,7 @@ use crate::mathrich::{protect_math, restore_math_with_count};
 use crate::models::{role_in, TranslationUnit, HEADING_ROLES};
 use rayon::prelude::*;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -1053,28 +1054,291 @@ fn parse_http_date(value: &str) -> Option<i64> {
 }
 
 const CACHE_FLUSH_INTERVAL: usize = 16;
+pub const CACHE_SCHEMA_VERSION: u32 = 1;
 
-/// Content-addressed translation cache (same JSON file as the Python core).
+fn deserialize_u64_flexible<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::Number(num) => num
+            .as_u64()
+            .ok_or_else(|| serde::de::Error::custom("expected unsigned integer")),
+        Value::String(text) => text
+            .trim()
+            .parse::<u64>()
+            .map_err(serde::de::Error::custom),
+        Value::Null => Ok(0),
+        _ => Err(serde::de::Error::custom("expected unix seconds")),
+    }
+}
+
+/// Self-describing compact translation cache artifact (`trans-cache.<lang>.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanonicalTranslationCache {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub source_lang: String,
+    #[serde(default)]
+    pub target_lang: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default)]
+    pub source_pdf_sha256: String,
+    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub entries: BTreeMap<String, String>,
+}
+
+/// Metadata stamped onto a canonical translation cache written by `--cache-out`.
+#[derive(Clone, Debug, Default)]
+pub struct CacheEnvelopeMeta {
+    pub source_lang: String,
+    pub target_lang: String,
+    pub model: String,
+    pub provider: String,
+    pub source_pdf_sha256: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CacheApplyStats {
+    pub tasks: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub missing_units: usize,
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Load either a canonical `trans-cache.<lang>.json` envelope or a legacy flat
+/// `.translation_cache.json` map (`{ "<cache_key>": "<translated_text>" }`).
+pub fn load_cache_file(path: &Path) -> Result<CanonicalTranslationCache, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|error| format!("failed to read translation cache {}: {error}", path.display()))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|error| format!("invalid translation cache JSON {}: {error}", path.display()))?;
+    let Value::Object(object) = value else {
+        return Err(format!(
+            "translation cache {} must be a JSON object",
+            path.display()
+        ));
+    };
+    if object.contains_key("schema_version") && object.get("entries").is_some_and(Value::is_object)
+    {
+        return serde_json::from_value(Value::Object(object)).map_err(|error| {
+            format!(
+                "invalid canonical translation cache {}: {error}",
+                path.display()
+            )
+        });
+    }
+    let mut entries = BTreeMap::new();
+    for (key, val) in object {
+        entries.insert(key, python_str(&val));
+    }
+    Ok(CanonicalTranslationCache {
+        schema_version: 0,
+        entries,
+        ..Default::default()
+    })
+}
+
+/// Build deduplicated candidate provider names for offline cache lookups.
+pub fn candidate_provider_names(
+    explicit_provider: Option<&str>,
+    explicit_model: Option<&str>,
+    cache: &CanonicalTranslationCache,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |name: String| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    let push_model = |model: &str, push: &mut dyn FnMut(String)| {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("mock") {
+            push("mock".to_string());
+            return;
+        }
+        if trimmed.contains(':') {
+            // Could be a full provider name (`openai:model`) or an Ollama tag (`model:latest`).
+            push(format!("openai:{trimmed}"));
+            push(format!("ollama:{trimmed}"));
+            push(trimmed.to_string());
+        } else {
+            push(format!("openai:{trimmed}"));
+            push(format!("ollama:{trimmed}"));
+            push(trimmed.to_string());
+        }
+    };
+
+    if let Some(p) = explicit_provider {
+        push_unique(p.to_string());
+    }
+    if let Some(m) = explicit_model {
+        push_model(m, &mut push_unique);
+    }
+    if !cache.provider.is_empty() {
+        push_unique(cache.provider.clone());
+    }
+    if !cache.model.is_empty() {
+        push_model(&cache.model, &mut push_unique);
+    }
+    push_unique("mock".to_string());
+    for env_key in [
+        "PAPERFORGE_TRANS_MODEL",
+        "OPENAI_MODEL",
+        "PAPERFORGE_TRANS_OLLAMA_MODEL",
+    ] {
+        if let Ok(model) = std::env::var(env_key) {
+            push_model(&model, &mut push_unique);
+        }
+    }
+    out
+}
+
+/// Populate `units[i].target_text` strictly from a loaded translation cache.
+/// Makes zero network or LLM calls. Falls back to source text on misses.
+pub fn populate_units_from_cache(
+    units: &mut [TranslationUnit],
+    cache: &CanonicalTranslationCache,
+    source_lang: &str,
+    target_lang: &str,
+    glossary: &BTreeMap<String, String>,
+    provider_candidates: &[String],
+) -> CacheApplyStats {
+    let original_count = units.len();
+    let mut work_units: Vec<TranslationUnit> = Vec::with_capacity(original_count);
+    let mut tokens_by_index: Vec<Vec<String>> = Vec::with_capacity(original_count);
+    for unit in units.iter() {
+        let (protected, tokens) = protect_math(&unit.text);
+        tokens_by_index.push(tokens);
+        let mut work = unit.clone();
+        work.text = protected;
+        work.target_text = String::new();
+        work_units.push(work);
+    }
+
+    let tasks = plan_tasks(&mut work_units);
+    let mut stats = CacheApplyStats {
+        tasks: tasks.len(),
+        ..Default::default()
+    };
+
+    let lookup = |unit: &TranslationUnit| -> Option<&str> {
+        for provider_name in provider_candidates {
+            let key = cache_key(provider_name, source_lang, target_lang, glossary, unit);
+            if let Some(value) = cache.entries.get(&key) {
+                if !looks_like_prompt_leak(value) {
+                    return Some(value.as_str());
+                }
+            }
+        }
+        None
+    };
+
+    for task in &tasks {
+        let mut matched = false;
+        if task.batch {
+            if let Some(cached) = lookup(&task.probe) {
+                if let Some(parts) = parse_batch(cached, task.indices.len()) {
+                    if !parts.iter().any(|part| looks_like_prompt_leak(part)) {
+                        for (&idx, part) in task.indices.iter().zip(parts.iter()) {
+                            let source = work_units[idx].text.clone();
+                            work_units[idx].target_text = clean_unit_output(part, &source);
+                        }
+                        matched = true;
+                        stats.cache_hits += 1;
+                    }
+                }
+            }
+            if !matched {
+                let mut per_unit_hits = 0usize;
+                for &idx in &task.indices {
+                    let probe = work_units[idx].clone();
+                    if let Some(cached) = lookup(&probe) {
+                        work_units[idx].target_text = clean_unit_output(cached, &probe.text);
+                        per_unit_hits += 1;
+                    } else {
+                        work_units[idx].target_text = probe.text;
+                        stats.missing_units += 1;
+                    }
+                }
+                if per_unit_hits == task.indices.len() {
+                    stats.cache_hits += 1;
+                } else {
+                    stats.cache_misses += 1;
+                }
+            }
+        } else {
+            let idx = task.indices[0];
+            if let Some(cached) = lookup(&task.probe) {
+                work_units[idx].target_text = clean_unit_output(cached, &task.probe.text);
+                stats.cache_hits += 1;
+            } else {
+                work_units[idx].target_text = work_units[idx].text.clone();
+                stats.cache_misses += 1;
+                stats.missing_units += 1;
+            }
+        }
+    }
+
+    for (idx, original) in units.iter_mut().enumerate() {
+        let tokens = &tokens_by_index[idx];
+        let (restored, _) = restore_math_with_count(&work_units[idx].target_text, tokens);
+        original.target_text = if is_zh_target(target_lang) {
+            to_simplified_chinese(&restored)
+        } else {
+            restored
+        };
+    }
+
+    stats
+}
+
+/// Content-addressed translation cache (supports both canonical envelope and legacy flat map).
 struct TranslationCache {
     path: Option<PathBuf>,
+    meta: Option<CacheEnvelopeMeta>,
     data: BTreeMap<String, String>,
     dirty_since_save: usize,
 }
 
 impl TranslationCache {
-    fn load(path: Option<&Path>) -> Self {
+    fn load_from_sources(
+        read_paths: &[&Path],
+        write_path: Option<&Path>,
+        meta: Option<CacheEnvelopeMeta>,
+    ) -> Self {
         let mut data = BTreeMap::new();
-        if let Some(path) = path {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(&raw) {
-                    for (key, value) in object {
-                        data.insert(key, python_str(&value));
-                    }
+        for path in read_paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(loaded) = load_cache_file(path) {
+                for (key, value) in loaded.entries {
+                    data.insert(key, value);
                 }
             }
         }
         Self {
-            path: path.map(Path::to_path_buf),
+            path: write_path.map(Path::to_path_buf),
+            meta,
             data,
             dirty_since_save: 0,
         }
@@ -1095,10 +1359,29 @@ impl TranslationCache {
         }
     }
 
+    fn save_final(&mut self) {
+        if self.meta.is_some() {
+            let needs_create = self
+                .path
+                .as_ref()
+                .map(|path| !path.is_file())
+                .unwrap_or(false);
+            if needs_create {
+                self.save_force();
+                return;
+            }
+        }
+        self.save();
+    }
+
     fn save(&mut self) {
         if self.dirty_since_save == 0 {
             return;
         }
+        self.save_force();
+    }
+
+    fn save_force(&mut self) {
         let Some(path) = &self.path else {
             self.dirty_since_save = 0;
             return;
@@ -1123,14 +1406,29 @@ impl TranslationCache {
             .and_then(|name| name.to_str())
             .unwrap_or(".translation_cache.json");
         let tmp = path.with_file_name(format!("{base_name}.{}.{nanos}.tmp", std::process::id()));
-        let body = match serde_json::to_string_pretty(&self.data) {
+        let body_result = if let Some(ref meta) = self.meta {
+            let envelope = CanonicalTranslationCache {
+                schema_version: CACHE_SCHEMA_VERSION,
+                source_lang: meta.source_lang.clone(),
+                target_lang: meta.target_lang.clone(),
+                model: meta.model.clone(),
+                provider: meta.provider.clone(),
+                source_pdf_sha256: meta.source_pdf_sha256.clone(),
+                updated_at: unix_secs_now(),
+                entries: self.data.clone(),
+            };
+            serde_json::to_string(&envelope)
+        } else {
+            serde_json::to_string_pretty(&self.data).map(|s| format!("{s}\n"))
+        };
+        let body = match body_result {
             Ok(body) => body,
             Err(error) => {
                 eprintln!("warning: failed to serialize translation cache: {error}");
                 return;
             }
         };
-        if let Err(error) = std::fs::write(&tmp, format!("{body}\n")) {
+        if let Err(error) = std::fs::write(&tmp, body) {
             eprintln!(
                 "warning: failed to write translation cache {}: {error}",
                 tmp.display()
@@ -1703,6 +2001,35 @@ pub fn translate_units(
     progress: &mut dyn FnMut(&str, Map<String, Value>),
     cancel: Option<&AtomicBool>,
 ) -> Result<TranslateStats, String> {
+    let read_paths: Vec<&Path> = cache_path.into_iter().collect();
+    translate_units_with_cache(
+        units,
+        provider,
+        source_lang,
+        target_lang,
+        glossary,
+        &read_paths,
+        cache_path,
+        None,
+        progress,
+        cancel,
+    )
+}
+
+/// Translate units with explicit cache read sources and optional canonical envelope output.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_units_with_cache(
+    units: &mut [TranslationUnit],
+    provider: &dyn TranslationProvider,
+    source_lang: &str,
+    target_lang: &str,
+    glossary: &BTreeMap<String, String>,
+    cache_read_paths: &[&Path],
+    cache_write_path: Option<&Path>,
+    cache_meta: Option<CacheEnvelopeMeta>,
+    progress: &mut dyn FnMut(&str, Map<String, Value>),
+    cancel: Option<&AtomicBool>,
+) -> Result<TranslateStats, String> {
     check_cancel(cancel)?;
     // Mirror the caller's flag into an Arc the provider can consult during
     // HTTP retry sleeps; a scoped watcher thread keeps the mirror fresh.
@@ -1725,7 +2052,9 @@ pub fn translate_units(
                 source_lang,
                 target_lang,
                 glossary,
-                cache_path,
+                cache_read_paths,
+                cache_write_path,
+                cache_meta,
                 progress,
                 cancel,
                 Some(&mirror),
@@ -1741,7 +2070,9 @@ pub fn translate_units(
             source_lang,
             target_lang,
             glossary,
-            cache_path,
+            cache_read_paths,
+            cache_write_path,
+            cache_meta,
             progress,
             None,
             None,
@@ -1756,7 +2087,9 @@ fn translate_units_inner(
     source_lang: &str,
     target_lang: &str,
     glossary: &BTreeMap<String, String>,
-    cache_path: Option<&Path>,
+    cache_read_paths: &[&Path],
+    cache_write_path: Option<&Path>,
+    cache_meta: Option<CacheEnvelopeMeta>,
     progress: &mut dyn FnMut(&str, Map<String, Value>),
     cancel: Option<&AtomicBool>,
     mirror: Option<&Arc<AtomicBool>>,
@@ -1776,8 +2109,9 @@ fn translate_units_inner(
     }
 
     let mut tasks = plan_tasks(&mut work_units);
-    let mut cache = TranslationCache::load(cache_path);
-    let cache_enabled = cache_path.is_some();
+    let mut cache =
+        TranslationCache::load_from_sources(cache_read_paths, cache_write_path, cache_meta);
+    let cache_enabled = cache_write_path.is_some() || !cache_read_paths.is_empty();
     let mut pending: Vec<Task> = Vec::new();
     let mut cache_hits = 0usize;
     let mut single_key_by_index: BTreeMap<usize, String> = BTreeMap::new();
@@ -1937,6 +2271,21 @@ fn translate_units_inner(
             }
             if fallback {
                 batch_fallbacks += 1;
+                if cache_enabled {
+                    for (&idx, target) in task.indices.iter().zip(parts.iter()) {
+                        if !looks_like_prompt_leak(target) {
+                            let unit_key = cache_key(
+                                provider_name.as_str(),
+                                source_lang,
+                                target_lang,
+                                glossary,
+                                &work_units[idx],
+                            );
+                            cache.put(unit_key, target.clone());
+                        }
+                    }
+                    cache.save_if_due();
+                }
             }
             for (&idx, target) in task.indices.iter().zip(parts.iter()) {
                 work_units[idx].target_text = target.clone();
@@ -2019,7 +2368,7 @@ fn translate_units_inner(
             }
         }
     }
-    cache.save();
+    cache.save_final();
 
     let mut math_tokens = 0usize;
     let mut missing_math = 0usize;
