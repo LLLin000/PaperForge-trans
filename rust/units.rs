@@ -11,8 +11,12 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 fn sentence_end_re() -> &'static regex::Regex {
-    static RE: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"[.!?。！？]["'”’)\]]*$"#).unwrap());
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"[.!?。！？]["'”’)\]]*(?:\s*(?:<(?:sup|sub)>[^<]*</(?:sup|sub)>|\$\s*\^[^$]*\$|\[\d+(?:[-–,]\d+)*\]))*$"#,
+        )
+        .unwrap()
+    });
     &RE
 }
 

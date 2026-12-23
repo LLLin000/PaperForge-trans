@@ -10,6 +10,7 @@ const ANCHOR_ROLES: &[&str] = &[
     "paper_title",
     "abstract_heading",
     "abstract_body",
+    "callout_box",
     "figure_caption",
     "table_caption",
     "footnote",

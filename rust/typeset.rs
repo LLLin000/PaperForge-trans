@@ -36,6 +36,7 @@ const ANCHOR_ROLES: &[&str] = &[
     "paper_title",
     "abstract_heading",
     "abstract_body",
+    "callout_box",
     "figure_caption",
     "table_caption",
     "footnote",
@@ -1859,12 +1860,24 @@ fn merge_flow_frames(
             || (prev.rect.x1 - frame.rect.x1).abs() <= 24.0;
         let column_like = max_width <= 0.75 * page_width;
         let gap_lim = 60.0f64.max(0.8 * prev.rect.height().min(frame.rect.height()));
+        let prev_has_heading = prev.block_ids.iter().any(|bid| {
+            layout
+                .blocks
+                .iter()
+                .any(|b| &b.block_id == bid && role_in(&b.role, HEADING_ROLES))
+        });
+        let curr_has_heading = frame.block_ids.iter().any(|bid| {
+            layout
+                .blocks
+                .iter()
+                .any(|b| &b.block_id == bid && role_in(&b.role, HEADING_ROLES))
+        });
         let can_merge = same_page
             && min_width > 0.0
             && overlap >= 0.70 * min_width
             && (-gap_lim <= gap && gap <= 24.0)
             && aligned
-            && (width_ratio <= 1.8 || column_like)
+            && (width_ratio <= 1.6 || (column_like && (prev_has_heading || curr_has_heading)))
             && !blocked;
         if can_merge {
             let target = &mut merged[prev_idx];
@@ -2200,6 +2213,7 @@ fn run_stream(
             && style == "body"
             && unit.kind == "paragraph"
             && unit.role != "abstract_body"
+            && unit.role != "callout_box"
             && !text.trim_start().starts_with("<b>");
 
         let anchor_min: Option<f64> = if anchor_stream {
@@ -2713,11 +2727,77 @@ fn run_stream(
             break 'units;
         }
     }
+    if !anchor_stream {
+        balance_empty_twin_columns(&mut lines, &st.pool);
+    }
     StreamOutput {
         lines,
         overflow_units,
         stop,
         vertical_overflow,
+    }
+}
+
+/// LaTeX `\flushend`-style symmetry balancing for twin two-column body frames:
+/// when a cross-column English paragraph translates into shorter Chinese that fits
+/// completely inside the left column leaving its twin right column 100% empty,
+/// split the lines evenly across both columns with aligned top edges.
+fn balance_empty_twin_columns(lines: &mut [PlacedLine], pool: &[Frame]) {
+    if pool.len() < 2 || lines.is_empty() {
+        return;
+    }
+    for i in 0..pool.len() - 1 {
+        let left = &pool[i];
+        let right = &pool[i + 1];
+        if left.page != right.page || left.column == -1 || right.column == -1 {
+            continue;
+        }
+        // Must be side-by-side twin columns with matching top edge and column width.
+        if left.rect.x1 >= right.rect.x0 - 4.0 {
+            continue;
+        }
+        if (left.rect.y0 - right.rect.y0).abs() > 16.0 {
+            continue;
+        }
+        if (left.rect.width() - right.rect.width()).abs() > 24.0 {
+            continue;
+        }
+        let in_frame = |ln: &PlacedLine, f: &Frame| -> bool {
+            ln.page == f.page
+                && ln.rect.x0 >= f.rect.x0 - 4.0
+                && ln.rect.x0 < f.rect.x1 + 4.0
+                && ln.rect.y0 >= f.rect.y0 - 4.0
+                && ln.rect.y0 <= f.rect.y1 + 4.0
+        };
+        let left_idxs: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, ln)| in_frame(ln, left))
+            .map(|(idx, _)| idx)
+            .collect();
+        let right_count = lines.iter().filter(|ln| in_frame(ln, right)).count();
+        if left_idxs.len() < 6 || right_count > 0 {
+            continue;
+        }
+        let mut split = left_idxs.len().div_ceil(2);
+        // Never leave a dangling heading at the bottom of the left column.
+        while split < left_idxs.len() && lines[left_idxs[split - 1]].style == "heading" {
+            split += 1;
+        }
+        if split >= left_idxs.len() {
+            continue;
+        }
+        let dx = right.rect.x0 - left.rect.x0;
+        let first_move_y0 = lines[left_idxs[split]].rect.y0;
+        let target_top_y0 = left.rect.y0.min(right.rect.y0);
+        let dy = target_top_y0 - first_move_y0;
+        for &idx in &left_idxs[split..] {
+            let r = &mut lines[idx].rect;
+            r.x0 += dx;
+            r.x1 += dx;
+            r.y0 += dy;
+            r.y1 += dy;
+        }
     }
 }
 
