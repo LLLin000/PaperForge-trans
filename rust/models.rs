@@ -40,6 +40,7 @@ pub const TRANSLATE_ROLES: &[&str] = &[
     "backmatter_heading",
     "figure_caption",
     "table_caption",
+    "table_cell",
 ];
 pub const FORMULA_ROLES: &[&str] = &[
     "formula",

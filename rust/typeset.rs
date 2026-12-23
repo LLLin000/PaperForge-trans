@@ -39,9 +39,10 @@ const ANCHOR_ROLES: &[&str] = &[
     "callout_box",
     "figure_caption",
     "table_caption",
+    "table_cell",
     "footnote",
 ];
-const ANCHOR_KINDS: &[&str] = &["title", "caption", "footnote"];
+const ANCHOR_KINDS: &[&str] = &["title", "caption", "footnote", "table_cell"];
 
 // ---------------------------------------------------------------- fonts ----
 
@@ -91,7 +92,7 @@ pub struct Typography {
 
 impl Typography {
     pub fn path_for(&self, style: &str, cjk: bool) -> FontSpec {
-        if style == "title" || style == "heading" {
+        if style == "title" || style == "heading" || style == "table_header" {
             if cjk || self.heading_latin.is_none() {
                 return self.heading_cjk.clone();
             }
@@ -392,6 +393,61 @@ fn normalize_cjk_micro_spaces(text: &str) -> String {
         }
         out.push(ch);
     }
+    out
+}
+
+/// Restore Vancouver superscript citation numbers dropped by the translation LLM
+/// (e.g. `。4 在 MRI` -> `。<sup>4</sup>在 MRI`) using exact citation numbers found
+/// inside `<sup>...</sup>` in the unit's English source text.
+fn restore_dropped_citation_superscripts(source_en: &str, target_zh: &str) -> String {
+    if !source_en.contains("<sup>") && !source_en.contains("<SUP>") {
+        return target_zh.to_string();
+    }
+    static SUP_NUM_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)<sup>\s*([0-9][0-9,\-–\s]{0,9})\s*</sup>").unwrap()
+    });
+    let mut allowed: HashSet<String> = HashSet::new();
+    for cap in SUP_NUM_RE.captures_iter(source_en) {
+        if let Some(m) = cap.get(1) {
+            let clean = m.as_str().trim().to_string();
+            if !clean.is_empty()
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ',' | '-' | '–'))
+            {
+                allowed.insert(clean);
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return target_zh.to_string();
+    }
+    // Match bare citation digit(s) immediately after Chinese/English sentence punctuation
+    // and followed by whitespace or a CJK ideograph (never inside existing tags).
+    static BARE_CITE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"([。！？.])\s*([0-9]{1,2}(?:[-–,][0-9]{1,2})?)(\s*[\u4e00-\u9fff])")
+            .unwrap()
+    });
+    let mut out = String::with_capacity(target_zh.len() + 16);
+    let mut last = 0usize;
+    for cap in BARE_CITE_RE.captures_iter(target_zh) {
+        let m = cap.get(0).unwrap();
+        let punct = cap.get(1).unwrap().as_str();
+        let num = cap.get(2).unwrap().as_str();
+        let tail = cap.get(3).unwrap().as_str();
+        out.push_str(&target_zh[last..m.start()]);
+        if allowed.contains(num) {
+            out.push_str(punct);
+            out.push_str("<sup>");
+            out.push_str(num);
+            out.push_str("</sup>");
+            out.push_str(tail.trim_start());
+        } else {
+            out.push_str(m.as_str());
+        }
+        last = m.end();
+    }
+    out.push_str(&target_zh[last..]);
     out
 }
 
@@ -1084,13 +1140,20 @@ fn fallback_candidates() -> Vec<PathBuf> {
 fn latin_candidates() -> (Option<FontSpec>, Option<FontSpec>) {
     if cfg!(windows) {
         let fonts = windows_fonts_dir();
-        let regular = fonts.join("times.ttf");
-        let bold = fonts.join("timesbd.ttf");
-        if regular.is_file() {
-            return (
-                Some(FontSpec::new(regular)),
-                bold.is_file().then(|| FontSpec::new(bold)),
-            );
+        // Prefer Georgia (sturdier editorial strokes & wider x-height that harmonizes
+        // naturally with CJK Songti) before Times New Roman.
+        for (reg_name, bold_name) in [
+            ("georgia.ttf", "georgiab.ttf"),
+            ("times.ttf", "timesbd.ttf"),
+        ] {
+            let regular = fonts.join(reg_name);
+            let bold = fonts.join(bold_name);
+            if regular.is_file() {
+                return (
+                    Some(FontSpec::new(regular)),
+                    bold.is_file().then(|| FontSpec::new(bold)),
+                );
+            }
         }
     }
     if !cfg!(windows) {
@@ -1670,6 +1733,8 @@ pub struct TypesetResult {
 fn unit_style(unit: &TranslationUnit) -> String {
     if unit.kind == "title" || unit.role == "paper_title" {
         "title".into()
+    } else if unit.kind == "table_cell" || unit.role == "table_cell" {
+        "table_cell".into()
     } else if unit.kind == "heading" || role_in(&unit.role, HEADING_ROLES) {
         "heading".into()
     } else if unit.kind == "caption" || role_in(&unit.role, CAPTION_ROLES) {
@@ -1696,6 +1761,7 @@ fn cjk_min_font(style: &str) -> f64 {
         "heading" => 7.5,
         "caption" => 7.0,
         "footnote" => 6.5,
+        "table_cell" | "table_header" => 6.0,
         "title" => 10.0,
         _ => 9.0,
     }
@@ -1717,6 +1783,7 @@ fn cjk_line_factor(style: &str) -> f64 {
         "heading" => 1.22,
         "caption" => 1.36,
         "footnote" => 1.32,
+        "table_cell" | "table_header" => 1.15,
         "title" => 1.26,
         _ => 1.46,
     }
@@ -2090,7 +2157,17 @@ fn run_stream(
     for tf in unit_target_frames.iter().flatten() {
         *frame_unit_counts.entry(*tf).or_insert(0) += 1;
     }
-    let mut anchor_container_scales: HashMap<usize, f64> = HashMap::new();
+    let table_header_ids: HashSet<&str> = layout
+        .blocks
+        .iter()
+        .filter(|b| b.role == "table_cell" && b.zone == "TABLE_HEADER")
+        .map(|b| b.block_id.as_str())
+        .collect();
+    // Elastic Optical Box Fill for multi-unit anchor flow containers (e.g. structured abstracts):
+    // Returns `(font_scale, line_factor_mult, gap_mult)` — shrinks smoothly when dense,
+    // and gently expands (up to 1.08x font + 1.10x leading + 1.65x paragraph gap) when
+    // shorter Chinese text leaves > 22% awkward empty space inside a shaded box or abstract.
+    let mut anchor_container_scales: HashMap<usize, (f64, f64, f64)> = HashMap::new();
     if anchor_stream {
         for (&fi, &cnt) in &frame_unit_counts {
             if cnt <= 1 || fi >= st.pool.len() {
@@ -2104,9 +2181,7 @@ fn run_stream(
                 .filter(|(_, tf)| **tf == Some(fi))
                 .map(|(i, _)| i)
                 .collect();
-            let mut chosen_k = 1.0f64;
-            let mut k = 1.0f64;
-            while k >= 0.72 - 1e-6 {
+            let measure_container = |k: f64, lf_m: f64, gap_m: f64, ctx: &mut Ctx| -> f64 {
                 let mut total_h = 0.0f64;
                 for (pos, &ui) in member_indices.iter().enumerate() {
                     let u = stream_units[ui];
@@ -2116,6 +2191,7 @@ fn run_stream(
                     }
                     let ustyle = unit_style(u);
                     if ctx.cjk {
+                        ut = restore_dropped_citation_superscripts(&u.text, &ut);
                         ut = normalize_cjk_micro_spaces(&ut);
                         ut = decorate_lead_in_bold(&ut, &ustyle, &u.role);
                     }
@@ -2127,13 +2203,13 @@ fn run_stream(
                     let base_u_fs = (raw_u_fs * ctx.scale).max(4.0);
                     let min_u_fs = unit_min_font(&ustyle, base_u_fs, ctx.body_median, ctx.cjk);
                     let u_fs = (base_u_fs * k).max(min_u_fs);
-                    let u_lf = if ctx.cjk {
+                    let u_lf = (if ctx.cjk {
                         cjk_line_factor(&ustyle)
                     } else {
                         1.32
-                    };
+                    }) * lf_m;
                     if pos > 0 && ustyle == "heading" {
-                        total_h += 0.65 * u_fs;
+                        total_h += 0.65 * u_fs * gap_m;
                     }
                     let n_ln = wrap_text(
                         &ut,
@@ -2146,17 +2222,48 @@ fn run_stream(
                     .len();
                     total_h += (n_ln as f64) * u_fs * u_lf;
                     if pos + 1 < member_indices.len() {
-                        total_h += u_fs * if ustyle == "heading" { 0.25 } else { 0.42 };
+                        total_h += u_fs * if ustyle == "heading" { 0.25 } else { 0.42 } * gap_m;
                     }
                 }
-                if total_h <= avail_h + 0.5 {
-                    chosen_k = k;
-                    break;
+                total_h
+            };
+
+            let nat_h = measure_container(1.0, 1.0, 1.0, ctx);
+            if nat_h <= avail_h + 0.5 {
+                // Elastic Optical Fill: if natural Chinese fills < 78% of container height,
+                // gently breathe out font (+0..8%), leading (+0..10%), and paragraph rhythm
+                // (+0..65%) toward an editorial 84–90% optical fill!
+                let mut best = (1.0f64, 1.0f64, 1.0f64);
+                if ctx.cjk && avail_h > 40.0 && nat_h < avail_h * 0.78 {
+                    let target_max = avail_h * 0.90;
+                    for &(ck, clf, cg) in &[
+                        (1.00, 1.05, 1.25),
+                        (1.03, 1.07, 1.40),
+                        (1.06, 1.09, 1.55),
+                        (1.08, 1.11, 1.68),
+                    ] {
+                        let h = measure_container(ck, clf, cg, ctx);
+                        if h <= target_max {
+                            best = (ck, clf, cg);
+                        } else {
+                            break;
+                        }
+                    }
                 }
-                chosen_k = k;
-                k -= 0.03;
+                anchor_container_scales.insert(fi, best);
+            } else {
+                let mut chosen_k = 0.72f64;
+                let mut k = 0.97f64;
+                while k >= 0.72 - 1e-6 {
+                    if measure_container(k, 1.0, 1.0, ctx) <= avail_h + 0.5 {
+                        chosen_k = k;
+                        break;
+                    }
+                    chosen_k = k;
+                    k -= 0.03;
+                }
+                anchor_container_scales.insert(fi, (chosen_k, 1.0, 1.0));
             }
-            anchor_container_scales.insert(fi, chosen_k);
         }
     }
 
@@ -2191,8 +2298,17 @@ fn run_stream(
             .find(|&j| !stream_units[j].target_text.trim().is_empty());
         let has_next_unit = next_nonempty_idx.is_some();
         let next_target_frame = next_nonempty_idx.and_then(|j| unit_target_frames[j]);
-        let style = unit_style(unit);
+        let mut style = unit_style(unit);
+        if style == "table_cell"
+            && unit
+                .block_ids
+                .iter()
+                .any(|b| table_header_ids.contains(b.as_str()))
+        {
+            style = "table_header".to_string();
+        }
         if ctx.cjk {
+            text = restore_dropped_citation_superscripts(&unit.text, &text);
             text = normalize_cjk_micro_spaces(&text);
             text = decorate_lead_in_bold(&text, &style, &unit.role);
         }
@@ -2394,10 +2510,32 @@ fn run_stream(
             break 'units;
         }
 
+        let mut container_lf_mult = 1.0f64;
+        let mut container_gap_mult = 1.0f64;
         if in_multi_anchor_container {
-            if let Some(&k) = target_frame.and_then(|tf| anchor_container_scales.get(&tf)) {
+            if let Some(&(k, lf_m, gap_m)) =
+                target_frame.and_then(|tf| anchor_container_scales.get(&tf))
+            {
                 fs = (base_fs * k).max(min_fs);
-                ctx.note_shrink(&unit.unit_id, fs / base_fs);
+                container_lf_mult = lf_m;
+                container_gap_mult = gap_m;
+                ctx.note_shrink(&unit.unit_id, (fs / base_fs).min(1.0));
+            }
+        } else if style == "table_cell" || style == "table_header" {
+            // Single-line tight fit for table cells: shrink horizontally if needed so the
+            // translated label NEVER wraps onto the next table row.
+            if st.fi < st.pool.len() {
+                let frame_w = st.pool[st.fi].rect.width();
+                let mut k = 1.0f64;
+                while k >= 0.58 - 1e-6 {
+                    let cand_fs = (base_fs * k).max(5.5);
+                    if ctx.measurer.width(&text, cand_fs, &style) <= frame_w + 0.5 {
+                        fs = cand_fs;
+                        break;
+                    }
+                    fs = cand_fs;
+                    k -= 0.04;
+                }
             }
         } else if let Some(amin) = anchor_min {
             let mut attempts = 0;
@@ -2449,7 +2587,7 @@ fn run_stream(
             ctx.note_shrink(&unit.unit_id, fs / base_fs);
         }
 
-        let mut line_h = fs * line_factor;
+        let mut line_h = fs * line_factor * container_lf_mult;
 
         // Short flow paragraph: shrink slightly inside current slot vs spilling.
         if !anchor_stream && st.fi < st.pool.len() {
@@ -2507,7 +2645,7 @@ fn run_stream(
             }
         }
 
-        let after_gap = if ctx.cjk {
+        let after_gap = (if ctx.cjk {
             if style == "heading" {
                 let f = match heading_level {
                     1 => 0.38,
@@ -2523,7 +2661,7 @@ fn run_stream(
             }
         } else {
             fs * 0.28
-        };
+        }) * container_gap_mult;
 
         while !text.is_empty() {
             let mut unit_overflow_break = false;
@@ -2547,7 +2685,9 @@ fn run_stream(
                     break;
                 }
                 let frame = &st.pool[st.fi];
-                if st.cursor_y + line_h > frame.rect.y1 + 0.05 {
+                let tight_single_ok = (style == "table_cell" || style == "table_header")
+                    && fs <= frame.rect.height() + 3.0;
+                if !tight_single_ok && st.cursor_y + line_h > frame.rect.y1 + 0.05 {
                     if anchor_stream {
                         if anchor_slot_end.is_some_and(|end| st.fi < end)
                             && st.fi + 1 < st.pool.len()
@@ -2580,17 +2720,26 @@ fn run_stream(
             } else {
                 0.0
             };
-            let wrapped = wrap_text(
-                &text,
-                frame.rect.width(),
-                fs,
-                &mut ctx.measurer,
-                &style,
-                indent,
-            );
+            let wrapped = if style == "table_cell" || style == "table_header" {
+                vec![text.clone()]
+            } else {
+                wrap_text(
+                    &text,
+                    frame.rect.width(),
+                    fs,
+                    &mut ctx.measurer,
+                    &style,
+                    indent,
+                )
+            };
             if wrapped.is_empty() {
                 text = String::new();
                 break;
+            }
+            if (style == "table_cell" || style == "table_header") && !first_line_done {
+                // Vertically center single-line table cell on the original row's visual band
+                let row_cy = 0.5 * (frame.rect.y0 + frame.rect.y1);
+                st.cursor_y = (row_cy - 0.5 * line_h).max(frame.rect.y0 - 2.0);
             }
             // Vertically ground shorter translated paper titles inside tall title boxes
             // so a 1-line Chinese title doesn't leave an awkward chasm above the author row.
@@ -2622,7 +2771,9 @@ fn run_stream(
             };
             let mut consumed = 0usize;
             for line in &wrapped {
-                if st.cursor_y + line_h > frame.rect.y1 + 0.05 {
+                let single_cell_ok =
+                    (style == "table_cell" || style == "table_header") && consumed == 0;
+                if !single_cell_ok && st.cursor_y + line_h > frame.rect.y1 + 0.05 {
                     break;
                 }
                 let line_indent = if !first_line_done { indent } else { 0.0 };
@@ -2637,7 +2788,21 @@ fn run_stream(
                 let mut justify = false;
                 let mut char_spacing = 0.0f64;
                 let mut justify_extra = 0.0f64;
-                let available = max_line_width;
+                // Optical Hanging Punctuation: allow trailing full-width closing punctuation
+                // to hang +0.25 em into the right margin so the vertical edge looks razor-straight.
+                let hang_bonus = if is_cjk_line
+                    && continues
+                    && plain
+                        .trim_end()
+                        .chars()
+                        .last()
+                        .is_some_and(is_cjk_closing_punct)
+                {
+                    0.25 * fs
+                } else {
+                    0.0
+                };
+                let available = max_line_width + hang_bonus;
                 if is_cjk_line
                     && (style == "body" || style == "caption")
                     && continues

@@ -36,6 +36,8 @@ fn unit_kind(role: &str) -> &'static str {
         "caption"
     } else if role == "footnote" {
         "footnote"
+    } else if role == "table_cell" {
+        "table_cell"
     } else {
         "paragraph"
     }

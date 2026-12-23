@@ -13,6 +13,7 @@ const ANCHOR_ROLES: &[&str] = &[
     "callout_box",
     "figure_caption",
     "table_caption",
+    "table_cell",
     "footnote",
 ];
 const DEFAULT_PAGE: (f64, f64) = (595.276, 790.866);
@@ -260,11 +261,16 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         all_by_page: &HashMap<u32, Vec<Block>>,
     ) -> Rect {
         let base = Rect::from_union(&group.iter().map(|b| b.rect).collect::<Vec<_>>());
+        // Table cells keep their exact tight vertical bbox so erasure never touches adjacent rows.
+        if group.len() == 1 && group[0].role == "table_cell" {
+            return base;
+        }
         let group_ids: HashSet<&str> = group.iter().map(|b| b.block_id.as_str()).collect();
         let mut next_block: Option<(f64, bool)> = None;
         if let Some(blocks) = all_by_page.get(&group[0].page) {
             for b in blocks {
                 if !group_ids.contains(b.block_id.as_str())
+                    && b.role != "table_cell"
                     && b.rect.horizontal_overlap(&base) > 1.0
                     && b.rect.y0 > base.y0 + 1.0
                     && b.rect.y1 > base.y0 + 1.0
@@ -280,7 +286,7 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
                 }
             }
         }
-        let max_bottom = match next_block {
+        let mut max_bottom = match next_block {
             // Next block is another translatable prose/heading/abstract block:
             // safe to stretch across the inter-paragraph gap.
             Some((ny, false)) => base.y1.max(ny - margin),
@@ -293,7 +299,25 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
             }
             None => (base.y1 + 2.0).min(page_h * 0.93).max(base.y1),
         };
-        Rect::new(base.x0, base.y0, base.x1, max_bottom)
+        // Tight single-line table/figure captions often have glyph cap-height bbox (~8.2pt)
+        // smaller than CJK line height (~9.5pt). Give them safe vertical clearance up to
+        // `next_block.y0 - 2.0` so they are never silently dropped as overflow!
+        let mut top_y = base.y0;
+        if group.len() == 1 && matches!(group[0].role.as_str(), "table_caption" | "figure_caption")
+        {
+            let fs = group[0].font_size.max(8.0);
+            let need_h = fs * 1.40;
+            if max_bottom - top_y < need_h {
+                let deficit = need_h - (max_bottom - top_y);
+                let top_pad = (deficit * 0.35).min(2.5);
+                let bot_limit = next_block.map(|(ny, _)| ny - 2.0).unwrap_or(page_h * 0.94);
+                top_y = (top_y - top_pad).max(0.0);
+                max_bottom = (max_bottom + (deficit - top_pad))
+                    .min(bot_limit)
+                    .max(base.y1);
+            }
+        }
+        Rect::new(base.x0, top_y, base.x1, max_bottom)
     }
 
     let mut frames: Vec<Frame> = Vec::new();

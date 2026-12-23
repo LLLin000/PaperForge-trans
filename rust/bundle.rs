@@ -1843,6 +1843,269 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         warnings.push(warn);
     }
 
+    // Safe In-Place Table Cell Extraction:
+    // For every `table_asset` block with L2 native PDF spans in `document_evidence.json`,
+    // group spans into visual rows & cells, keep ALL numeric/statistical/abbreviation cells
+    // 100% untouched in the original vector PDF, and emit ONLY natural-language headers &
+    // row labels as tightly bounded `table_cell` blocks.
+    let mut table_cell_blocks: Vec<Block> = Vec::new();
+    let trailing_stat_re =
+        regex::Regex::new(r"\s+(?:[<>≤≥]?\d+(?:\.\d+)?(?:\s*\([^)]*\))?(?:\s*[†‡*])?)\s*$")
+            .unwrap();
+    for tb in &blocks {
+        if tb.role != "table_asset" {
+            continue;
+        }
+        let Some(ev_page) = evidence_pages.get(&tb.page) else {
+            continue;
+        };
+        let (_, bare_id) = parse_qualified_block_id(Some(&Value::String(tb.block_id.clone())));
+        let spans_opt = get(ev_page, "spans_by_block")
+            .and_then(|m| get(m, &bare_id).or_else(|| get(m, &tb.block_id)))
+            .and_then(|v| v.as_array());
+        let Some(raw_spans) = spans_opt else {
+            continue;
+        };
+        if raw_spans.is_empty() {
+            continue;
+        }
+        #[derive(Clone)]
+        struct RawCellSpan {
+            x0: f64,
+            y0: f64,
+            x1: f64,
+            y1: f64,
+            fs: f64,
+            bold: bool,
+            text: String,
+        }
+        let mut parsed: Vec<RawCellSpan> = Vec::new();
+        for sp in raw_spans {
+            let txt = sanitize_text(&py_str(get(sp, "text")));
+            if txt.trim().is_empty() {
+                continue;
+            }
+            let Some(bb) = get(sp, "bbox") else {
+                continue;
+            };
+            let x0 = f64_or(get(bb, "x0"), 0.0);
+            let y0 = f64_or(get(bb, "y0"), 0.0);
+            let x1 = f64_or(get(bb, "x1"), 0.0);
+            let y1 = f64_or(get(bb, "y1"), 0.0);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let fs = f64_or(get(sp, "size"), 8.5).clamp(5.0, 18.0);
+            let bold = get(sp, "is_bold")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            parsed.push(RawCellSpan {
+                x0,
+                y0,
+                x1,
+                y1,
+                fs,
+                bold,
+                text: txt,
+            });
+        }
+        if parsed.is_empty() {
+            continue;
+        }
+        let is_numeric_stat_span = |s: &str| -> bool {
+            let t = s.trim();
+            let first = t.chars().next().unwrap_or(' ');
+            if first.is_ascii_digit() || first == '…' || t == "NA" || t == "N/A" {
+                return true;
+            }
+            if (first == '.' || first == '<' || first == '>')
+                && t.chars().nth(1).is_some_and(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+            false
+        };
+
+        // Detect leftmost numeric/statistical column boundary so we can:
+        // (1) split L2 spans where PyMuPDF glued a trailing numeric value onto a
+        //     long row label (e.g. `Peritumoral arterial hyperenhancement 1.64 (0.83, 3.22)`),
+        // (2) prevent solo group headers (`Clinical features`, `MRI features`) from
+        //     extending their erase rect across untouched numeric columns.
+        let mut numeric_x0s: Vec<f64> = parsed
+            .iter()
+            .filter(|s| is_numeric_stat_span(&s.text))
+            .map(|s| s.x0)
+            .collect();
+        numeric_x0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let first_numeric_col_x0: Option<f64> = if numeric_x0s.len() >= 3 {
+            // Take the 10th percentile of numeric span x0 values (robust against 1-2 stray outliers)
+            let idx = ((numeric_x0s.len() as f64) * 0.10).floor() as usize;
+            Some(numeric_x0s[idx.min(numeric_x0s.len() - 1)])
+        } else {
+            None
+        };
+        if let Some(num_x0) = first_numeric_col_x0 {
+            for sp in &mut parsed {
+                if sp.x0 < num_x0 - 20.0 && sp.x1 > num_x0 + 8.0 {
+                    if let Some(m) = trailing_stat_re.find(&sp.text) {
+                        let prefix = sp.text[..m.start()].trim_end();
+                        if prefix.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 4 {
+                            sp.text = prefix.to_string();
+                            sp.x1 = (num_x0 - 3.0).max(sp.x0 + 10.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sort top-to-bottom then left-to-right
+        parsed.sort_by(|a, b| {
+            a.y0.partial_cmp(&b.y0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        // Cluster into visual rows
+        let mut rows: Vec<Vec<RawCellSpan>> = Vec::new();
+        for sp in parsed {
+            let cy = 0.5 * (sp.y0 + sp.y1);
+            let same_row = rows.last().is_some_and(|last_row| {
+                let row_cy: f64 = last_row.iter().map(|s| 0.5 * (s.y0 + s.y1)).sum::<f64>()
+                    / (last_row.len() as f64);
+                let row_fs = last_row[0].fs;
+                (cy - row_cy).abs() <= (row_fs * 0.50).max(4.0)
+            });
+            if same_row {
+                rows.last_mut().unwrap().push(sp);
+            } else {
+                rows.push(vec![sp]);
+            }
+        }
+
+        let is_translatable_cell = |text: &str| -> bool {
+            let t = text.trim();
+            if t.len() < 3 {
+                return false;
+            }
+            // Reject pure numeric/stat/range/p-value cells or pure placeholders
+            let non_space: Vec<char> = t.chars().filter(|c| !c.is_whitespace()).collect();
+            if non_space.is_empty() {
+                return false;
+            }
+            let digits = non_space.iter().filter(|c| c.is_ascii_digit()).count();
+            let letters = non_space.iter().filter(|c| c.is_ascii_alphabetic()).count();
+            if letters == 0 || (digits > 0 && (digits as f64) / (non_space.len() as f64) > 0.35) {
+                return false;
+            }
+            // Must contain at least one real natural-language English word (>= 3 chars with a
+            // lowercase letter, excluding common unit/lab/stat tokens).
+            const SKIP_WORDS: &[&str] = &[
+                "na", "n/a", "ns", "hr", "or", "ci", "sd", "iqr", "log", "cm", "mm", "ml", "iu",
+                "mg", "kg", "vs", "ref", "min", "max", "ast", "alt", "ggt", "afp", "albi", "mri",
+                "ct", "hbp", "aphe", "meris", "peris", "pivka", "bmi", "sais", "hcc",
+            ];
+            let has_real_word = t.split(|c: char| !c.is_ascii_alphabetic()).any(|w| {
+                w.len() >= 3
+                    && w.chars().any(|c| c.is_ascii_lowercase())
+                    && !SKIP_WORDS.contains(&w.to_ascii_lowercase().as_str())
+            });
+            has_real_word
+        };
+
+        let mut cell_seq = 0usize;
+        for (row_idx, row) in rows.iter_mut().enumerate() {
+            row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+            // Merge horizontally adjacent spans within the same cell (never merge
+            // a text label into an adjacent numeric/statistical column!).
+            let mut cells: Vec<RawCellSpan> = Vec::new();
+            for sp in row.drain(..) {
+                let merge = cells.last().is_some_and(|prev| {
+                    let gap = sp.x0 - prev.x1;
+                    gap >= -2.0
+                        && gap <= (prev.fs * 0.65).max(4.5)
+                        && !is_numeric_stat_span(&sp.text)
+                        && !is_numeric_stat_span(&prev.text)
+                });
+                if merge {
+                    let prev = cells.last_mut().unwrap();
+                    let need_sp = !prev.text.ends_with(' ')
+                        && !sp.text.starts_with(' ')
+                        && (sp.x0 - prev.x1) > 1.2;
+                    if need_sp {
+                        prev.text.push(' ');
+                    }
+                    prev.text.push_str(&sp.text);
+                    prev.x0 = prev.x0.min(sp.x0);
+                    prev.y0 = prev.y0.min(sp.y0);
+                    prev.x1 = prev.x1.max(sp.x1);
+                    prev.y1 = prev.y1.max(sp.y1);
+                    prev.bold = prev.bold || sp.bold;
+                    prev.fs = prev.fs.max(sp.fs);
+                } else {
+                    cells.push(sp);
+                }
+            }
+            let row_only_one_cell = cells.len() == 1;
+            for ci in 0..cells.len() {
+                let cell = &cells[ci];
+                let clean_txt = cell.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !is_translatable_cell(&clean_txt) {
+                    continue;
+                }
+                let mut max_x1 = if ci + 1 < cells.len() {
+                    (cells[ci + 1].x0 - 6.0).max(cell.x1 + 2.0)
+                } else if row_idx > 1 && first_numeric_col_x0.is_some_and(|nx| cell.x0 < nx - 20.0)
+                {
+                    // Solo group subheader (`Clinical features`, `MRI features`) or
+                    // first-column label: stay inside the first column instead of
+                    // spanning across numeric columns.
+                    let nx = first_numeric_col_x0.unwrap();
+                    (nx - 6.0).max(cell.x1 + 2.0)
+                } else {
+                    (cell.x1 + 48.0).min(tb.rect.x1 - 2.0).max(cell.x1 + 4.0)
+                };
+                // Never allow a first-column row label to expand into the numeric
+                // column (e.g. after stripping a PyMuPDF-glued trailing stat span).
+                if row_idx > 1 {
+                    if let Some(nx) = first_numeric_col_x0 {
+                        if cell.x0 < nx - 20.0 {
+                            max_x1 = max_x1.min((nx - 3.0).max(cell.x1));
+                        }
+                    }
+                }
+                // Header rows (top 2 rows), bold spans, or solo group subheaders
+                // (e.g. `Clinical features`, `MRI features`) render crisply emphasized.
+                let is_header = row_idx <= 1 || cell.bold || row_only_one_cell;
+                cell_seq += 1;
+                table_cell_blocks.push(Block {
+                    block_id: format!("{}_c{cell_seq}", tb.block_id),
+                    page: tb.page,
+                    role: "table_cell".to_string(),
+                    text: clean_txt,
+                    rect: Rect::new(cell.x0, cell.y0, max_x1, cell.y1),
+                    reading_order: tb.reading_order,
+                    heading_level: None,
+                    font_size: cell.fs,
+                    zone: if is_header {
+                        "TABLE_HEADER".to_string()
+                    } else {
+                        "TABLE_CELL".to_string()
+                    },
+                    has_evidence_spans: true,
+                    owner_id: tb.block_id.clone(),
+                    caption_label: String::new(),
+                    section_context: tb.section_context.clone(),
+                });
+            }
+        }
+    }
+    if !table_cell_blocks.is_empty() {
+        warnings.push(format!(
+            "expanded {} translatable table_cell blocks from L2 spans",
+            table_cell_blocks.len()
+        ));
+        blocks.extend(table_cell_blocks);
+    }
+
     // On a page with a recognized title, long body-like blocks above the
     // title are metadata/legal notices, not paper prose.
     let mut title_by_page: HashMap<u32, usize> = HashMap::new();
@@ -2181,5 +2444,89 @@ mod tests {
         assert_eq!(val, Value::Object(Default::default()));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("invalid JSON"));
+    }
+
+    #[test]
+    fn table_cell_extraction_preserves_numeric_columns_and_splits_glued_stats() {
+        let tmp = std::env::temp_dir().join(format!(
+            "paperforge_bundle_table_cells_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("derived")).unwrap();
+        std::fs::create_dir_all(tmp.join("evidence")).unwrap();
+
+        let resolved = serde_json::json!({
+            "doc_id": "TABLETEST",
+            "blocks": [
+                {
+                    "block_id": "3",
+                    "page": 1,
+                    "role": "table_asset",
+                    "text": "Variable HR P Value",
+                    "bbox": {"space": "pdf_user", "x0": 60.0, "y0": 75.0, "x1": 550.0, "y1": 220.0},
+                    "reading_order": 1
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("derived").join("resolved_document.json"),
+            serde_json::to_string_pretty(&resolved).unwrap(),
+        )
+        .unwrap();
+
+        let evidence = serde_json::json!({
+            "pages": [
+                {
+                    "page": 1,
+                    "page_width_pt": 595.0,
+                    "page_height_pt": 790.0,
+                    "spans_by_block": {
+                        "3": [
+                            {"text": "Variable", "size": 9.0, "is_bold": true, "bbox": {"space": "pdf_user", "x0": 60.5, "y0": 96.0, "x1": 100.0, "y1": 103.0}},
+                            {"text": "HR", "size": 9.0, "is_bold": true, "bbox": {"space": "pdf_user", "x0": 211.5, "y0": 96.0, "x1": 228.0, "y1": 103.0}},
+                            {"text": "P Value", "size": 9.0, "is_bold": true, "bbox": {"space": "pdf_user", "x0": 300.5, "y0": 96.0, "x1": 335.0, "y1": 103.0}},
+                            {"text": "Clinical features", "size": 9.0, "is_bold": true, "bbox": {"space": "pdf_user", "x0": 60.9, "y0": 110.4, "x1": 132.0, "y1": 117.0}},
+                            {"text": "Age", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 71.5, "y0": 122.2, "x1": 84.8, "y1": 130.7}},
+                            {"text": "1.03 (1.00, 1.07)", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 211.5, "y0": 122.0, "x1": 269.6, "y1": 129.8}},
+                            {"text": ".07", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 300.5, "y0": 122.0, "x1": 315.0, "y1": 129.8}},
+                            {"text": "Male sex", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 72.0, "y0": 133.4, "x1": 101.9, "y1": 140.0}},
+                            {"text": "1.96 (0.82, 4.69)", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 211.5, "y0": 133.4, "x1": 269.6, "y1": 140.0}},
+                            {"text": "Peritumoral arterial hyperenhancement 1.64 (0.83, 3.22)", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 72.1, "y0": 152.4, "x1": 269.6, "y1": 161.2}},
+                            {"text": ".15", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 300.5, "y0": 152.4, "x1": 315.0, "y1": 161.2}}
+                        ]
+                    }
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("evidence").join("document_evidence.json"),
+            serde_json::to_string_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_bundle(&tmp, None).unwrap();
+        let cells: Vec<&Block> = loaded
+            .blocks
+            .iter()
+            .filter(|b| b.role == "table_cell")
+            .collect();
+        // Pure numeric / abbreviation cells (`HR`, `1.03...`, `.07`, `.15`) must never be emitted.
+        assert!(cells.iter().all(|c| !c.text.contains("1.03")));
+        assert!(cells.iter().all(|c| !c.text.contains("1.64")));
+        // Glued trailing stat is cleanly stripped and rect stays left of numeric column (211.5).
+        let peri = cells
+            .iter()
+            .find(|c| c.text.starts_with("Peritumoral"))
+            .expect("Peritumoral label cell");
+        assert_eq!(peri.text, "Peritumoral arterial hyperenhancement");
+        assert!(peri.rect.x1 <= 209.0, "got x1={}", peri.rect.x1);
+        // Solo group header `Clinical features` must stay inside first column (< 211.5).
+        let group = cells
+            .iter()
+            .find(|c| c.text == "Clinical features")
+            .expect("Clinical features group header");
+        assert!(group.rect.x1 <= 209.0, "got x1={}", group.rect.x1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

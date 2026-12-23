@@ -316,11 +316,16 @@ fn text_bbox(
 }
 
 fn find_hit_rect(bbox: [f64; 4], rects: &[[f64; 4]]) -> Option<[f64; 4]> {
-    let (x0, y0, x1, y1) = (bbox[0] - 1.0, bbox[1] - 1.0, bbox[2] + 1.0, bbox[3] + 1.0);
-    rects
-        .iter()
-        .copied()
-        .find(|r| x1 > r[0] && x0 < r[2] && y1 > r[1] && y0 < r[3])
+    let bh = (bbox[3] - bbox[1]).abs();
+    let min_ov_y = (bh * 0.30).clamp(0.5, 2.2);
+    let (x0, x1) = (bbox[0] - 1.0, bbox[2] + 1.0);
+    rects.iter().copied().find(|r| {
+        if x1 <= r[0] || x0 >= r[2] {
+            return false;
+        }
+        let ov_y = bbox[3].min(r[3]) - bbox[1].max(r[1]);
+        ov_y >= min_ov_y
+    })
 }
 
 fn operands6(operands: &[Object]) -> Option<[f64; 6]> {
@@ -563,17 +568,24 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                 // Guard against cumulative advance overestimate on subset/CID
                 // fonts with multiple consecutive Tj calls after a single Td:
                 // if this Td run already hit an erase rect `r` and the drift-free
-                // `tlm` anchor lies inside `r`, keep erasing the rest of that run.
+                // `tlm` anchor lies inside `r`, keep erasing the rest of that run
+                // UNLESS the current bbox jumped horizontally far past `r` (e.g.
+                // across columns in a table row into an untouched numeric column!).
                 if matched_rect.is_none() {
                     if let Some(prev_r) = run_hit_rect {
-                        let m_tlm = mat_mul(state.ctm, state.tlm);
-                        let (ax, ay) = apply_mat(m_tlm, 0.0, state.rise);
-                        if ax >= prev_r[0] - 2.0
-                            && ax <= prev_r[2] + 2.0
-                            && ay + state.font_size >= prev_r[1] - 2.0
-                            && ay <= prev_r[3] + 2.0
-                        {
-                            matched_rect = Some(prev_r);
+                        let jumped_past_col = bbox_opt.is_some_and(|b| b[0] > prev_r[2] + 8.0);
+                        if jumped_past_col {
+                            run_hit_rect = None;
+                        } else {
+                            let m_tlm = mat_mul(state.ctm, state.tlm);
+                            let (ax, ay) = apply_mat(m_tlm, 0.0, state.rise);
+                            if ax >= prev_r[0] - 2.0
+                                && ax <= prev_r[2] + 2.0
+                                && ay + state.font_size >= prev_r[1] - 2.0
+                                && ay <= prev_r[3] + 2.0
+                            {
+                                matched_rect = Some(prev_r);
+                            }
                         }
                     }
                 }
@@ -703,7 +715,7 @@ fn line_runs<'a>(
 }
 
 fn style_rgb(style: &str, bold: bool) -> Rgb {
-    if bold || style == "title" || style == "heading" {
+    if bold || style == "title" || style == "heading" || style == "table_header" {
         Rgb {
             r: 0.067,
             g: 0.094,
@@ -715,6 +727,13 @@ fn style_rgb(style: &str, bold: bool) -> Rgb {
             r: 0.216,
             g: 0.255,
             b: 0.317,
+            icc_profile: None,
+        }
+    } else if style == "table_cell" {
+        Rgb {
+            r: 0.122,
+            g: 0.161,
+            b: 0.216,
             icc_profile: None,
         }
     } else {
@@ -779,6 +798,9 @@ fn draw_line(
         },
         Op::StartTextSection,
     ];
+    let has_cjk_in_line = runs
+        .iter()
+        .any(|r| r.text.chars().any(crate::typeset::is_cjk_ideograph));
     let mut prev_normal_ch: Option<char> = None;
     let mut last_color: Option<(u8, u8, u8)> = None;
     for run in &runs {
@@ -799,7 +821,18 @@ fn draw_line(
         }
         let id = fonts.id_for(doc, &run.font)?;
         let script = run.script;
-        let scale = if script.is_some() { SCRIPT_SCALE } else { 1.0 };
+        // Subtle 1.03x optical scale on inline Latin/digit runs inside CJK lines so
+        // acronyms & numbers harmonize seamlessly with CJK ideograph height.
+        let is_latin_inline = script.is_none()
+            && has_cjk_in_line
+            && !run.text.chars().any(crate::typeset::is_cjk_ideograph);
+        let scale = if script.is_some() {
+            SCRIPT_SCALE
+        } else if is_latin_inline {
+            1.03
+        } else {
+            1.0
+        };
         let run_fs = fs * scale;
         let dy = match script {
             Some(Script::Sup) => 0.34 * fs,
@@ -1167,10 +1200,14 @@ pub fn compose_pdf_to_bytes(
             is_translatable(block)
         };
         if should_erase {
-            erase
-                .entry(block.page)
-                .or_default()
-                .push(block.rect.expand(1.5));
+            let erase_rect = if block.role == "table_cell" {
+                // Keep table_cell erase strictly inside its own cell bounds so
+                // adjacent table rows and numeric columns are never grazed.
+                block.rect
+            } else {
+                block.rect.expand(1.5)
+            };
+            erase.entry(block.page).or_default().push(erase_rect);
         }
     }
     for (page_no, page_id) in &src_pages {
@@ -1504,5 +1541,69 @@ mod tests {
         let page_id = doc.add_object(Object::Dictionary(page));
         let form_id = doc.add_object(Object::Null);
         assert!(page_resources_with_xobject(&doc, page_id, b"PFOverlay1", form_id).is_err());
+    }
+
+    #[test]
+    fn strip_table_row_does_not_graze_adjacent_rows_or_numeric_columns() {
+        let ops = vec![
+            op("BT", vec![]),
+            op("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(9)]),
+            // Row 1 label inside erase rect [70, 660, 205, 670]
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(72),
+                    Object::Integer(661),
+                ],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(
+                    b"Age".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            // Same row, numeric column jumped right to x=212 (must NOT be erased!)
+            op("Td", vec![Object::Integer(140), Object::Integer(0)]),
+            op(
+                "Tj",
+                vec![Object::String(
+                    b"1.03 (1.00, 1.07)".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            // Next row directly below at y=650..659 (top is 659 vs rect bottom 660 — must NOT be grazed!)
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(72),
+                    Object::Integer(650),
+                ],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(
+                    b"AST (IU/L)*".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            op("ET", vec![]),
+        ];
+        let (kept, removed) = strip_operations(ops, &[[70.0, 660.0, 205.0, 670.0]]);
+        assert_eq!(removed, 1);
+        let kept_text: Vec<String> = kept
+            .iter()
+            .filter(|o| o.operator == "Tj")
+            .map(|o| operand_text(&o.operands[0]))
+            .collect();
+        assert_eq!(kept_text, vec!["1.03 (1.00, 1.07)", "AST (IU/L)*"]);
     }
 }
