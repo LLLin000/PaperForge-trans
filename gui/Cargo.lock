@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "paperforge-trans"
-version = "0.2.3"
+version = "0.3.1"
 dependencies = [
  "paperforge-sdk",
  "rune",
