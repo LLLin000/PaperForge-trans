@@ -398,13 +398,15 @@ fn normalize_cjk_micro_spaces(text: &str) -> String {
 
 /// Restore Vancouver superscript citation numbers dropped by the translation LLM
 /// (e.g. `。4 在 MRI` -> `。<sup>4</sup>在 MRI`) using exact citation numbers found
-/// inside `<sup>...</sup>` in the unit's English source text.
+/// inside `<sup>...</sup>` or bare Vancouver `.N Capital` citations in the English source.
+/// Explicitly excludes decimal numbers (`3.8 V`, `P = 0.05`) by requiring a non-digit
+/// character before `.`.
 fn restore_dropped_citation_superscripts(source_en: &str, target_zh: &str) -> String {
-    if !source_en.contains("<sup>") && !source_en.contains("<SUP>") {
-        return target_zh.to_string();
-    }
     static SUP_NUM_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)<sup>\s*([0-9][0-9,\-–\s]{0,9})\s*</sup>").unwrap()
+    });
+    static EN_VANCOUVER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[^\d][.!?]([0-9]{1,2}(?:[-–,][0-9]{1,2})?)\s+[A-Z][a-z]").unwrap()
     });
     let mut allowed: HashSet<String> = HashSet::new();
     for cap in SUP_NUM_RE.captures_iter(source_en) {
@@ -419,14 +421,21 @@ fn restore_dropped_citation_superscripts(source_en: &str, target_zh: &str) -> St
             }
         }
     }
+    for cap in EN_VANCOUVER_RE.captures_iter(source_en) {
+        if let Some(m) = cap.get(1) {
+            allowed.insert(m.as_str().trim().to_string());
+        }
+    }
     if allowed.is_empty() {
         return target_zh.to_string();
     }
-    // Match bare citation digit(s) immediately after Chinese/English sentence punctuation
-    // and followed by whitespace or a CJK ideograph (never inside existing tags).
+    // Match bare citation digit(s) immediately after non-decimal sentence punctuation
+    // and followed by whitespace + CJK ideograph or uppercase acronym (never inside decimals).
     static BARE_CITE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"([。！？.])\s*([0-9]{1,2}(?:[-–,][0-9]{1,2})?)(\s*[\u4e00-\u9fff])")
-            .unwrap()
+        regex::Regex::new(
+            r"([^\d][。！？.])\s*([0-9]{1,2}(?:[-–,][0-9]{1,2})?)(\s*(?:[\u4e00-\u9fff]|[A-Z]))",
+        )
+        .unwrap()
     });
     let mut out = String::with_capacity(target_zh.len() + 16);
     let mut last = 0usize;

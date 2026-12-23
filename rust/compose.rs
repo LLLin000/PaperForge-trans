@@ -415,13 +415,24 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                             .fold(f64::NEG_INFINITY, f64::max);
                         let pw = max_x - min_x;
                         let ph = max_y - min_y;
-                        // Thin horizontal hyperlink underline strictly inside an erased text rect.
+                        // Thin horizontal hyperlink underline strictly inside an erased text rect,
+                        // OR thin decorative vertical section-number bar (e.g. Wiley `1 | Intro`)
+                        // strictly inside a short single-line heading erase rect.
                         if ph <= 2.5 && (8.0..=300.0).contains(&pw) {
                             is_stray_underline = rects.iter().any(|r| {
                                 min_x >= r[0] - 2.0
                                     && max_x <= r[2] + 2.0
                                     && min_y >= r[1] - 4.0
                                     && max_y <= r[3] + 2.0
+                            });
+                        } else if pw <= 2.5 && (6.0..=20.0).contains(&ph) {
+                            is_stray_underline = rects.iter().any(|r| {
+                                let rh = (r[3] - r[1]).abs();
+                                rh <= 24.0
+                                    && min_x >= r[0] + 2.0
+                                    && max_x <= r[2] - 2.0
+                                    && min_y >= r[1] - 3.0
+                                    && max_y <= r[3] + 3.0
                             });
                         }
                     }
@@ -573,7 +584,9 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                 // across columns in a table row into an untouched numeric column!).
                 if matched_rect.is_none() {
                     if let Some(prev_r) = run_hit_rect {
-                        let jumped_past_col = bbox_opt.is_some_and(|b| b[0] > prev_r[2] + 8.0);
+                        let prev_is_table_cell = (prev_r[3] - prev_r[1]).abs() <= 14.0;
+                        let jumped_past_col =
+                            prev_is_table_cell && bbox_opt.is_some_and(|b| b[0] > prev_r[2] + 12.0);
                         if jumped_past_col {
                             run_hit_rect = None;
                         } else {
