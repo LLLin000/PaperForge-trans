@@ -37,8 +37,6 @@ enum Commands {
     Translate(Box<TranslateArgs>),
     /// Pure in-memory PDF render from an OCR bundle and translation cache JSON (zero LLM/network calls).
     Render(RenderArgs),
-    /// Build or incrementally update block-level live translation layout IR (`trans-layout.json`).
-    Layout(LayoutArgs),
     /// Inspect bundle layout skeleton inference.
     Inspect(InspectArgs),
     /// Check runtime prerequisites.
@@ -157,49 +155,6 @@ struct RenderArgs {
 }
 
 #[derive(Args, Debug)]
-struct LayoutArgs {
-    /// PaperForge-ocr bundle directory containing `blocks.structured.jsonl`.
-    #[arg(long, short = 'b')]
-    bundle: PathBuf,
-    /// Comma-separated 1-based page numbers to translate (e.g. 1,2,3). Defaults to all pages.
-    #[arg(long)]
-    pages: Option<String>,
-    /// Source language code.
-    #[arg(long = "from", visible_alias = "source-lang", default_value = "en")]
-    source_lang: String,
-    /// Target language code.
-    #[arg(long = "to", visible_alias = "target-lang", default_value = "zh")]
-    target_lang: String,
-    /// Output path for `trans-layout.json` (defaults to `<bundle>/derived/trans-layout.json`).
-    #[arg(long, short = 'o')]
-    out: Option<PathBuf>,
-    /// Config file path (default: standard user config directory).
-    #[arg(long)]
-    config: Option<PathBuf>,
-    /// Override translation API base URL.
-    #[arg(long)]
-    base_url: Option<String>,
-    /// Override translation model name.
-    #[arg(long)]
-    model: Option<String>,
-    /// Override translation API key (prefer config/env).
-    #[arg(long)]
-    api_key: Option<String>,
-    /// Optional glossary JSON path.
-    #[arg(long)]
-    glossary: Option<PathBuf>,
-    /// Deterministic zero-network translation mode for tests and offline previews.
-    #[arg(long)]
-    dry_run: bool,
-    /// Emit machine-readable JSON layout output on stdout.
-    #[arg(long)]
-    json: bool,
-    /// Emit NDJSON block-by-block stream events on stdout.
-    #[arg(long)]
-    stream: bool,
-}
-
-#[derive(Args, Debug)]
 struct InspectArgs {
     bundle: PathBuf,
     #[arg(long)]
@@ -255,7 +210,6 @@ pub fn run_from(args: Vec<String>) -> i32 {
     let result = match cli.command {
         Commands::Translate(args) => cmd_translate(*args),
         Commands::Render(args) => cmd_render(args),
-        Commands::Layout(args) => cmd_layout(args),
         Commands::Inspect(args) => cmd_inspect(args),
         Commands::Doctor(args) => cmd_doctor(args),
         Commands::Setup(args) => cmd_setup(args),
@@ -716,96 +670,6 @@ fn parse_pages_arg(value: &str, flag: &str) -> Result<Vec<u32>, String> {
 
 fn parse_preview_pages(value: &str) -> Result<Vec<u32>, String> {
     parse_pages_arg(value, "--preview-pages")
-}
-
-fn cmd_layout(args: LayoutArgs) -> Result<i32, String> {
-    let pages = match args.pages.as_deref() {
-        Some(raw) => Some(parse_pages_arg(raw, "--pages")?),
-        None => None,
-    };
-    let out_path = args
-        .out
-        .unwrap_or_else(|| crate::live_layout::default_out_path(&args.bundle));
-    let glossary = load_glossary(args.glossary.as_deref())?;
-    let (model, provider): (String, Arc<dyn TranslationProvider>) = if args.dry_run {
-        (
-            crate::live_layout::DRY_RUN_MODEL.to_string(),
-            Arc::new(MockProvider),
-        )
-    } else {
-        let settings = resolve_settings(
-            &ResolveOverrides {
-                base_url: args.base_url.clone(),
-                model: args.model.clone(),
-                api_key: args.api_key.clone(),
-            },
-            args.config.as_deref(),
-        )?;
-        (
-            settings.model.clone(),
-            Arc::new(OpenAICompatProvider::new(
-                settings.api_key,
-                settings.base_url,
-                settings.model,
-                None,
-            )),
-        )
-    };
-    let request = crate::live_layout::LiveLayoutRequest {
-        bundle_dir: args.bundle,
-        pages,
-        source_lang: args.source_lang,
-        target_lang: args.target_lang,
-        model,
-        dry_run: args.dry_run,
-        out_path: out_path.clone(),
-        glossary,
-    };
-    let stream_enabled = args.stream;
-    let (layout, stats) =
-        crate::live_layout::build_live_layout(&request, provider.as_ref(), |block| {
-            if stream_enabled {
-                println!("{}", json!({"event": "block", "block": block}));
-                let _ = std::io::stdout().flush();
-            }
-        })?;
-    if stream_enabled {
-        println!(
-            "{}",
-            json!({
-                "event": "done",
-                "schema_version": layout.schema_version,
-                "doc_id": layout.doc_id,
-                "target_lang": layout.target_lang,
-                "model": layout.model,
-                "page_count": layout.page_count,
-                "translated_pages": layout.translated_pages,
-                "output": out_path,
-                "stats": stats,
-            })
-        );
-        let _ = std::io::stdout().flush();
-    } else if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&layout).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "doc={} pages={} translated_pages={:?} translated={} cached={} preserved={} skipped={} pending={} calls={} out={}",
-            layout.doc_id,
-            layout.page_count,
-            layout.translated_pages,
-            stats.translated,
-            stats.cached,
-            stats.preserved,
-            stats.skipped,
-            stats.pending,
-            stats.provider_calls,
-            out_path.display()
-        );
-    }
-    Ok(0)
 }
 
 fn cmd_translate(args: TranslateArgs) -> Result<i32, String> {

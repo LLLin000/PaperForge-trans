@@ -447,64 +447,6 @@ fn translate_cancel_stdin_propagates_to_ocr_and_exits_130() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn layout_cli_dry_run_stream_and_incremental_cache() {
-    let dir = temp_dir("layout-cli-stream");
-    let derived = dir.join("derived");
-    std::fs::create_dir_all(&derived).unwrap();
-    let jsonl = [
-        r#"{"block_id":"p1_b1","page":1,"reading_order":1,"role":"body_paragraph","bbox":{"space":"page_normalized","x0":0.08,"y0":0.10,"x1":0.48,"y1":0.22},"text":"First page intro."}"#,
-        r#"{"block_id":"p1_fig","page":1,"reading_order":2,"role":"figure","bbox":[0.52,0.10,0.92,0.35],"text":"ROC curve"}"#,
-        r#"{"block_id":"p2_b1","page":2,"reading_order":1,"role":"body_paragraph","bbox":[0.08,0.10,0.92,0.22],"text":"Second page results."}"#,
-    ]
-    .join("\n");
-    std::fs::write(derived.join("blocks.structured.jsonl"), jsonl).unwrap();
-    let out_path = dir.join("trans-layout.json");
-
-    let run1 = Command::new(binary())
-        .args(["layout", "--bundle"])
-        .arg(&dir)
-        .args(["--pages", "1", "--target-lang", "zh", "--out"])
-        .arg(&out_path)
-        .args(["--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(run1.status.success(), "{:?}", run1);
-    let doc1: Value = serde_json::from_slice(&run1.stdout).unwrap();
-    assert_eq!(doc1["schema_version"], 1);
-    assert_eq!(doc1["translated_pages"], serde_json::json!([1]));
-    let b1 = doc1["blocks"].as_array().unwrap();
-    assert_eq!(b1[0]["status"], "translated");
-    assert_eq!(b1[1]["preserve_original_mask"], true);
-    assert_eq!(b1[1]["status"], "preserved");
-    assert_eq!(b1[2]["status"], "pending");
-
-    let run2 = Command::new(binary())
-        .args(["layout", "--bundle"])
-        .arg(&dir)
-        .args(["--pages", "1,2", "--target-lang", "zh", "--out"])
-        .arg(&out_path)
-        .args(["--dry-run", "--stream"])
-        .output()
-        .unwrap();
-    assert!(run2.status.success(), "{:?}", run2);
-    let stdout2 = String::from_utf8_lossy(&run2.stdout);
-    let lines: Vec<Value> = stdout2
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 4);
-    assert_eq!(lines[0]["event"], "block");
-    assert_eq!(lines[0]["block"]["status"], "cached");
-    assert_eq!(lines[1]["block"]["preserve_original_mask"], true);
-    assert_eq!(lines[2]["block"]["status"], "translated");
-    assert_eq!(lines[3]["event"], "done");
-    assert_eq!(lines[3]["stats"]["cached"], 1);
-    assert_eq!(lines[3]["stats"]["translated"], 1);
-    assert_eq!(lines[3]["stats"]["preserved"], 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn write_minimal_bundle(dir: &std::path::Path) {
     let derived = dir.join("derived");
     std::fs::create_dir_all(&derived).unwrap();
