@@ -73,19 +73,30 @@ def build_layout(bundle: LoadedBundle) -> LayoutSkeleton:
     for block in bundle.blocks:
         all_by_page.setdefault(block.page, []).append(block)
 
+    def is_rule_barrier(b: Block) -> bool:
+        return (not is_translatable(b)) or b.role == "footnote"
+
     def slot_rect(group: list[Block], page_h: float, *, margin: float) -> Rect:
         base = Rect.from_union([b.rect for b in group])
         group_ids = {b.block_id for b in group}
-        blockers = [
-            b.rect.y0
-            for b in all_by_page.get(group[0].page, [])
-            if b.block_id not in group_ids
-            and b.rect.horizontal_overlap(base) > 1.0
-            and b.rect.y0 > base.y0 + 1.0
-            and b.rect.y1 > base.y0 + 1.0
-        ]
-        next_y = min(blockers) if blockers else page_h * 0.93
-        return Rect(base.x0, base.y0, base.x1, max(base.y1, next_y - margin))
+        next_block: tuple[float, bool] | None = None
+        for b in all_by_page.get(group[0].page, []):
+            if (
+                b.block_id not in group_ids
+                and b.rect.horizontal_overlap(base) > 1.0
+                and b.rect.y0 > base.y0 + 1.0
+                and b.rect.y1 > base.y0 + 1.0
+            ):
+                if next_block is None or b.rect.y0 < next_block[0]:
+                    next_block = (b.rect.y0, is_rule_barrier(b))
+        if next_block is None:
+            max_bottom = max(base.y1, min(base.y1 + 2.0, page_h * 0.93))
+        elif not next_block[1]:
+            max_bottom = max(base.y1, next_block[0] - margin)
+        else:
+            safe_pad = max(0.0, min(2.0, next_block[0] - base.y1 - 10.0))
+            max_bottom = base.y1 + safe_pad
+        return Rect(base.x0, base.y0, base.x1, max_bottom)
 
     frames: list[Frame] = []
     for group in grouped:

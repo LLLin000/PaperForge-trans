@@ -1129,6 +1129,159 @@ fn split_token(
     }
 }
 
+/// Good-Rag inspired whole-paragraph balanced line breaker (Knuth-Plass DP).
+/// Eliminates ugly 1–3 char widow/runt last lines (e.g. "伤。", "险。") and
+/// smooths jagged right edges without EVER adding extra lines beyond greedy.
+fn balance_paragraph_lines(
+    tokens: &[Token],
+    greedy_lines: Vec<String>,
+    max_width: f64,
+    first_indent: f64,
+    font_size: f64,
+    measurer: &mut Measurer,
+    style: &str,
+) -> Vec<String> {
+    let target_line_count = greedy_lines.len();
+    if target_line_count < 2 || tokens.len() < 4 || tokens.len() > 360 {
+        return greedy_lines;
+    }
+    // Check whether the paragraph actually has a short widow/runt or uneven rag
+    // worth balancing (fast-path skip when greedy already ends cleanly >= 45%).
+    let last_w = measurer.width(greedy_lines.last().unwrap(), font_size, style);
+    let last_ratio = last_w / max_width.max(1.0);
+    let last_chars = strip_rich_tags(greedy_lines.last().unwrap())
+        .trim()
+        .chars()
+        .count();
+    let has_widow = last_ratio < 0.32 || last_chars <= 4;
+    let has_uneven_rag = greedy_lines[..target_line_count - 1].iter().any(|ln| {
+        let w = measurer.width(ln, font_size, style);
+        w < max_width * 0.84
+    });
+    if !has_widow && !has_uneven_rag {
+        return greedy_lines;
+    }
+
+    // Pre-verify every single token fits on a line (if any token had to be
+    // char-split, keep greedy to preserve exact split_token rich-tag behavior).
+    let space_w = measurer.width(" ", font_size, style);
+    let mut tok_widths: Vec<f64> = Vec::with_capacity(tokens.len());
+    for (idx, tok) in tokens.iter().enumerate() {
+        let w = measurer.width(&tok.text, font_size, style);
+        let limit = max_width - if idx == 0 { first_indent } else { 0.0 };
+        if w > limit {
+            return greedy_lines;
+        }
+        tok_widths.push(w);
+    }
+
+    // Prefix sums for O(1) approximate line width, verified by exact measurer
+    // only on candidate edges near the measure limit.
+    let n = tokens.len();
+    let mut dp = vec![f64::INFINITY; n + 1];
+    let mut line_cnt = vec![usize::MAX; n + 1];
+    let mut prev = vec![0usize; n + 1];
+    dp[0] = 0.0;
+    line_cnt[0] = 0;
+
+    let break_bonus = |tok_text: &str| -> f64 {
+        let plain = strip_rich_tags(tok_text);
+        let Some(last) = plain.trim_end().chars().last() else {
+            return 0.0;
+        };
+        if matches!(last, '。' | '！' | '？' | '.' | '!' | '?') {
+            -120.0
+        } else if matches!(last, '，' | '、' | '；' | '：' | ',' | ';' | ':') {
+            -45.0
+        } else {
+            0.0
+        }
+    };
+
+    for i in 0..n {
+        if !dp[i].is_finite() || line_cnt[i] >= target_line_count {
+            continue;
+        }
+        let is_first_line = i == 0;
+        let limit = max_width - if is_first_line { first_indent } else { 0.0 };
+        let mut approx_w = 0.0;
+        let mut line_buf = String::new();
+        for j in i..n {
+            let need_sp = j > i && tokens[j].space_before;
+            approx_w += tok_widths[j] + if need_sp { space_w } else { 0.0 };
+            if approx_w > limit * 1.06 {
+                break;
+            }
+            if need_sp {
+                line_buf.push(' ');
+            }
+            line_buf.push_str(&tokens[j].text);
+            // Only measure exact width when approaching limit or finalizing line
+            let exact_w = if approx_w > limit * 0.85 || j + 1 == n {
+                measurer.width(&line_buf, font_size, style)
+            } else {
+                approx_w
+            };
+            if exact_w > limit {
+                break;
+            }
+            let next_lines = line_cnt[i] + 1;
+            if next_lines > target_line_count {
+                break;
+            }
+            let fill = (exact_w / limit.max(1.0)).clamp(0.0, 1.0);
+            let is_last = j + 1 == n;
+            let cost = if is_last {
+                // Good-Rag widow/runt punishment: strongly dislike < 28% last line
+                // and effectively forbid 1–3 char lonely widows when avoidable.
+                let plain_len = strip_rich_tags(&line_buf).trim().chars().count();
+                let mut c = 0.0;
+                if plain_len <= 3 {
+                    c += 25000.0;
+                } else if fill < 0.28 {
+                    let deficit = (0.28 - fill) * 100.0;
+                    c += 1500.0 + deficit * deficit * 4.0;
+                }
+                c
+            } else {
+                let short_pct = ((1.0 - fill) * 100.0).max(0.0);
+                // Smooth cubic raggedness penalty (Good-Rag shortPower = 3)
+                short_pct * short_pct * short_pct * 0.4 + break_bonus(&tokens[j].text)
+            };
+            let cand = dp[i] + cost;
+            if cand < dp[j + 1] {
+                dp[j + 1] = cand;
+                line_cnt[j + 1] = next_lines;
+                prev[j + 1] = i;
+            }
+        }
+    }
+
+    if !dp[n].is_finite() || line_cnt[n] > target_line_count {
+        return greedy_lines;
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(line_cnt[n]);
+    let mut cur = n;
+    while cur > 0 {
+        let p = prev[cur];
+        ranges.push((p, cur));
+        cur = p;
+    }
+    ranges.reverse();
+    let mut out = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let mut s = String::new();
+        for (k, tok) in tokens[start..end].iter().enumerate() {
+            if k > 0 && tok.space_before {
+                s.push(' ');
+            }
+            s.push_str(&tok.text);
+        }
+        out.push(s.trim_end().to_string());
+    }
+    out
+}
+
 fn wrap_text(
     text: &str,
     max_width: f64,
@@ -1151,9 +1304,16 @@ fn wrap_text(
             continue;
         }
         let tokens = tokenize(hard_line);
+        let para_first_indent = if lines.is_empty() { first_indent } else { 0.0 };
+        let mut greedy: Vec<String> = Vec::new();
         let mut cur = String::new();
         for tok in &tokens {
-            let limit = max_width - if lines.is_empty() { first_indent } else { 0.0 };
+            let limit = max_width
+                - if greedy.is_empty() {
+                    para_first_indent
+                } else {
+                    0.0
+                };
             let prefix = if tok.space_before && !cur.is_empty() {
                 " "
             } else {
@@ -1165,21 +1325,36 @@ fn wrap_text(
                 continue;
             }
             if !cur.is_empty() {
-                lines.push(cur.trim_end().to_string());
+                greedy.push(cur.trim_end().to_string());
             }
-            let limit = max_width - if lines.is_empty() { first_indent } else { 0.0 };
+            let limit = max_width
+                - if greedy.is_empty() {
+                    para_first_indent
+                } else {
+                    0.0
+                };
             if measurer.width(&tok.text, font_size, style) <= limit {
                 cur = tok.text.clone();
             } else {
                 let pieces = split_token(&tok.text, limit, font_size, measurer, style);
                 let n = pieces.len();
-                lines.extend(pieces[..n - 1].iter().cloned());
+                greedy.extend(pieces[..n - 1].iter().cloned());
                 cur = pieces.into_iter().last().unwrap_or_default();
             }
         }
         if !cur.is_empty() {
-            lines.push(cur.trim_end().to_string());
+            greedy.push(cur.trim_end().to_string());
         }
+        let balanced = balance_paragraph_lines(
+            &tokens,
+            greedy,
+            max_width,
+            para_first_indent,
+            font_size,
+            measurer,
+            style,
+        );
+        lines.extend(balanced);
     }
     lines
 }

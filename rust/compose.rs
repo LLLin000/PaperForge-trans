@@ -188,7 +188,10 @@ fn operand_text(obj: &Object) -> String {
 }
 
 /// Best-effort decode for width estimation only (never emitted).
-/// ponytail: 2-byte CID strings count as 2 chars; BBox pad absorbs the error.
+/// Handles UTF-16BE BOM and 2-byte Identity-H CIDFont hex/binary strings
+/// (`\x00\x34\x00\x35...`) so CID glyph runs are counted as `N/2` glyphs rather
+/// than `N` ASCII characters (preventing 2x advance drift that leaves stray
+/// Latin fragments unerased in the middle of CID-encoded lines).
 fn decode_pdf_bytes(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let units: Vec<u16> = bytes[2..]
@@ -198,6 +201,26 @@ fn decode_pdf_bytes(bytes: &[u8]) -> String {
             .map(|&c| u16::from_be_bytes(c))
             .collect();
         return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        let chunks = bytes.as_chunks::<2>().0;
+        let pairs = chunks.len();
+        let zero_hi = chunks.iter().filter(|c| c[0] == 0).count();
+        // 2-byte CIDFont (Identity-H) Latin/symbol glyph IDs have high byte 0x00.
+        if zero_hi * 5 >= pairs * 2 {
+            let mut out = String::with_capacity(pairs);
+            for chunk in chunks {
+                let code = u16::from_be_bytes([chunk[0], chunk[1]]);
+                if code == 0x0020 || code == 0x0003 {
+                    out.push(' ');
+                } else if (0x0021..=0x007E).contains(&code) {
+                    out.push(code as u8 as char);
+                } else {
+                    out.push('a');
+                }
+            }
+            return out;
+        }
     }
     bytes.iter().map(|b| *b as char).collect()
 }
@@ -292,11 +315,12 @@ fn text_bbox(
     Some([x0, y0, x1, y1])
 }
 
-fn bbox_hits(bbox: [f64; 4], rects: &[[f64; 4]]) -> bool {
+fn find_hit_rect(bbox: [f64; 4], rects: &[[f64; 4]]) -> Option<[f64; 4]> {
     let (x0, y0, x1, y1) = (bbox[0] - 1.0, bbox[1] - 1.0, bbox[2] + 1.0, bbox[3] + 1.0);
     rects
         .iter()
-        .any(|r| x1 > r[0] && x0 < r[2] && y1 > r[1] && y0 < r[3])
+        .copied()
+        .find(|r| x1 > r[0] && x0 < r[2] && y1 > r[1] && y0 < r[3])
 }
 
 fn operands6(operands: &[Object]) -> Option<[f64; 6]> {
@@ -337,6 +361,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
     };
     let mut state_stack: Vec<GState> = Vec::new();
     let mut in_text = false;
+    let mut run_hit_rect: Option<[f64; 4]> = None;
     let mut removed = 0usize;
     let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
 
@@ -356,6 +381,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
             }
             "BT" => {
                 in_text = true;
+                run_hit_rect = None;
                 state.tm = IDENTITY;
                 state.tlm = IDENTITY;
                 out.push(op);
@@ -363,6 +389,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
             }
             "ET" => {
                 in_text = false;
+                run_hit_rect = None;
                 out.push(op);
                 continue;
             }
@@ -384,6 +411,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                     state.tm = m;
                     state.tlm = m;
                 }
+                run_hit_rect = None;
                 out.push(op);
             }
             "Td" | "TD" => {
@@ -398,11 +426,13 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                         state.leading = -ty;
                     }
                 }
+                run_hit_rect = None;
                 out.push(op);
             }
             "T*" => {
                 state.tlm = mat_mul(state.tlm, mat_translate(0.0, -state.leading));
                 state.tm = state.tlm;
+                run_hit_rect = None;
                 out.push(op);
             }
             "TL" => {
@@ -443,6 +473,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                     }
                     state.tlm = mat_mul(state.tlm, mat_translate(0.0, -state.leading));
                     state.tm = state.tlm;
+                    run_hit_rect = None;
                 }
                 let (text, kern_pts) = show_operand_text_and_kern(
                     &op.operands,
@@ -450,7 +481,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                     state.font_size,
                     state.h_scale,
                 );
-                let hit = text_bbox(
+                let bbox_opt = text_bbox(
                     &text,
                     kern_pts,
                     state.tm,
@@ -458,10 +489,27 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                     state.font_size,
                     state.h_scale,
                     state.rise,
-                )
-                .map(|b| bbox_hits(b, rects))
-                .unwrap_or(false);
-                if hit {
+                );
+                let mut matched_rect = bbox_opt.and_then(|b| find_hit_rect(b, rects));
+                // Guard against cumulative advance overestimate on subset/CID
+                // fonts with multiple consecutive Tj calls after a single Td:
+                // if this Td run already hit an erase rect `r` and the drift-free
+                // `tlm` anchor lies inside `r`, keep erasing the rest of that run.
+                if matched_rect.is_none() {
+                    if let Some(prev_r) = run_hit_rect {
+                        let m_tlm = mat_mul(state.ctm, state.tlm);
+                        let (ax, ay) = apply_mat(m_tlm, 0.0, state.rise);
+                        if ax >= prev_r[0] - 2.0
+                            && ax <= prev_r[2] + 2.0
+                            && ay + state.font_size >= prev_r[1] - 2.0
+                            && ay <= prev_r[3] + 2.0
+                        {
+                            matched_rect = Some(prev_r);
+                        }
+                    }
+                }
+                if let Some(r) = matched_rect {
+                    run_hit_rect = Some(r);
                     removed += 1;
                     match operator {
                         "'" => out.push(Operation::new("T*", vec![])),

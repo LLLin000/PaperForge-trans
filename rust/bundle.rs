@@ -90,6 +90,12 @@ fn re_sup_elem() -> &'static regex::Regex {
         LazyLock::new(|| regex::Regex::new(r"(?is)<sup[^>]*>.*?</sup>").unwrap());
     &RE
 }
+fn re_md_phd_author() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b(?:MD|PhD|M\.D\.|Ph\.D\.|MPH|MS|MSc|DO|MBBS|DDS|PharmD)\b").unwrap()
+    });
+    &RE
+}
 fn re_author_split() -> &'static regex::Regex {
     static RE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r",|&|\band\b").unwrap());
@@ -237,6 +243,13 @@ fn looks_like_author_or_affiliation(text: &str) -> bool {
                 return true;
             }
         }
+    }
+    // Clinical journal author lines (`Eun Sun Choi, MD 1 • Boyeon Koo, MD 1,2 • ...`)
+    if !re_sentence_sep().is_match(&plain)
+        && re_md_phd_author().find_iter(&plain).count() >= 2
+        && (plain.contains('•') || plain.contains('·') || sup_count >= 2)
+    {
+        return true;
     }
     false
 }
@@ -409,11 +422,22 @@ fn join_spans(
             .sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
         let mut parts = String::new();
         let mut prev_x1: Option<f64> = None;
-        let em = group.size.max(1.0);
+        // Use character-weighted median size so a leading drop-cap (e.g. 28pt 'S'
+        // in Radiology/Nature/JAMA) never inflates `em` and turns the entire first
+        // line of normal 9pt prose into `<sup>...</sup>`.
+        let line_size_weights: Vec<(f64, i64)> = group
+            .items
+            .iter()
+            .filter(|e| e.size > 0.0)
+            .map(|e| (e.size, char_len(e.text.trim()).max(1) as i64))
+            .collect();
+        let em = weighted_median_size(&line_size_weights)
+            .unwrap_or(group.size)
+            .max(1.0);
         let main_cys: Vec<f64> = group
             .items
             .iter()
-            .filter(|e| e.size >= 0.75 * em)
+            .filter(|e| e.size >= 0.75 * em && e.size <= 1.35 * em)
             .map(|e| e.cy)
             .collect();
         let main_cy = if main_cys.is_empty() {
@@ -426,7 +450,7 @@ fn join_spans(
         for entry in &group.items {
             let text = &entry.text;
             let mut small_kind: Option<&'static str> = None;
-            if em >= 4.0 && entry.size <= 0.8 * em {
+            if em >= 4.0 && entry.size <= 0.8 * em && char_len(text.trim()) <= 24 {
                 if entry.cy <= main_cy - 0.08 * em {
                     small_kind = Some("sup");
                 } else if entry.cy >= main_cy + 0.10 * em {
@@ -1597,20 +1621,43 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         .collect();
     let body_median = median(body_sizes).unwrap_or(10.0);
     for block in &mut blocks {
-        let stripped_len = char_len(block.text.trim());
+        let trimmed = block.text.trim();
+        let stripped_len = char_len(trimmed);
+        let line_count = trimmed.lines().count();
         if block.page <= 2
             && block.role == "frontmatter_noise"
             && (5..=300).contains(&stripped_len)
-            && !block.text.trim().contains('\n')
+            && line_count <= 4
             && !block.text.contains('@')
             && !block.text.to_lowercase().contains("http")
             && block.font_size >= 12.0f64.max(1.35 * body_median)
             && (block.page == 1 || stripped_len >= 20)
         {
+            if trimmed.contains('\n') {
+                block.text = trimmed
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
             block.role = "paper_title".to_string();
             warnings.push(format!(
                 "block {}: promoted frontmatter_noise to paper_title (font {:.1}pt vs body {:.1}pt)",
                 block.block_id, block.font_size, body_median
+            ));
+        }
+        // Protect frontmatter author lines that OCR already tagged as body_paragraph
+        // (e.g. Radiology `Eun Sun Choi, MD • Boyeon Koo, MD ...`).
+        if block.page == 1
+            && block.role == "body_paragraph"
+            && block.zone.eq_ignore_ascii_case("FRONTMATTER")
+            && looks_like_author_or_affiliation(&block.text)
+        {
+            block.role = "frontmatter_noise".to_string();
+            warnings.push(format!(
+                "block {}: demoted frontmatter author line to frontmatter_noise",
+                block.block_id
             ));
         }
     }

@@ -129,6 +129,13 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
             .push(block.clone());
     }
 
+    fn is_rule_barrier(block: &Block) -> bool {
+        // Non-translatable chrome/footer/figure/table blocks and footnotes
+        // frequently have publisher-drawn vector horizontal rules sitting in
+        // the whitespace directly above `block.rect.y0`.
+        !crate::models::is_translatable(block) || block.role == "footnote"
+    }
+
     fn slot_rect(
         group: &[Block],
         page_h: f64,
@@ -137,7 +144,7 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     ) -> Rect {
         let base = Rect::from_union(&group.iter().map(|b| b.rect).collect::<Vec<_>>());
         let group_ids: HashSet<&str> = group.iter().map(|b| b.block_id.as_str()).collect();
-        let mut next_y: Option<f64> = None;
+        let mut next_block: Option<(f64, bool)> = None;
         if let Some(blocks) = all_by_page.get(&group[0].page) {
             for b in blocks {
                 if !group_ids.contains(b.block_id.as_str())
@@ -145,12 +152,31 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
                     && b.rect.y0 > base.y0 + 1.0
                     && b.rect.y1 > base.y0 + 1.0
                 {
-                    next_y = Some(next_y.map(|n: f64| n.min(b.rect.y0)).unwrap_or(b.rect.y0));
+                    let barrier = is_rule_barrier(b);
+                    let replace = match next_block {
+                        None => true,
+                        Some((ny, _)) => b.rect.y0 < ny,
+                    };
+                    if replace {
+                        next_block = Some((b.rect.y0, barrier));
+                    }
                 }
             }
         }
-        let next_y = next_y.unwrap_or(page_h * 0.93);
-        Rect::new(base.x0, base.y0, base.x1, base.y1.max(next_y - margin))
+        let max_bottom = match next_block {
+            // Next block is another translatable prose/heading/abstract block:
+            // safe to stretch across the inter-paragraph gap.
+            Some((ny, false)) => base.y1.max(ny - margin),
+            // Next block is a rule-bearing barrier (footnote, footer, copyright,
+            // figure, table, unknown chrome) OR there is no block below.
+            // Never stretch across the vector rule gap below `base.y1`.
+            Some((ny, true)) => {
+                let safe_pad = (ny - base.y1 - 10.0).clamp(0.0, 2.0);
+                base.y1 + safe_pad
+            }
+            None => (base.y1 + 2.0).min(page_h * 0.93).max(base.y1),
+        };
+        Rect::new(base.x0, base.y0, base.x1, max_bottom)
     }
 
     let mut frames: Vec<Frame> = Vec::new();

@@ -79,6 +79,12 @@ def _looks_like_author_or_affiliation(text: str) -> bool:
             ]
             if len(sup_parts) >= 3 and all(len(part) <= 45 for part in sup_parts):
                 return True
+    if not re.search(r"[.!?。！？]\s", plain):
+        md_hits = len(
+            re.findall(r"\b(?:MD|PhD|M\.D\.|Ph\.D\.|MPH|MS|MSc|DO|MBBS|DDS|PharmD)\b", plain)
+        )
+        if md_hits >= 2 and ("•" in plain or "·" in plain or sup_count >= 2):
+            return True
     return False
 
 
@@ -188,8 +194,15 @@ def _join_spans(
         items = sorted(group["items"], key=lambda e: e["x0"])
         parts = ""
         prev_x1: float | None = None
-        em = max(1.0, float(group["size"]))
-        main_cys = [e["cy"] for e in items if e["size"] >= 0.75 * em]
+        line_weights = [
+            (float(e["size"]), max(1, len(str(e["text"]).strip())))
+            for e in items
+            if float(e["size"]) > 0
+        ]
+        em = max(1.0, float(_weighted_median_size(line_weights) or group["size"]))
+        main_cys = [
+            e["cy"] for e in items if 0.75 * em <= e["size"] <= 1.35 * em
+        ]
         main_cy = sum(main_cys) / len(main_cys) if main_cys else float(group["anchor"])
         pending_kind: str | None = None
         pending_text = ""
@@ -209,7 +222,7 @@ def _join_spans(
         for entry in items:
             text = entry["text"]
             small_kind: str | None = None
-            if em >= 4.0 and entry["size"] <= 0.8 * em:
+            if em >= 4.0 and entry["size"] <= 0.8 * em and len(text.strip()) <= 24:
                 if entry["cy"] <= main_cy - 0.08 * em:
                     small_kind = "sup"
                 elif entry["cy"] >= main_cy + 0.10 * em:
@@ -845,20 +858,35 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
     body_sizes = [b.font_size for b in blocks if b.role in BODY_ROLES and b.font_size > 0]
     body_median = statistics.median(body_sizes) if body_sizes else 10.0
     for block in blocks:
+        trimmed = block.text.strip()
         if (
             block.page <= 2
             and block.role == "frontmatter_noise"
-            and 5 <= len(block.text.strip()) <= 300
-            and "\n" not in block.text.strip()
+            and 5 <= len(trimmed) <= 300
+            and len(trimmed.splitlines()) <= 4
             and "@" not in block.text
             and "http" not in block.text.lower()
             and block.font_size >= max(12.0, 1.35 * body_median)
-            and (block.page == 1 or len(block.text.strip()) >= 20)
+            and (block.page == 1 or len(trimmed) >= 20)
         ):
+            if "\n" in trimmed:
+                block.text = " ".join(
+                    line.strip() for line in trimmed.splitlines() if line.strip()
+                )
             block.role = "paper_title"
             warnings.append(
                 f"block {block.block_id}: promoted frontmatter_noise to paper_title "
                 f"(font {block.font_size:.1f}pt vs body {body_median:.1f}pt)"
+            )
+        if (
+            block.page == 1
+            and block.role == "body_paragraph"
+            and block.zone.upper() == "FRONTMATTER"
+            and _looks_like_author_or_affiliation(block.text)
+        ):
+            block.role = "frontmatter_noise"
+            warnings.append(
+                f"block {block.block_id}: demoted frontmatter author line to frontmatter_noise"
             )
 
     # On a page with a recognized title, long body-like blocks above the title
