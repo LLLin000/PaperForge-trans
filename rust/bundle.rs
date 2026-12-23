@@ -85,6 +85,11 @@ fn re_sentence_sep() -> &'static regex::Regex {
         LazyLock::new(|| regex::Regex::new(r"[.!?。！？]\s").unwrap());
     &RE
 }
+fn re_sup_elem() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?is)<sup[^>]*>.*?</sup>").unwrap());
+    &RE
+}
 fn re_author_split() -> &'static regex::Regex {
     static RE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r",|&|\band\b").unwrap());
@@ -219,8 +224,30 @@ fn looks_like_author_or_affiliation(text: &str) -> bool {
         if names.len() >= 2 && names.iter().all(|n| char_len(n) <= 60) {
             return true;
         }
+        // Wiley / Nature / Cell author lines often separate authors only by
+        // affiliation superscripts (`Lipeng Wang<sup>1</sup> Shuai Lu<sup>2,3</sup> ...`)
+        // without commas.
+        if sup_count >= 3 {
+            let sup_parts: Vec<&str> = re_sup_elem()
+                .split(text)
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .collect();
+            if sup_parts.len() >= 3 && sup_parts.iter().all(|p| char_len(p) <= 45) {
+                return true;
+            }
+        }
     }
     false
+}
+
+fn norm_alnum_lower(text: &str) -> String {
+    let plain = re_sup_sub_tags().replace_all(text, "");
+    plain
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 fn weighted_median_size(items: &[(f64, i64)]) -> Option<f64> {
@@ -682,12 +709,51 @@ fn median_span_size(row: Option<&Value>) -> Option<f64> {
     median(sizes)
 }
 
-fn normalize_block_id(value: Option<&Value>) -> String {
+/// Parse a potentially page-qualified block id (`"p3:12"` -> `(Some(3), "12")`,
+/// `"12"` -> `(None, "12")`). Preserves the page qualifier instead of dropping
+/// it, preventing cross-page collisions when OCR assigns page-local ids `"1".."N"`.
+fn parse_qualified_block_id(value: Option<&Value>) -> (Option<u32>, String) {
     let text = py_str(value);
-    match text.rsplit_once(':') {
-        Some((_, tail)) => tail.to_string(),
-        None => text,
+    if let Some((prefix, tail)) = text.rsplit_once(':') {
+        let p_trim = prefix.trim();
+        if let Some(rest) = p_trim
+            .strip_prefix('p')
+            .or_else(|| p_trim.strip_prefix('P'))
+        {
+            if let Ok(pg) = rest.parse::<u32>() {
+                if pg > 0 && !tail.is_empty() {
+                    return (Some(pg), tail.to_string());
+                }
+            }
+        }
+        return (None, tail.to_string());
     }
+    (None, text)
+}
+
+fn qualify_block_id(page: u32, raw_id: &str, force_qualify: bool) -> String {
+    if !force_qualify || page == 0 {
+        return raw_id.to_string();
+    }
+    let prefix = format!("p{page}:");
+    if raw_id.starts_with(&prefix) {
+        raw_id.to_string()
+    } else {
+        format!("{prefix}{raw_id}")
+    }
+}
+
+fn lookup_page_map<'a, T>(
+    map: &'a HashMap<(u32, String), T>,
+    page: u32,
+    raw_id: &str,
+) -> Option<&'a T> {
+    map.get(&(page, raw_id.to_string()))
+        .or_else(|| map.get(&(0, raw_id.to_string())))
+}
+
+fn contains_page_set(set: &BTreeSet<(u32, String)>, page: u32, raw_id: &str) -> bool {
+    set.contains(&(page, raw_id.to_string())) || set.contains(&(0, raw_id.to_string()))
 }
 
 fn caption_label(kind: &str, item: &Value) -> String {
@@ -718,11 +784,15 @@ fn caption_label(kind: &str, item: &Value) -> String {
     String::new()
 }
 
+type PageBlockKey = (u32, String);
+type FloatAssetEntry = (PageBlockKey, (String, i64, String));
+type StructureMeta = (HashMap<PageBlockKey, i64>, HashMap<PageBlockKey, String>);
+
 struct FloatMeta {
-    assets: Vec<(String, (String, i64, String))>, // insertion order, setdefault
-    caption_owners: HashMap<String, String>,
-    inner_ids: BTreeSet<String>,
-    caption_labels: HashMap<String, String>,
+    assets: Vec<FloatAssetEntry>, // insertion order, setdefault
+    caption_owners: HashMap<PageBlockKey, String>,
+    inner_ids: BTreeSet<PageBlockKey>,
+    caption_labels: HashMap<PageBlockKey, String>,
 }
 
 fn float_metadata(root: &Path, resolved: &Value, warnings: &mut Vec<String>) -> FloatMeta {
@@ -749,6 +819,7 @@ fn float_metadata(root: &Path, resolved: &Value, warnings: &mut Vec<String>) -> 
             },
             0,
         );
+        let item_page = page.max(0) as u32;
         let label_raw = or_chain(&[get(item, "caption_text"), get(item, "caption")])
             .map(|v| py_str(Some(v)))
             .unwrap_or_default();
@@ -768,28 +839,33 @@ fn float_metadata(root: &Path, resolved: &Value, warnings: &mut Vec<String>) -> 
             }
         }
         for bid in &assets {
-            let bid = py_str(Some(bid));
-            if !meta.assets.iter().any(|(k, _)| *k == bid) {
+            let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+            let key = (pg_opt.unwrap_or(item_page), bare);
+            if !meta.assets.iter().any(|(k, _)| *k == key) {
                 meta.assets
-                    .push((bid, (kind.to_string(), page, label.clone())));
+                    .push((key, (kind.to_string(), page, label.clone())));
             }
         }
         for bid in &captions {
-            let bid = py_str(Some(bid));
+            let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+            let key = (pg_opt.unwrap_or(item_page), bare);
             if !ident.is_empty() {
                 meta.caption_owners
-                    .entry(bid.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| ident.clone());
             }
             if !clabel.is_empty() {
                 meta.caption_labels
-                    .entry(bid)
+                    .entry(key)
                     .or_insert_with(|| clabel.clone());
             }
         }
         if let Some(inner) = get(item, "inner_text_block_ids").and_then(|v| v.as_array()) {
             for bid in inner {
-                meta.inner_ids.insert(py_str(Some(bid)));
+                let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+                if !bare.is_empty() {
+                    meta.inner_ids.insert((pg_opt.unwrap_or(item_page), bare));
+                }
             }
         }
     }
@@ -821,19 +897,16 @@ fn float_metadata(root: &Path, resolved: &Value, warnings: &mut Vec<String>) -> 
     meta
 }
 
-fn structure_metadata(
-    root: &Path,
-    warnings: &mut Vec<String>,
-) -> (HashMap<String, i64>, HashMap<String, String>) {
+fn structure_metadata(root: &Path, warnings: &mut Vec<String>) -> StructureMeta {
     let data = read_json_loose(&root.join("exports").join("structure-tree.json"), warnings);
-    let mut levels: HashMap<String, i64> = HashMap::new();
-    let mut contexts: HashMap<String, String> = HashMap::new();
+    let mut levels: HashMap<(u32, String), i64> = HashMap::new();
+    let mut contexts: HashMap<(u32, String), String> = HashMap::new();
 
     fn walk(
         nodes: Option<&Value>,
         parent_path: &[String],
-        levels: &mut HashMap<String, i64>,
-        contexts: &mut HashMap<String, String>,
+        levels: &mut HashMap<(u32, String), i64>,
+        contexts: &mut HashMap<(u32, String), String>,
     ) {
         let Some(nodes) = nodes.and_then(|v| v.as_array()) else {
             return;
@@ -843,31 +916,35 @@ fn structure_metadata(
                 continue;
             }
             let title = py_str(get(node, "title")).trim().to_string();
-            let heading_bid = normalize_block_id(get(node, "block_id"));
+            let node_page = to_int(get(node, "page")).unwrap_or(0).max(0) as u32;
+            let (h_pg, h_bare) = parse_qualified_block_id(get(node, "block_id"));
+            let heading_key = (h_pg.unwrap_or(node_page), h_bare);
             let mut current_path: Vec<String> = parent_path.to_vec();
             if !title.is_empty() {
                 current_path.push(title);
             }
-            if !heading_bid.is_empty() {
+            if !heading_key.1.is_empty() {
                 if let Some(level) = to_int(get(node, "level")) {
                     if level > 0 {
-                        levels.entry(heading_bid.clone()).or_insert(level);
+                        levels.entry(heading_key.clone()).or_insert(level);
                     }
                 }
                 contexts
-                    .entry(heading_bid.clone())
+                    .entry(heading_key.clone())
                     .or_insert_with(|| parent_path.join(" > "));
             }
             let children = get(node, "children");
-            let mut child_ids: BTreeSet<String> = BTreeSet::new();
+            let mut child_ids: BTreeSet<(u32, String)> = BTreeSet::new();
             if let Some(kids) = children.and_then(|v| v.as_array()) {
                 for child in kids {
                     if child.is_object() {
+                        let c_page = to_int(get(child, "page")).unwrap_or(0).max(0) as u32;
                         if let Some(bids) =
                             get(child, "subtree_block_ids").and_then(|v| v.as_array())
                         {
                             for bid in bids {
-                                child_ids.insert(normalize_block_id(Some(bid)));
+                                let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+                                child_ids.insert((pg_opt.unwrap_or(c_page), bare));
                             }
                         }
                     }
@@ -875,23 +952,25 @@ fn structure_metadata(
             }
             if let Some(bids) = get(node, "subtree_block_ids").and_then(|v| v.as_array()) {
                 for bid in bids {
-                    let norm = normalize_block_id(Some(bid));
-                    if norm.is_empty() || norm == heading_bid || child_ids.contains(&norm) {
+                    let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+                    let key = (pg_opt.unwrap_or(node_page), bare);
+                    if key.1.is_empty() || key == heading_key || child_ids.contains(&key) {
                         continue;
                     }
                     if !current_path.is_empty() {
                         contexts
-                            .entry(norm)
+                            .entry(key)
                             .or_insert_with(|| current_path.join(" > "));
                     }
                 }
             }
             if let Some(bids) = get(node, "own_block_ids").and_then(|v| v.as_array()) {
                 for bid in bids {
-                    let norm = normalize_block_id(Some(bid));
-                    if !norm.is_empty() && norm != heading_bid && !current_path.is_empty() {
+                    let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+                    let key = (pg_opt.unwrap_or(node_page), bare);
+                    if !key.1.is_empty() && key != heading_key && !current_path.is_empty() {
                         contexts
-                            .entry(norm)
+                            .entry(key)
                             .or_insert_with(|| current_path.join(" > "));
                     }
                 }
@@ -949,12 +1028,23 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             }
         }
     }
-    let mut structured_by_id: HashMap<String, Value> = HashMap::new();
+    let mut structured_by_page_id: HashMap<(u32, String), Value> = HashMap::new();
+    let mut structured_by_id_fallback: HashMap<String, Value> = HashMap::new();
     for row in &structured_rows {
         if let Some(bid) = get(row, "block_id") {
-            structured_by_id
-                .entry(py_str(Some(bid)))
-                .or_insert_with(|| row.clone());
+            let (pg_opt, bare) = parse_qualified_block_id(Some(bid));
+            let row_page = pg_opt
+                .or_else(|| to_int(get(row, "page")).map(|p| p.max(0) as u32))
+                .or_else(|| to_int(get(row, "page_no")).map(|p| p.max(0) as u32))
+                .unwrap_or(0);
+            if !bare.is_empty() {
+                structured_by_page_id
+                    .entry((row_page, bare.clone()))
+                    .or_insert_with(|| row.clone());
+                structured_by_id_fallback
+                    .entry(bare)
+                    .or_insert_with(|| row.clone());
+            }
         }
     }
 
@@ -1083,24 +1173,68 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         page_sizes.entry(page_no as u32).or_insert(DEFAULT_PAGE);
     }
 
-    let mut blocks: Vec<Block> = Vec::new();
+    // Detect whether raw_blocks reuse bare page-local block_ids across multiple pages
+    // (e.g. "1", "2", "4" repeated on every page). When true, qualify every emitted
+    // Block.block_id as "p{page}:{raw_id}" so layout/units/typeset/compose never collide.
+    let mut seen_pages_by_bare: HashMap<String, u32> = HashMap::new();
+    let mut has_page_local_id_collisions = false;
     for raw in &raw_blocks {
-        let block_id = py_str(if truthy(get(raw, "block_id")) {
+        let raw_bid = py_str(if truthy(get(raw, "block_id")) {
             get(raw, "block_id")
         } else {
             None
         });
-        if block_id.is_empty() {
+        if raw_bid.is_empty() {
             continue;
         }
-        let row = structured_by_id.get(&block_id);
+        let pg = to_int(get(raw, "page")).unwrap_or(1).max(0) as u32;
+        if let Some(&prev_pg) = seen_pages_by_bare.get(&raw_bid) {
+            if prev_pg != pg {
+                has_page_local_id_collisions = true;
+                break;
+            }
+        } else {
+            seen_pages_by_bare.insert(raw_bid, pg);
+        }
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut block_evidence_texts: HashMap<String, String> = HashMap::new();
+    let mut block_provider_texts: HashMap<String, String> = HashMap::new();
+    for raw in &raw_blocks {
+        let raw_block_id = py_str(if truthy(get(raw, "block_id")) {
+            get(raw, "block_id")
+        } else {
+            None
+        });
+        if raw_block_id.is_empty() {
+            continue;
+        }
+        let (parsed_pg, bare_id) =
+            parse_qualified_block_id(Some(&Value::String(raw_block_id.clone())));
+        let raw_page = parsed_pg.or_else(|| {
+            get(raw, "page")
+                .filter(|v| truthy(Some(*v)))
+                .and_then(|v| to_int(Some(v)))
+                .map(|i| i.max(0) as u32)
+        });
+        let row = raw_page
+            .and_then(|pg| structured_by_page_id.get(&(pg, bare_id.clone())))
+            .or_else(|| {
+                if has_page_local_id_collisions {
+                    None
+                } else {
+                    structured_by_id_fallback.get(&bare_id)
+                }
+            });
         let page_val = or_chain(&[get(raw, "page"), row.and_then(|r| get(r, "page"))]);
         let page_opt = match page_val {
             Some(v) if truthy(Some(v)) => to_int(Some(v)),
             _ => Some(1),
         };
         let Some(page_i) = page_opt else { continue };
-        let page = page_i.max(0) as u32;
+        let page = parsed_pg.unwrap_or_else(|| page_i.max(0) as u32);
+        let block_id = qualify_block_id(page, &bare_id, has_page_local_id_collisions);
         let page_pt = page_sizes.get(&page).copied().unwrap_or(DEFAULT_PAGE);
 
         // bbox: resolved dict, else structured row (list in provider space
@@ -1153,7 +1287,11 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         let ev_page = evidence_pages.get(&page).unwrap_or(&empty_obj);
         let spans: Vec<Value> = get(ev_page, "spans_by_block")
             .and_then(|m| m.as_object())
-            .and_then(|m| m.get(&block_id))
+            .and_then(|m| {
+                m.get(&raw_block_id)
+                    .or_else(|| m.get(&bare_id))
+                    .or_else(|| m.get(&block_id))
+            })
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
@@ -1222,7 +1360,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             }
         }
         if heading_level_v.is_none() {
-            if let Some(l) = structure_levels.get(&block_id) {
+            if let Some(l) = lookup_page_map(&structure_levels, page, &bare_id) {
                 heading_level_v = Some(Value::from(*l));
             }
         }
@@ -1299,7 +1437,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             }
         }
 
-        if meta.inner_ids.contains(&block_id)
+        if contains_page_set(&meta.inner_ids, page, &bare_id)
             && !role_in(&role, FLOAT_ROLES)
             && !matches!(role.as_str(), "figure_caption" | "table_caption")
         {
@@ -1315,21 +1453,22 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 row.and_then(|r| get(r, "owner_id")),
             ]));
             if s.is_empty() {
-                meta.caption_owners
-                    .get(&block_id)
+                lookup_page_map(&meta.caption_owners, page, &bare_id)
                     .cloned()
                     .unwrap_or_default()
             } else {
                 s
             }
         };
-        let caption_label = meta
-            .caption_labels
-            .get(&block_id)
+        let caption_label = lookup_page_map(&meta.caption_labels, page, &bare_id)
             .cloned()
             .unwrap_or_default();
-        let section_context = section_contexts.get(&block_id).cloned().unwrap_or_default();
+        let section_context = lookup_page_map(&section_contexts, page, &bare_id)
+            .cloned()
+            .unwrap_or_default();
 
+        block_evidence_texts.insert(block_id.clone(), evidence_text.clone());
+        block_provider_texts.insert(block_id.clone(), provider_text.clone());
         blocks.push(Block {
             block_id,
             page,
@@ -1345,6 +1484,110 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             caption_label,
             section_context,
         });
+    }
+
+    // Reconcile cross-column / cross-block OCR merges where the OCR engine
+    // folded a continuation block B's text onto the end of preceding block A's
+    // provider_text and left B with empty provider_text (`role="unknown"`).
+    // Without splitting, either B stays untranslated English in the PDF AND is
+    // duplicated under A, or (when B >= 120 chars) B is promoted and translated
+    // twice. Splitting A back to its own L2 evidence text and promoting B to
+    // `body_paragraph` lets `units.rs` merge A+B cleanly into one unit spanning
+    // both frames.
+    if blocks.len() >= 2 {
+        let mut order_idx: Vec<usize> = (0..blocks.len()).collect();
+        order_idx.sort_by(|&ai, &bi| {
+            let a = &blocks[ai];
+            let b = &blocks[bi];
+            a.reading_order
+                .cmp(&b.reading_order)
+                .then_with(|| a.page.cmp(&b.page))
+                .then_with(|| {
+                    a.rect
+                        .y0
+                        .partial_cmp(&b.rect.y0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    a.rect
+                        .x0
+                        .partial_cmp(&b.rect.x0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        for pair in order_idx.windows(2) {
+            let prev_idx = pair[0];
+            let next_idx = pair[1];
+            let (same_page, prev_is_body, next_is_candidate) = {
+                let prev = &blocks[prev_idx];
+                let next = &blocks[next_idx];
+                let next_empty_prov = block_provider_texts
+                    .get(&next.block_id)
+                    .map(|s| s.is_empty())
+                    .unwrap_or(false);
+                (
+                    prev.page == next.page,
+                    prev.role == "body_paragraph" && prev.has_evidence_spans,
+                    next_empty_prov
+                        && next.has_evidence_spans
+                        && matches!(next.role.as_str(), "unknown" | "body_paragraph"),
+                )
+            };
+            if !(same_page && prev_is_body && next_is_candidate) {
+                continue;
+            }
+            let prev_id = blocks[prev_idx].block_id.clone();
+            let next_id = blocks[next_idx].block_id.clone();
+            let prev_prov = block_provider_texts
+                .get(&prev_id)
+                .cloned()
+                .unwrap_or_default();
+            let prev_ev = block_evidence_texts
+                .get(&prev_id)
+                .cloned()
+                .unwrap_or_default();
+            let next_ev = block_evidence_texts
+                .get(&next_id)
+                .cloned()
+                .unwrap_or_default();
+            if prev_prov.is_empty() || prev_ev.is_empty() || next_ev.is_empty() {
+                continue;
+            }
+            let prev_prov_norm = norm_alnum_lower(&prev_prov);
+            let prev_ev_norm = norm_alnum_lower(&prev_ev);
+            let next_ev_norm = norm_alnum_lower(&next_ev);
+            if next_ev_norm.len() < 8 || prev_prov_norm.len() <= prev_ev_norm.len() {
+                continue;
+            }
+            let tail_probe: String = next_ev_norm
+                .chars()
+                .rev()
+                .take(32)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let head_probe: String = next_ev_norm.chars().take(24).collect();
+            let prev_already_absorbed_next = prev_prov_norm.ends_with(&tail_probe)
+                || (head_probe.len() >= 12
+                    && prev_prov_norm.contains(&head_probe)
+                    && !prev_ev_norm.contains(&head_probe));
+            if prev_already_absorbed_next {
+                blocks[prev_idx].text = prev_ev;
+                let was_unknown = blocks[next_idx].role == "unknown";
+                if was_unknown {
+                    blocks[next_idx].role = "body_paragraph".to_string();
+                }
+                warnings.push(format!(
+                    "block {prev_id}: split OCR-merged continuation into {next_id} from L2 evidence{}",
+                    if was_unknown {
+                        " (promoted unknown continuation to body_paragraph)"
+                    } else {
+                        " (deduplicated)"
+                    }
+                ));
+            }
+        }
     }
 
     let body_sizes: Vec<f64> = blocks
@@ -1423,23 +1666,47 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             )
     });
 
+    let by_page_id: HashMap<(u32, String), &Block> = blocks
+        .iter()
+        .map(|b| {
+            let (_, bare) = parse_qualified_block_id(Some(&Value::String(b.block_id.clone())));
+            ((b.page, bare), b)
+        })
+        .collect();
     let by_id: HashMap<&str, &Block> = blocks.iter().map(|b| (b.block_id.as_str(), b)).collect();
+    let resolve_block = |page: u32, raw_bid: &str| -> Option<&Block> {
+        let (pg_opt, bare) = parse_qualified_block_id(Some(&Value::String(raw_bid.to_string())));
+        let pg = pg_opt.unwrap_or(page);
+        if pg > 0 {
+            if let Some(&b) = by_page_id.get(&(pg, bare.clone())) {
+                return Some(b);
+            }
+        }
+        by_id.get(raw_bid).copied().or_else(|| {
+            if has_page_local_id_collisions {
+                None
+            } else {
+                by_id.get(bare.as_str()).copied()
+            }
+        })
+    };
     let mut floats: Vec<FloatRegion> = Vec::new();
     if let Some(raws) = get(&resolved, "blocks").and_then(|v| v.as_array()) {
         for raw in raws {
-            let block_id = py_str(if truthy(get(raw, "block_id")) {
+            let raw_bid = py_str(if truthy(get(raw, "block_id")) {
                 get(raw, "block_id")
             } else {
                 None
             });
-            let Some(&m) = by_id.get(block_id.as_str()) else {
+            let raw_pg = to_int(get(raw, "page")).unwrap_or(0).max(0) as u32;
+            let Some(m) = resolve_block(raw_pg, &raw_bid) else {
                 continue;
             };
             if !role_in(&m.role, FLOAT_ROLES) {
                 continue;
             }
             floats.push(FloatRegion {
-                float_id: block_id,
+                float_id: m.block_id.clone(),
                 kind: m.role.replace("_asset", ""),
                 page: m.page,
                 rect: m.rect,
@@ -1452,15 +1719,18 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             if get(fig, "page").map(|v| v.is_null()).unwrap_or(true) {
                 continue;
             }
+            let fig_pg = to_int(get(fig, "page")).unwrap_or(0).max(0) as u32;
             if let Some(bids) = get(fig, "asset_block_ids").and_then(|v| v.as_array()) {
                 for bid in bids.clone() {
                     let bid_s = py_str(Some(&bid));
-                    let Some(&m) = by_id.get(bid_s.as_str()) else {
+                    let Some(m) = resolve_block(fig_pg, &bid_s) else {
                         continue;
                     };
-                    let intersects = floats
-                        .iter()
-                        .any(|f| f.kind == "figure" && f.rect.intersection(&m.rect).is_some());
+                    let intersects = floats.iter().any(|f| {
+                        f.page == m.page
+                            && f.kind == "figure"
+                            && f.rect.intersection(&m.rect).is_some()
+                    });
                     if !intersects {
                         let fid = py_str(or_chain(&[get(fig, "figure_id"), Some(&bid)]));
                         floats.push(FloatRegion {
@@ -1477,27 +1747,32 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
     }
     let mut existing_float_ids: BTreeSet<String> =
         floats.iter().map(|f| f.float_id.clone()).collect();
-    for (bid, (kind, page, label)) in &meta.assets {
-        if existing_float_ids.contains(bid) {
-            continue;
-        }
-        let Some(&m) = by_id.get(bid.as_str()) else {
+    for ((asset_pg, bare_bid), (kind, page, label)) in &meta.assets {
+        let lookup_pg = if *asset_pg > 0 {
+            *asset_pg
+        } else {
+            (*page).max(0) as u32
+        };
+        let Some(m) = resolve_block(lookup_pg, bare_bid) else {
             continue;
         };
+        if existing_float_ids.contains(&m.block_id) {
+            continue;
+        }
         if floats
             .iter()
-            .any(|f| &f.kind == kind && f.rect.intersection(&m.rect).is_some())
+            .any(|f| f.page == m.page && &f.kind == kind && f.rect.intersection(&m.rect).is_some())
         {
             continue;
         }
         floats.push(FloatRegion {
-            float_id: bid.clone(),
+            float_id: m.block_id.clone(),
             kind: kind.clone(),
             page: if *page != 0 { *page as u32 } else { m.page },
             rect: m.rect,
             label: label.clone(),
         });
-        existing_float_ids.insert(bid.clone());
+        existing_float_ids.insert(m.block_id.clone());
     }
 
     Ok(LoadedBundle {
@@ -1543,6 +1818,126 @@ mod tests {
             bbox_to_rect(&ok, (595.0, 800.0), None),
             Some(Rect::new(10.0, 10.0, 50.0, 30.0))
         );
+    }
+
+    #[test]
+    fn sup_separated_author_list_is_detected() {
+        let wiley_authors = "Lipeng Wang<sup>1</sup> Shuai Lu<sup>2,3</sup> Ming Qu<sup>1</sup> Duanyang Liu<sup>4</sup> Chenyang Zhuang<sup>1,5</sup>";
+        assert!(looks_like_author_or_affiliation(wiley_authors));
+        assert!(!looks_like_author_or_affiliation(
+            "Recent studies demonstrated enhanced chondrogenesis.<sup>1</sup> Piezoelectric scaffolds further improved outcomes.<sup>2</sup>"
+        ));
+    }
+
+    #[test]
+    fn page_local_block_ids_and_cross_column_merges_are_handled() {
+        let tmp = std::env::temp_dir().join(format!(
+            "paperforge_bundle_pagelocal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("derived")).unwrap();
+        std::fs::create_dir_all(tmp.join("evidence")).unwrap();
+
+        let resolved = serde_json::json!({
+            "doc_id": "TESTDOC",
+            "blocks": [
+                {
+                    "block_id": "4",
+                    "page": 1,
+                    "role": "frontmatter_noise",
+                    "text": "Origami-Folded PLLA/MXene Scaffold Promotes Cartilage Regeneration",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 160.0, "x1": 540.0, "y1": 210.0},
+                    "reading_order": 1
+                },
+                {
+                    "block_id": "3",
+                    "page": 2,
+                    "role": "body_paragraph",
+                    "text": "The photothermal effect maintains a hypoxic microenvironment. This innovative design strategy establishes a new paradigm for cartilage tissue engineering.",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 600.0, "x1": 297.0, "y1": 725.0},
+                    "reading_order": 2
+                },
+                {
+                    "block_id": "4",
+                    "page": 2,
+                    "role": "unknown",
+                    "text": "",
+                    "bbox": {"space": "pdf_user", "x0": 314.0, "y0": 41.0, "x1": 558.0, "y1": 61.0},
+                    "reading_order": 3
+                },
+                {
+                    "block_id": "4",
+                    "page": 4,
+                    "role": "unknown",
+                    "text": "Scale bar 100 um",
+                    "bbox": {"space": "pdf_user", "x0": 100.0, "y0": 100.0, "x1": 180.0, "y1": 115.0},
+                    "reading_order": 4
+                }
+            ],
+            "figures": [
+                {
+                    "figure_id": "fig_1",
+                    "page": 4,
+                    "inner_text_block_ids": ["4"]
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("derived").join("resolved_document.json"),
+            serde_json::to_string_pretty(&resolved).unwrap(),
+        )
+        .unwrap();
+
+        let evidence = serde_json::json!({
+            "pages": [
+                {
+                    "page": 1,
+                    "page_width_pt": 595.0,
+                    "page_height_pt": 790.0,
+                    "spans_by_block": {
+                        "4": [{"text": "Origami-Folded PLLA/MXene Scaffold Promotes Cartilage Regeneration", "size": 18.0, "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 160.0, "x1": 540.0, "y1": 210.0}}]
+                    }
+                },
+                {
+                    "page": 2,
+                    "page_width_pt": 595.0,
+                    "page_height_pt": 790.0,
+                    "spans_by_block": {
+                        "3": [{"text": "The photothermal effect maintains a hypoxic microenvironment. This inno\u{0002}", "size": 9.0, "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 600.0, "x1": 297.0, "y1": 725.0}}],
+                        "4": [{"text": "vative design strategy establishes a new paradigm for cartilage tissue engineering.", "size": 9.0, "bbox": {"space": "pdf_user", "x0": 314.0, "y0": 41.0, "x1": 558.0, "y1": 61.0}}]
+                    }
+                },
+                {
+                    "page": 4,
+                    "page_width_pt": 595.0,
+                    "page_height_pt": 790.0,
+                    "spans_by_block": {}
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("evidence").join("document_evidence.json"),
+            serde_json::to_string_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_bundle(&tmp, None).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let p1_title = loaded.blocks.iter().find(|b| b.block_id == "p1:4").unwrap();
+        assert_eq!(p1_title.role, "paper_title");
+
+        let p2_left = loaded.blocks.iter().find(|b| b.block_id == "p2:3").unwrap();
+        assert_eq!(p2_left.role, "body_paragraph");
+        assert!(!p2_left.text.contains("cartilage tissue engineering"));
+
+        let p2_right = loaded.blocks.iter().find(|b| b.block_id == "p2:4").unwrap();
+        assert_eq!(p2_right.role, "body_paragraph");
+        assert!(p2_right.text.contains("cartilage tissue engineering"));
+
+        let p4_inner = loaded.blocks.iter().find(|b| b.block_id == "p4:4").unwrap();
+        assert_eq!(p4_inner.role, "figure_inner_text");
     }
 
     #[test]

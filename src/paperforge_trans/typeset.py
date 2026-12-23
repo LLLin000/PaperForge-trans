@@ -647,10 +647,18 @@ class TypesetResult:
     overflow: bool = False
     overflow_units: list[str] = field(default_factory=list)
     frames: list[Frame] = field(default_factory=list)
+    rendered_block_ids: set[str] = field(default_factory=set)
 
 
 ANCHOR_ROLES = frozenset(
-    {"paper_title", "abstract_body", "figure_caption", "table_caption", "footnote"}
+    {
+        "paper_title",
+        "abstract_heading",
+        "abstract_body",
+        "figure_caption",
+        "table_caption",
+        "footnote",
+    }
 )
 ANCHOR_KINDS = frozenset({"title", "caption", "footnote"})
 
@@ -1288,13 +1296,19 @@ def typeset_units(
         flow_units, flow_frames, anchor_stream=False
     )
     overflow_units = anchor_over + flow_over
+    all_lines = anchor_lines + flow_lines
+    rendered_unit_ids = {line.unit_id for line in all_lines}
+    rendered_block_ids = {
+        bid for unit in units if unit.unit_id in rendered_unit_ids for bid in unit.block_ids
+    }
     return TypesetResult(
         scale=scale,
-        lines=anchor_lines + flow_lines,
+        lines=all_lines,
         extension_pages=extension_pages,
         overflow=bool(overflow_units) or anchor_stop or flow_stop,
         overflow_units=overflow_units,
         frames=[*anchor_frames, *flow_frames],
+        rendered_block_ids=rendered_block_ids,
     )
 
 

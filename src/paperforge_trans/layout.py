@@ -9,7 +9,14 @@ from .bundle import LoadedBundle
 from .models import BODY_ROLES, Block, Frame, LayoutSkeleton, Rect, is_translatable
 
 _ANCHOR_ROLES = frozenset(
-    {"paper_title", "abstract_body", "figure_caption", "table_caption", "footnote"}
+    {
+        "paper_title",
+        "abstract_heading",
+        "abstract_body",
+        "figure_caption",
+        "table_caption",
+        "footnote",
+    }
 )
 _NEW_FOOTNOTE_RE = re.compile(r"^\s*(?:\$\s*\^\s*(?:\{[^}]*\}|[*∗†‡\d])\s*\$|[†‡*∗]|<sup>)")
 

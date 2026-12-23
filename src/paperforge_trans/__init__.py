@@ -7,7 +7,7 @@ from .translate import MockProvider, OpenAICompatProvider, TranslationError, Tra
 from .typeset import fit_typeset, resolve_font_path
 from .units import build_units
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "MockProvider",

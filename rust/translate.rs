@@ -1866,6 +1866,7 @@ struct TaskResult {
     parts: Vec<String>,
     cache_value: Option<String>,
     batch_fallback: bool,
+    failed_members: Vec<usize>,
 }
 
 fn call_provider(
@@ -1903,44 +1904,67 @@ fn run_task(
     check(cancel)?;
     if task.batch {
         let probe_units = vec![task.probe.clone()];
-        let raw = first_translation(
-            call_provider(provider, &probe_units, source_lang, target_lang, glossary)?,
-            1,
-        )?;
-        check(cancel)?;
-        if let Some(parts) = parse_batch(&raw, task.indices.len()) {
-            let cleaned = parts
-                .iter()
-                .zip(task.indices.iter())
-                .map(|(part, &idx)| clean_unit_output(part, &work[idx].text))
-                .collect();
-            return Ok(TaskResult {
-                parts: cleaned,
-                cache_value: Some(raw),
-                batch_fallback: false,
-            });
+        match call_provider(provider, &probe_units, source_lang, target_lang, glossary) {
+            Ok(translations) => {
+                let raw = first_translation(translations, 1)?;
+                check(cancel)?;
+                if let Some(parts) = parse_batch(&raw, task.indices.len()) {
+                    let cleaned = parts
+                        .iter()
+                        .zip(task.indices.iter())
+                        .map(|(part, &idx)| clean_unit_output(part, &work[idx].text))
+                        .collect();
+                    return Ok(TaskResult {
+                        parts: cleaned,
+                        cache_value: Some(raw),
+                        batch_fallback: false,
+                        failed_members: Vec::new(),
+                    });
+                }
+            }
+            Err(TaskError::Output(_)) => {
+                // Multi-paragraph `<p>` batch failed provider output checks
+                // (common on smaller local MT models). Fall back to per-unit
+                // translation rather than leaving all units in the batch
+                // untranslated.
+            }
+            Err(other) => return Err(other),
         }
         check(cancel)?;
-        let member_units: Vec<TranslationUnit> =
-            task.indices.iter().map(|&idx| work[idx].clone()).collect();
-        let parts = call_provider(provider, &member_units, source_lang, target_lang, glossary)?;
-        check(cancel)?;
-        if parts.len() != task.indices.len() {
-            return Err(TaskError::Fatal(format!(
-                "provider returned {} translations for {} units",
-                parts.len(),
-                task.indices.len()
-            )));
+        let mut cleaned = Vec::with_capacity(task.indices.len());
+        let mut failed_members = Vec::new();
+        for &idx in &task.indices {
+            check(cancel)?;
+            let member = &work[idx];
+            match call_provider(
+                provider,
+                std::slice::from_ref(member),
+                source_lang,
+                target_lang,
+                glossary,
+            ) {
+                Ok(translations) => {
+                    let raw = first_translation(translations, 1)?;
+                    cleaned.push(clean_unit_output(&raw, &member.text));
+                }
+                Err(TaskError::Output(_)) => {
+                    failed_members.push(idx);
+                    cleaned.push(member.text.clone());
+                }
+                Err(other) => return Err(other),
+            }
         }
-        let cleaned = parts
-            .iter()
-            .zip(task.indices.iter())
-            .map(|(part, &idx)| clean_unit_output(part, &work[idx].text))
-            .collect();
+        if failed_members.len() == task.indices.len() {
+            return Err(TaskError::Output(
+                "provider returned invalid translation after output retries (batch fallback)"
+                    .to_string(),
+            ));
+        }
         return Ok(TaskResult {
             parts: cleaned,
             cache_value: None,
             batch_fallback: true,
+            failed_members,
         });
     }
     let limit = env_i64("PAPERFORGE_TRANS_MAX_UNIT_CHARS", 6000).max(1) as usize;
@@ -1969,6 +1993,7 @@ fn run_task(
             parts: vec![joined.clone()],
             cache_value: Some(joined),
             batch_fallback: false,
+            failed_members: Vec::new(),
         });
     }
     let raw = first_translation(
@@ -1987,6 +2012,7 @@ fn run_task(
         cache_value: Some(cleaned.clone()),
         parts: vec![cleaned],
         batch_fallback: false,
+        failed_members: Vec::new(),
     })
 }
 
@@ -2236,8 +2262,13 @@ fn translate_units_inner(
         let mut done_tasks = 0usize;
         let mut done_units = 0usize;
         for (task, result) in pending.iter().zip(results) {
-            let (parts, cache_value, fallback) = match result {
-                Ok(result) => (result.parts, result.cache_value, result.batch_fallback),
+            let (parts, cache_value, fallback, failed_members) = match result {
+                Ok(result) => (
+                    result.parts,
+                    result.cache_value,
+                    result.batch_fallback,
+                    result.failed_members,
+                ),
                 Err(TaskError::Cancelled) => {
                     cache.save();
                     return Err(CANCELLED_MARKER.to_string());
@@ -2260,9 +2291,16 @@ fn translate_units_inner(
                             .collect::<Vec<String>>(),
                         None,
                         false,
+                        Vec::new(),
                     )
                 }
             };
+            if !failed_members.is_empty() {
+                output_fallbacks += failed_members.len();
+                for &idx in &failed_members {
+                    fallback_indices.insert(idx);
+                }
+            }
             if parts.len() != task.indices.len() {
                 return Err(format!(
                     "provider returned {} translations for {} units",
@@ -2274,7 +2312,7 @@ fn translate_units_inner(
                 batch_fallbacks += 1;
                 if cache_enabled {
                     for (&idx, target) in task.indices.iter().zip(parts.iter()) {
-                        if !looks_like_prompt_leak(target) {
+                        if !failed_members.contains(&idx) && !looks_like_prompt_leak(target) {
                             let unit_key = cache_key(
                                 provider_name.as_str(),
                                 source_lang,
@@ -2310,6 +2348,61 @@ fn translate_units_inner(
         let mut done_event = Map::new();
         done_event.insert("count".to_string(), json!(pending_units));
         progress("translate_done", done_event);
+    }
+
+    // Last-resort recovery for local/specialized MT models that mangle
+    // `⟦MATHn⟧` placeholders: retry any math-protected fallback unit once with
+    // its unprotected original text rather than leaving the entire paragraph
+    // untranslated in English.
+    if !fallback_indices.is_empty() {
+        let mut recovered: Vec<usize> = Vec::new();
+        for &idx in &fallback_indices {
+            if check_cancel(cancel).is_err() {
+                cache.save();
+                return Err(CANCELLED_MARKER.to_string());
+            }
+            if !work_units[idx].text.contains("⟦MATH") {
+                continue;
+            }
+            let mut plain_unit = work_units[idx].clone();
+            plain_unit.text = units[idx].text.clone();
+            if let Ok(parts) = provider.translate(
+                std::slice::from_ref(&plain_unit),
+                source_lang,
+                target_lang,
+                glossary,
+            ) {
+                if let Some(raw) = parts.into_iter().next() {
+                    let cleaned = clean_unit_output(&raw, &plain_unit.text);
+                    if !cleaned.is_empty()
+                        && !looks_like_prompt_leak(&cleaned)
+                        && !needs_retranslate(&plain_unit.text, &cleaned, target_lang)
+                    {
+                        work_units[idx].target_text = cleaned.clone();
+                        recovered.push(idx);
+                        if cache_enabled {
+                            let unit_key = cache_key(
+                                provider_name.as_str(),
+                                source_lang,
+                                target_lang,
+                                glossary,
+                                &work_units[idx],
+                            );
+                            cache.put(unit_key, cleaned);
+                        }
+                    }
+                }
+            }
+        }
+        if !recovered.is_empty() {
+            for idx in recovered {
+                fallback_indices.remove(&idx);
+                output_fallbacks = output_fallbacks.saturating_sub(1);
+            }
+            if cache_enabled {
+                cache.save();
+            }
+        }
     }
 
     let mut retranslated = 0usize;
@@ -2443,5 +2536,70 @@ mod tests {
         assert!(format_http_error(408, "wait").starts_with("timeout: HTTP 408"));
         assert!(format_http_error(504, "gw").starts_with("timeout: HTTP 504"));
         assert!(format_http_error(502, "bad gw").starts_with("network error: HTTP 502"));
+    }
+
+    struct BatchFailingProvider;
+    impl TranslationProvider for BatchFailingProvider {
+        fn name(&self) -> String {
+            "mock:batch-fail".to_string()
+        }
+        fn translate(
+            &self,
+            units: &[TranslationUnit],
+            _source_lang: &str,
+            _target_lang: &str,
+            _glossary: &BTreeMap<String, String>,
+        ) -> Result<Vec<String>, String> {
+            let mut out = Vec::with_capacity(units.len());
+            for u in units {
+                if u.text.contains("<p>") {
+                    return Err(
+                        "provider returned invalid translation after output retries (missing math tokens; unit batch)"
+                            .to_string(),
+                    );
+                }
+                out.push(format!("译文：{}", u.text));
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn batch_output_error_falls_back_to_per_unit_translation() {
+        let mut units = vec![
+            TranslationUnit {
+                unit_id: "u1".into(),
+                kind: "paragraph".into(),
+                role: "body_paragraph".into(),
+                text: "First paragraph about piezoelectric cartilage scaffolds.".into(),
+                block_ids: vec!["p2:5".into()],
+                ..Default::default()
+            },
+            TranslationUnit {
+                unit_id: "u2".into(),
+                kind: "paragraph".into(),
+                role: "body_paragraph".into(),
+                text: "Second paragraph about photothermal anti-angiogenesis.".into(),
+                block_ids: vec!["p2:6".into()],
+                ..Default::default()
+            },
+        ];
+        let provider = BatchFailingProvider;
+        let mut noop = |_: &str, _: Map<String, Value>| {};
+        let stats = translate_units(
+            &mut units,
+            &provider,
+            "en",
+            "zh",
+            &BTreeMap::new(),
+            None,
+            &mut noop,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.batch_fallbacks, 1);
+        assert_eq!(stats.output_fallbacks, 0);
+        assert!(units[0].target_text.starts_with("译文：First paragraph"));
+        assert!(units[1].target_text.starts_with("译文：Second paragraph"));
     }
 }

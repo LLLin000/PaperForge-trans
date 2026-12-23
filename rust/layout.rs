@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 const ANCHOR_ROLES: &[&str] = &[
     "paper_title",
+    "abstract_heading",
     "abstract_body",
     "figure_caption",
     "table_caption",

@@ -476,9 +476,13 @@ def compose_pdf(
     for path in typography.font_paths():
         font_names[path] = register_reportlab_font(path)
     lines_by_page = _group_lines_by_page(typeset.lines)
+    rendered_ids = typeset.rendered_block_ids
     erase_rects_by_page: dict[int, list[Rect]] = defaultdict(list)
     for block in layout.blocks:
-        if not is_translatable(block):
+        if rendered_ids:
+            if block.block_id not in rendered_ids:
+                continue
+        elif not is_translatable(block):
             continue
         erase_rects_by_page[block.page].append(block.rect.expand(1.5))
 

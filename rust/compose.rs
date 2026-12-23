@@ -953,10 +953,18 @@ pub fn compose_pdf_to_bytes(
         );
     }
 
-    // 1) Strip translated source text.
+    // 1) Strip translated source text. Only erase blocks whose unit actually
+    // produced typeset overlay lines (when `rendered_block_ids` is populated),
+    // preventing blank white holes on cache-miss or skipped units.
+    let filter_by_rendered = !typeset.rendered_block_ids.is_empty();
     let mut erase: BTreeMap<u32, Vec<Rect>> = BTreeMap::new();
     for block in &layout.blocks {
-        if is_translatable(block) {
+        let should_erase = if filter_by_rendered {
+            typeset.rendered_block_ids.contains(&block.block_id)
+        } else {
+            is_translatable(block)
+        };
+        if should_erase {
             erase
                 .entry(block.page)
                 .or_default()

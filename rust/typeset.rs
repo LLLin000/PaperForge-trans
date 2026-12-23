@@ -34,6 +34,7 @@ const CLOSE_PUNCT: &str = "，。！？；：、）》】」』”’.,;:!?)]}%"
 
 const ANCHOR_ROLES: &[&str] = &[
     "paper_title",
+    "abstract_heading",
     "abstract_body",
     "figure_caption",
     "table_caption",
@@ -1246,6 +1247,7 @@ pub struct TypesetResult {
     pub frames: Vec<Frame>,
     pub min_font_ratio: Option<f64>,
     pub shrunken_units: usize,
+    pub rendered_block_ids: HashSet<String>,
 }
 
 // ------------------------------------------------------------- internal ----
@@ -2250,9 +2252,19 @@ fn typeset_units_inner(
         flow.vertical_overflow || (anchor_frames.is_empty() && !anchor_units.is_empty());
     let mut frames = anchor_frames.clone();
     frames.extend(flow_frames.iter().cloned());
+    let lines = [anchor.lines, flow.lines].concat();
+    let rendered_unit_ids: HashSet<&str> = lines.iter().map(|l| l.unit_id.as_str()).collect();
+    let mut rendered_block_ids: HashSet<String> = HashSet::new();
+    for unit in units {
+        if rendered_unit_ids.contains(unit.unit_id.as_str()) {
+            for bid in &unit.block_ids {
+                rendered_block_ids.insert(bid.clone());
+            }
+        }
+    }
     (
         TypesetResult {
-            lines: [anchor.lines, flow.lines].concat(),
+            lines,
             scale,
             extension_pages: ctx.extension_pages,
             overflow: overflow_units > 0 || anchor.stop || flow.stop,
@@ -2260,6 +2272,7 @@ fn typeset_units_inner(
             frames,
             min_font_ratio,
             shrunken_units,
+            rendered_block_ids,
         },
         needs_extension,
     )

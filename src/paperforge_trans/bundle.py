@@ -71,7 +71,20 @@ def _looks_like_author_or_affiliation(text: str) -> bool:
         names = [part.strip() for part in re.split(r",|&|\band\b", plain) if part.strip()]
         if len(names) >= 2 and all(len(name) <= 60 for name in names):
             return True
+        if sup_count >= 3:
+            sup_parts = [
+                part.strip()
+                for part in re.split(r"<sup[^>]*>.*?</sup>", text, flags=re.IGNORECASE | re.DOTALL)
+                if part.strip()
+            ]
+            if len(sup_parts) >= 3 and all(len(part) <= 45 for part in sup_parts):
+                return True
     return False
+
+
+def _norm_alnum_lower(text: str) -> str:
+    plain = re.sub(r"</?(?:sup|sub)>", "", text, flags=re.IGNORECASE)
+    return "".join(ch.lower() for ch in plain if ch.isalnum())
 
 
 def _sanitize_text(text: str) -> str:
@@ -346,9 +359,33 @@ def _read_json_file(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _normalize_block_id(value: Any) -> str:
-    text = str(value or "")
-    return text.rsplit(":", 1)[-1] if ":" in text else text
+def _parse_qualified_block_id(value: Any) -> tuple[int | None, str]:
+    text = str(value or "").strip()
+    if not text:
+        return None, ""
+    if ":" in text:
+        prefix, rest = text.rsplit(":", 1)
+        if prefix.startswith(("p", "P")) and prefix[1:].isdigit():
+            return int(prefix[1:]), rest
+        return None, rest
+    return None, text
+
+
+def _qualify_block_id(page: int, bare_id: str, force_qualify: bool) -> str:
+    if force_qualify and page > 0:
+        return f"p{page}:{bare_id}"
+    return bare_id
+
+
+def _lookup_page_map(mapping: dict[tuple[int, str], Any], page: int, bare_id: str) -> Any:
+    val = mapping.get((page, bare_id))
+    if val is not None:
+        return val
+    return mapping.get((0, bare_id))
+
+
+def _contains_page_set(items: set[tuple[int, str]], page: int, bare_id: str) -> bool:
+    return (page, bare_id) in items or (0, bare_id) in items
 
 
 def _caption_label(kind: str, item: dict[str, Any]) -> str:
@@ -364,18 +401,28 @@ def _caption_label(kind: str, item: dict[str, Any]) -> str:
 
 def _float_metadata(
     root: Path, resolved: dict[str, Any]
-) -> tuple[dict[str, tuple[str, int, str]], dict[str, str], set[str], dict[str, str]]:
+) -> tuple[
+    dict[tuple[int, str], tuple[str, int, str]],
+    dict[tuple[int, str], str],
+    set[tuple[int, str]],
+    dict[tuple[int, str], str],
+]:
     """Collect figure/table ownership metadata from resolved doc + inventories."""
-    float_assets: dict[str, tuple[str, int, str]] = {}
-    caption_owners: dict[str, str] = {}
-    inner_ids: set[str] = set()
-    caption_labels: dict[str, str] = {}
+    float_assets: dict[tuple[int, str], tuple[str, int, str]] = {}
+    caption_owners: dict[tuple[int, str], str] = {}
+    inner_ids: set[tuple[int, str]] = set()
+    caption_labels: dict[tuple[int, str], str] = {}
+
+    def key_for(bid: Any, item_page: int) -> tuple[int, str]:
+        parsed_pg, bare = _parse_qualified_block_id(bid)
+        return (parsed_pg if parsed_pg is not None else item_page), bare
 
     def add_item(kind: str, item: Any) -> None:
         if not isinstance(item, dict):
             return
         ident = str(item.get("figure_id") or item.get("table_id") or item.get("id") or "")
         page = int(item.get("page") or 0)
+        legend_page = int(item.get("legend_page") or page)
         label = str(item.get("caption_text") or item.get("caption") or "")[:80]
         caption_label = _caption_label(kind, item)
         assets = list(item.get("asset_block_ids") or [])
@@ -384,14 +431,15 @@ def _float_metadata(
         if legend and legend not in captions:
             captions.append(legend)
         for bid in assets:
-            float_assets.setdefault(str(bid), (kind, page, label))
+            float_assets.setdefault(key_for(bid, page), (kind, page, label))
         for bid in captions:
+            k = key_for(bid, legend_page)
             if ident:
-                caption_owners.setdefault(str(bid), ident)
+                caption_owners.setdefault(k, ident)
             if caption_label:
-                caption_labels.setdefault(str(bid), caption_label)
+                caption_labels.setdefault(k, caption_label)
         for bid in item.get("inner_text_block_ids") or []:
-            inner_ids.add(str(bid))
+            inner_ids.add(key_for(bid, page))
 
     for item in resolved.get("figures") or []:
         add_item("figure", item)
@@ -407,10 +455,16 @@ def _float_metadata(
     return float_assets, caption_owners, inner_ids, caption_labels
 
 
-def _structure_metadata(root: Path) -> tuple[dict[str, int], dict[str, str]]:
+def _structure_metadata(root: Path) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], str]]:
     data = _read_json_file(root / "exports" / "structure-tree.json")
-    levels: dict[str, int] = {}
-    contexts: dict[str, str] = {}
+    levels: dict[tuple[int, str], int] = {}
+    contexts: dict[tuple[int, str], str] = {}
+
+    def key_for(bid: Any, fallback_page: int) -> tuple[int, str] | None:
+        parsed_pg, bare = _parse_qualified_block_id(bid)
+        if not bare:
+            return None
+        return (parsed_pg if parsed_pg is not None else fallback_page), bare
 
     def walk(nodes: Any, parent_path: list[str]) -> None:
         if not isinstance(nodes, list):
@@ -419,29 +473,33 @@ def _structure_metadata(root: Path) -> tuple[dict[str, int], dict[str, str]]:
             if not isinstance(node, dict):
                 continue
             title = str(node.get("title") or "").strip()
-            heading_bid = _normalize_block_id(node.get("block_id"))
+            node_page = int(node.get("page") or 0)
+            heading_key = key_for(node.get("block_id"), node_page)
             level = node.get("level")
             current_path = parent_path + ([title] if title else [])
-            if heading_bid:
+            if heading_key is not None:
                 if isinstance(level, int) and level > 0:
-                    levels.setdefault(heading_bid, level)
-                contexts.setdefault(heading_bid, " > ".join(parent_path))
+                    levels.setdefault(heading_key, level)
+                contexts.setdefault(heading_key, " > ".join(parent_path))
             children = node.get("children") or []
-            child_ids: set[str] = set()
+            child_keys: set[tuple[int, str]] = set()
             for child in children:
                 if isinstance(child, dict):
+                    child_page = int(child.get("page") or 0)
                     for bid in child.get("subtree_block_ids") or []:
-                        child_ids.add(_normalize_block_id(bid))
+                        ck = key_for(bid, child_page)
+                        if ck is not None:
+                            child_keys.add(ck)
             for bid in node.get("subtree_block_ids") or []:
-                norm = _normalize_block_id(bid)
-                if not norm or norm == heading_bid or norm in child_ids:
+                k = key_for(bid, node_page)
+                if k is None or k == heading_key or k in child_keys:
                     continue
                 if current_path:
-                    contexts.setdefault(norm, " > ".join(current_path))
+                    contexts.setdefault(k, " > ".join(current_path))
             for bid in node.get("own_block_ids") or []:
-                norm = _normalize_block_id(bid)
-                if norm and norm != heading_bid and current_path:
-                    contexts.setdefault(norm, " > ".join(current_path))
+                k = key_for(bid, node_page)
+                if k is not None and k != heading_key and current_path:
+                    contexts.setdefault(k, " > ".join(current_path))
             walk(children, current_path)
 
     walk(data.get("nodes"), [])
@@ -474,7 +532,16 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 line = line.strip()
                 if line:
                     structured_rows.append(json.loads(line))
-    structured_by_id = {row.get("block_id"): row for row in structured_rows}
+    structured_by_page_id: dict[tuple[int, str], dict[str, Any]] = {}
+    structured_by_id: dict[str, dict[str, Any]] = {}
+    for row in structured_rows:
+        bid = row.get("block_id")
+        if not bid:
+            continue
+        parsed_pg, bare = _parse_qualified_block_id(bid)
+        pg = parsed_pg if parsed_pg is not None else int(row.get("page") or 0)
+        structured_by_page_id[(pg, bare)] = row
+        structured_by_id.setdefault(bare, row)
 
     evidence: dict[str, Any] = {}
     if evidence_path.is_file():
@@ -528,16 +595,44 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
     for page_no in range(1, max_page + 1):
         page_sizes.setdefault(page_no, (595.276, 790.866))
 
-    blocks: list[Block] = []
+    seen_pages_by_bare: dict[str, int] = {}
+    has_page_local_id_collisions = False
     for raw in raw_blocks:
-        block_id = str(raw.get("block_id") or "")
-        if not block_id:
+        raw_bid = str(raw.get("block_id") or "")
+        if not raw_bid:
             continue
-        row = structured_by_id.get(block_id)
+        parsed_pg, bare = _parse_qualified_block_id(raw_bid)
+        if parsed_pg is not None:
+            continue
+        pg = int(raw.get("page") or 0)
+        if bare in seen_pages_by_bare and seen_pages_by_bare[bare] != pg:
+            has_page_local_id_collisions = True
+            break
+        seen_pages_by_bare.setdefault(bare, pg)
+
+    blocks: list[Block] = []
+    block_evidence_texts: dict[str, str] = {}
+    block_provider_texts: dict[str, str] = {}
+    for raw in raw_blocks:
+        raw_block_id = str(raw.get("block_id") or "")
+        if not raw_block_id:
+            continue
+        parsed_pg, bare_id = _parse_qualified_block_id(raw_block_id)
+        raw_page = parsed_pg if parsed_pg is not None else (
+            int(raw["page"]) if raw.get("page") else None
+        )
+        row = (
+            structured_by_page_id.get((raw_page, bare_id))
+            if raw_page is not None
+            else None
+        )
+        if row is None and not has_page_local_id_collisions:
+            row = structured_by_id.get(bare_id)
         try:
-            page = int(raw.get("page") or (row or {}).get("page") or 1)
+            page = parsed_pg if parsed_pg is not None else int(raw.get("page") or (row or {}).get("page") or 1)
         except (TypeError, ValueError):
             continue
+        block_id = _qualify_block_id(page, bare_id, has_page_local_id_collisions)
         page_pt = page_sizes.get(page, (595.276, 790.866))
         bbox = raw.get("bbox")
         if not isinstance(bbox, dict):
@@ -560,7 +655,13 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         provider_text = _sanitize_text(str(raw.get("text") or (row or {}).get("text") or "")).strip()
 
         ev_page = evidence_pages.get(page) or {}
-        spans = (ev_page.get("spans_by_block") or {}).get(block_id) or []
+        spans_map = ev_page.get("spans_by_block") or {}
+        spans = (
+            spans_map.get(raw_block_id)
+            or spans_map.get(bare_id)
+            or spans_map.get(block_id)
+            or []
+        )
         evidence_text, evidence_rect, evidence_size = _join_spans(spans, page_size=page_pt)
 
         text = provider_text
@@ -603,8 +704,8 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         heading_level = raw.get("heading_level")
         if heading_level is None and row:
             heading_level = row.get("heading_level")
-        if heading_level is None and block_id in structure_levels:
-            heading_level = structure_levels[block_id]
+        if heading_level is None:
+            heading_level = _lookup_page_map(structure_levels, page, bare_id)
         zone = str(raw.get("zone") or (row or {}).get("zone") or "")
         reading_order = raw.get("reading_order")
         if reading_order is None and row:
@@ -670,15 +771,17 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                     f"from L2 evidence ({len(text)} chars, {span_lines} spans)"
                 )
 
-        if block_id in inner_text_ids and role not in FLOAT_ROLES and role not in ("figure_caption", "table_caption"):
+        if _contains_page_set(inner_text_ids, page, bare_id) and role not in FLOAT_ROLES and role not in ("figure_caption", "table_caption"):
             role = "figure_inner_text"
             warnings.append(f"block {block_id}: protected as figure_inner_text by OCR metadata")
         owner_id = str(
             raw.get("owner_id")
             or (row or {}).get("owner_id")
-            or caption_owners.get(block_id)
+            or _lookup_page_map(caption_owners, page, bare_id)
             or ""
         )
+        block_evidence_texts[block_id] = evidence_text
+        block_provider_texts[block_id] = provider_text
         blocks.append(
             Block(
                 owner_id=owner_id,
@@ -692,10 +795,52 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 font_size=float(font_size),
                 zone=zone,
                 has_evidence_spans=has_evidence,
-                caption_label=caption_labels.get(block_id, ""),
-                section_context=section_contexts.get(block_id, ""),
+                caption_label=_lookup_page_map(caption_labels, page, bare_id) or "",
+                section_context=_lookup_page_map(section_contexts, page, bare_id) or "",
             )
         )
+
+    if len(blocks) >= 2:
+        order_idx = sorted(
+            range(len(blocks)),
+            key=lambda i: (blocks[i].reading_order, blocks[i].page, blocks[i].rect.y0, blocks[i].rect.x0),
+        )
+        for prev_idx, next_idx in zip(order_idx, order_idx[1:], strict=False):
+            prev = blocks[prev_idx]
+            nxt = blocks[next_idx]
+            if not (
+                prev.page == nxt.page
+                and prev.role == "body_paragraph"
+                and prev.has_evidence_spans
+                and not block_provider_texts.get(nxt.block_id)
+                and nxt.has_evidence_spans
+                and nxt.role in ("unknown", "body_paragraph")
+            ):
+                continue
+            prev_prov = block_provider_texts.get(prev.block_id, "")
+            prev_ev = block_evidence_texts.get(prev.block_id, "")
+            next_ev = block_evidence_texts.get(nxt.block_id, "")
+            if not prev_prov or not prev_ev or not next_ev:
+                continue
+            prev_prov_norm = _norm_alnum_lower(prev_prov)
+            prev_ev_norm = _norm_alnum_lower(prev_ev)
+            next_ev_norm = _norm_alnum_lower(next_ev)
+            if len(next_ev_norm) < 8 or len(prev_prov_norm) <= len(prev_ev_norm):
+                continue
+            tail_probe = next_ev_norm[-32:]
+            head_probe = next_ev_norm[:24]
+            if prev_prov_norm.endswith(tail_probe) or (
+                len(head_probe) >= 12
+                and head_probe in prev_prov_norm
+                and head_probe not in prev_ev_norm
+            ):
+                prev.text = prev_ev
+                was_unknown = nxt.role == "unknown"
+                if was_unknown:
+                    nxt.role = "body_paragraph"
+                warnings.append(
+                    f"block {prev.block_id}: split OCR-merged continuation into {nxt.block_id} from L2 evidence"
+                )
 
     body_sizes = [b.font_size for b in blocks if b.role in BODY_ROLES and b.font_size > 0]
     body_median = statistics.median(body_sizes) if body_sizes else 10.0
@@ -737,16 +882,29 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
 
     blocks.sort(key=lambda b: (b.reading_order, b.page, b.rect.y0, b.rect.x0))
 
+    by_id = {b.block_id: b for b in blocks}
+    by_page_bare = {
+        (b.page, _parse_qualified_block_id(b.block_id)[1]): b for b in blocks
+    }
+
+    def resolve_block(pg: int, bid: str) -> Block | None:
+        if bid in by_id:
+            return by_id[bid]
+        parsed_pg, bare = _parse_qualified_block_id(bid)
+        lookup_pg = parsed_pg if parsed_pg is not None else pg
+        return by_page_bare.get((lookup_pg, bare))
+
     floats: list[FloatRegion] = []
     for raw in resolved.get("blocks") or []:
-        block_id = str(raw.get("block_id") or "")
-        match = next((b for b in blocks if b.block_id == block_id), None)
+        raw_bid = str(raw.get("block_id") or "")
+        raw_pg = int(raw.get("page") or 0)
+        match = resolve_block(raw_pg, raw_bid)
         if match is None or match.role not in FLOAT_ROLES:
             continue
         kind = match.role.replace("_asset", "")
         floats.append(
             FloatRegion(
-                float_id=block_id,
+                float_id=match.block_id,
                 kind=kind,
                 page=match.page,
                 rect=match.rect,
@@ -757,15 +915,17 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
         page = fig.get("page")
         if page is None:
             continue
+        fig_pg = int(page)
         # Record figure ownership for mapping output even when asset blocks exist.
         for bid in fig.get("asset_block_ids") or []:
-            match = next((b for b in blocks if b.block_id == bid), None)
+            match = resolve_block(fig_pg, str(bid))
             if match is not None and not any(
-                f.kind == "figure" and f.rect.intersection(match.rect) for f in floats
+                f.page == match.page and f.kind == "figure" and f.rect.intersection(match.rect)
+                for f in floats
             ):
                 floats.append(
                     FloatRegion(
-                        float_id=str(fig.get("figure_id") or bid),
+                        float_id=str(fig.get("figure_id") or match.block_id),
                         kind="figure",
                         page=match.page,
                         rect=match.rect,
@@ -774,25 +934,26 @@ def load_bundle(bundle_dir: Path | str, *, pdf_path: Path | str | None = None) -
                 )
 
     existing_float_ids = {f.float_id for f in floats}
-    by_id = {b.block_id: b for b in blocks}
-    for bid, (kind, page, label) in float_assets.items():
-        if bid in existing_float_ids:
+    for (asset_pg, bare_bid), (kind, page, label) in float_assets.items():
+        lookup_pg = asset_pg if asset_pg > 0 else page
+        match = resolve_block(lookup_pg, bare_bid)
+        if match is None or match.block_id in existing_float_ids:
             continue
-        match = by_id.get(bid)
-        if match is None:
-            continue
-        if any(f.kind == kind and f.rect.intersection(match.rect) for f in floats):
+        if any(
+            f.page == match.page and f.kind == kind and f.rect.intersection(match.rect)
+            for f in floats
+        ):
             continue
         floats.append(
             FloatRegion(
-                float_id=bid,
+                float_id=match.block_id,
                 kind=kind,
                 page=page or match.page,
                 rect=match.rect,
                 label=label,
             )
         )
-        existing_float_ids.add(bid)
+        existing_float_ids.add(match.block_id)
 
     return LoadedBundle(
         doc_id=doc_id,

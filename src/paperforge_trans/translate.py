@@ -923,14 +923,18 @@ def translate_units(
         def run_task(task: _TranslationTask) -> tuple[list[str], str | None, bool]:
             _check_cancel(cancel_event)
             if task.batch:
-                raw = provider.translate(
-                    [task.probe],
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    glossary=glossary,
-                )[0]
+                raw: str | None = None
+                try:
+                    raw = provider.translate(
+                        [task.probe],
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        glossary=glossary,
+                    )[0]
+                except TranslationOutputError:
+                    raw = None
                 _check_cancel(cancel_event)
-                parts = _parse_batch(raw, len(task.units))
+                parts = _parse_batch(raw, len(task.units)) if raw is not None else None
                 if parts is not None:
                     cleaned = [
                         _clean_unit_output(part, source_text=member.text)
@@ -938,22 +942,25 @@ def translate_units(
                     ]
                     return cleaned, raw, False
                 _check_cancel(cancel_event)
-                parts = provider.translate(
-                    task.units,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    glossary=glossary,
-                )
-                _check_cancel(cancel_event)
-                if len(parts) != len(task.units):
-                    raise TranslationError(
-                        f"provider returned {len(parts)} translations for "
-                        f"{len(task.units)} units"
+                cleaned = []
+                any_ok = False
+                for member in task.units:
+                    _check_cancel(cancel_event)
+                    try:
+                        part = provider.translate(
+                            [member],
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            glossary=glossary,
+                        )[0]
+                        cleaned.append(_clean_unit_output(part, source_text=member.text))
+                        any_ok = True
+                    except TranslationOutputError:
+                        cleaned.append(member.text)
+                if not any_ok:
+                    raise TranslationOutputError(
+                        "provider returned invalid translation after output retries (batch fallback)"
                     )
-                cleaned = [
-                    _clean_unit_output(part, source_text=member.text)
-                    for part, member in zip(parts, task.units, strict=True)
-                ]
                 return cleaned, None, True
             limit = max(1, int(os.environ.get("PAPERFORGE_TRANS_MAX_UNIT_CHARS", "6000")))
             if len(task.probe.text) > limit:
