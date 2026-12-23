@@ -245,13 +245,9 @@ fn looks_like_author_or_affiliation(text: &str) -> bool {
         }
     }
     // Clinical journal author lines (`Eun Sun Choi, MD 1 • Boyeon Koo, MD 1,2 • ...`)
-    if !re_sentence_sep().is_match(&plain)
+    !re_sentence_sep().is_match(&plain)
         && re_md_phd_author().find_iter(&plain).count() >= 2
         && (plain.contains('•') || plain.contains('·') || sup_count >= 2)
-    {
-        return true;
-    }
-    false
 }
 
 fn norm_alnum_lower(text: &str) -> String {
