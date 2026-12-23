@@ -1656,6 +1656,191 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 block.block_id
             ));
         }
+        // Protect short journal masthead / volume lines (e.g. `Orthopedic Reviews\nVol. 17, 2025`)
+        // that OCR occasionally tags as body_paragraph on page 1.
+        let cur_trimmed = block.text.trim();
+        if block.page == 1
+            && block.role == "body_paragraph"
+            && stripped_len <= 64
+            && !cur_trimmed.ends_with('.')
+            && (cur_trimmed.contains("Vol.")
+                || cur_trimmed.contains("Volume ")
+                || cur_trimmed.contains("Issue ")
+                || cur_trimmed.starts_with('©'))
+        {
+            block.role = "frontmatter_noise".to_string();
+            warnings.push(format!(
+                "block {}: demoted masthead/volume line to frontmatter_noise",
+                block.block_id
+            ));
+        }
+    }
+
+    // Structured-abstract role normalization (page 1–2):
+    // 1) Promote misclassified `callout_box` / `body_paragraph` continuations directly
+    //    following an `abstract_body` in the same horizontal band (e.g. RSNA `Conclusion: ...`).
+    // 2) Protect copyright notices inside an abstract callout box (`©RSNA, 2026`).
+    // 3) Promote `section_heading` subheads directly preceding `abstract_body` blocks
+    //    (e.g. Orthopedic Reviews `Background` / `Objective` / `Methods` / `Results` / `Conclusion`)
+    //    to `abstract_heading` so the entire structured abstract flows in one unified container.
+    let abstract_lead_re = regex::Regex::new(
+        r"(?i)^\s*(?:background|purpose|objective|objectives|aim|aims|methods|materials\s+and\s+methods|patients\s+and\s+methods|results|findings|conclusion|conclusions|discussion|interpretation|summary|significance|clinical\s+relevance|limitations)\s*[:：\-—]",
+    )
+    .unwrap();
+    let abstract_subhead_re = regex::Regex::new(
+        r"(?i)^\s*(?:abstract|background|purpose|objective|objectives|aim|aims|methods|materials\s+and\s+methods|patients\s+and\s+methods|results|findings|conclusion|conclusions|discussion|interpretation|summary|significance)\s*[:：]?\s*$",
+    )
+    .unwrap();
+    let abs_rects: Vec<(u32, Rect)> = blocks
+        .iter()
+        .filter(|b| b.role == "abstract_body")
+        .map(|b| (b.page, b.rect))
+        .collect();
+    if !abs_rects.is_empty() {
+        for block in &mut blocks {
+            if block.page > 2 {
+                continue;
+            }
+            let same_page_abs: Vec<Rect> = abs_rects
+                .iter()
+                .filter(|(p, _)| *p == block.page)
+                .map(|(_, r)| *r)
+                .collect();
+            if same_page_abs.is_empty() {
+                continue;
+            }
+            let abs_min_x0 = same_page_abs
+                .iter()
+                .map(|r| r.x0)
+                .fold(f64::INFINITY, f64::min);
+            let abs_max_x1 = same_page_abs
+                .iter()
+                .map(|r| r.x1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let abs_max_y1 = same_page_abs
+                .iter()
+                .map(|r| r.y1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let t = block.text.trim();
+            if matches!(block.role.as_str(), "callout_box" | "body_paragraph")
+                && (block.rect.x0 - abs_min_x0).abs() <= 28.0
+                && block.rect.y0 >= abs_max_y1 - 4.0
+                && block.rect.y0 <= abs_max_y1 + 60.0
+            {
+                if t.starts_with('©') || t.to_ascii_lowercase().starts_with("copyright") {
+                    block.role = "frontmatter_noise".to_string();
+                } else if abstract_lead_re.is_match(t) && block.rect.x1 <= abs_max_x1 + 28.0 {
+                    block.role = "abstract_body".to_string();
+                }
+            } else if block.role == "section_heading"
+                && abstract_subhead_re.is_match(t)
+                && (block.rect.x0 - abs_min_x0).abs() <= 24.0
+                && same_page_abs
+                    .iter()
+                    .any(|ar| ar.y0 >= block.rect.y1 - 4.0 && ar.y0 - block.rect.y1 <= 28.0)
+            {
+                block.role = "abstract_heading".to_string();
+            }
+        }
+    }
+
+    // KB-level pure-Rust Layout Understanding pass (`BlockRoleModel`, ~4.2 KB weights,
+    // < 0.05 ms/page): calibrates ambiguous or misclassified frontmatter / callout /
+    // abstract roles across unseen publishers when model confidence >= 0.88.
+    let mut page_order: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (idx, b) in blocks.iter().enumerate() {
+        if !b.text.trim().is_empty() {
+            page_order.entry(b.page).or_default().push(idx);
+        }
+    }
+    let mut role_updates: Vec<(usize, String, String)> = Vec::new();
+    for (pno, mut idxs) in page_order {
+        idxs.sort_by(|&a, &b| {
+            blocks[a]
+                .rect
+                .y0
+                .partial_cmp(&blocks[b].rect.y0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(
+                    blocks[a]
+                        .rect
+                        .x0
+                        .partial_cmp(&blocks[b].rect.x0)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+        });
+        let (pw, ph) = page_sizes.get(&pno).copied().unwrap_or((595.276, 790.866));
+        for (pos, &idx) in idxs.iter().enumerate() {
+            let b = &blocks[idx];
+            if b.page > 2 {
+                continue;
+            }
+            let eligible = matches!(
+                b.role.as_str(),
+                "callout_box" | "unknown" | "frontmatter_noise"
+            ) || (b.page == 1
+                && matches!(b.role.as_str(), "body_paragraph" | "section_heading")
+                && b.rect.y0 < ph * 0.65);
+            if !eligible {
+                continue;
+            }
+            let prev_rect = pos.checked_sub(1).map(|p| blocks[idxs[p]].rect);
+            let next_rect = idxs.get(pos + 1).map(|&n| blocks[n].rect);
+            let feats = crate::layout_model::extract_block_features(
+                b,
+                prev_rect,
+                next_rect,
+                pw,
+                ph,
+                body_median,
+            );
+            let (pred, conf) = crate::layout_model::predict_block_role(&feats);
+            if conf < 0.88 {
+                continue;
+            }
+            let new_role = match pred {
+                crate::layout_model::LayoutRoleClass::ProtectChrome
+                    if matches!(b.role.as_str(), "callout_box" | "body_paragraph")
+                        && b.text.trim().chars().count() <= 140 =>
+                {
+                    Some("frontmatter_noise")
+                }
+                crate::layout_model::LayoutRoleClass::PaperTitle
+                    if b.role == "frontmatter_noise"
+                        && b.font_size >= 1.25 * body_median
+                        && b.text.trim().chars().count() <= 300 =>
+                {
+                    Some("paper_title")
+                }
+                crate::layout_model::LayoutRoleClass::AbstractHeading
+                    if matches!(b.role.as_str(), "section_heading" | "callout_box") =>
+                {
+                    Some("abstract_heading")
+                }
+                crate::layout_model::LayoutRoleClass::AbstractBody
+                    if matches!(b.role.as_str(), "callout_box" | "unknown") =>
+                {
+                    Some("abstract_body")
+                }
+                _ => None,
+            };
+            if let Some(nr) = new_role {
+                if nr != b.role {
+                    role_updates.push((
+                        idx,
+                        nr.to_string(),
+                        format!(
+                            "block {}: layout_model calibrated {} -> {} (conf={:.2})",
+                            b.block_id, b.role, nr, conf
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    for (idx, nr, warn) in role_updates {
+        blocks[idx].role = nr;
+        warnings.push(warn);
     }
 
     // On a page with a recognized title, long body-like blocks above the

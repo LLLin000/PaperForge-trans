@@ -106,7 +106,7 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         footnote_group_by_id.insert(block.block_id.clone(), idx);
     }
 
-    let mut grouped: Vec<Vec<Block>> = Vec::new();
+    let mut raw_grouped: Vec<Vec<Block>> = Vec::new();
     let mut emitted_footnotes: HashSet<usize> = HashSet::new();
     for block in &translated {
         if block.role == "footnote" {
@@ -115,9 +115,9 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
                 continue;
             }
             emitted_footnotes.insert(gi);
-            grouped.push(footnote_groups[gi].clone());
+            raw_grouped.push(footnote_groups[gi].clone());
         } else {
-            grouped.push(vec![block.clone()]);
+            raw_grouped.push(vec![block.clone()]);
         }
     }
 
@@ -127,6 +127,122 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
             .entry(block.page)
             .or_default()
             .push(block.clone());
+    }
+
+    // Flow-Container Merging:
+    // Merge contiguous same-column body blocks and contiguous structured-abstract blocks
+    // into unified flow containers when NO barrier (figure, table, footnote, caption,
+    // copyright, or non-translatable chrome) lies vertically between them.
+    // This eliminates the 35-45% vertical "Swiss-cheese" white voids created when
+    // shorter Chinese paragraphs are pinned to every original English block's y0.
+    fn is_abstract_role(role: &str) -> bool {
+        matches!(role, "abstract_heading" | "abstract_body")
+    }
+
+    fn has_barrier_between(
+        page: u32,
+        y_top: f64,
+        y_bot: f64,
+        x0: f64,
+        x1: f64,
+        all_by_page: &HashMap<u32, Vec<Block>>,
+        skip_ids: &HashSet<&str>,
+    ) -> bool {
+        let Some(blocks) = all_by_page.get(&page) else {
+            return false;
+        };
+        let band = Rect::new(x0, y_top, x1, y_bot);
+        for b in blocks {
+            if skip_ids.contains(b.block_id.as_str()) {
+                continue;
+            }
+            if b.rect.horizontal_overlap(&band) > 4.0
+                && b.rect.y1 > y_top - 1.0
+                && b.rect.y0 < y_bot + 1.0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut grouped: Vec<Vec<Block>> = Vec::with_capacity(raw_grouped.len());
+    for curr in raw_grouped {
+        let can_merge_into_prev = if let Some(prev) = grouped.last() {
+            let p_page = prev[0].page;
+            let c_page = curr[0].page;
+            if p_page != c_page {
+                false
+            } else {
+                let p_abs = prev.iter().all(|b| is_abstract_role(&b.role));
+                let c_abs = curr.iter().all(|b| is_abstract_role(&b.role));
+                let p_anchor = prev.iter().all(|b| role_in(&b.role, ANCHOR_ROLES));
+                let c_anchor = curr.iter().all(|b| role_in(&b.role, ANCHOR_ROLES));
+                let p_rect = Rect::from_union(&prev.iter().map(|b| b.rect).collect::<Vec<_>>());
+                let c_rect = Rect::from_union(&curr.iter().map(|b| b.rect).collect::<Vec<_>>());
+                let vgap = c_rect.y0 - p_rect.y1;
+                let union_x0 = p_rect.x0.min(c_rect.x0);
+                let union_x1 = p_rect.x1.max(c_rect.x1);
+                let skip_ids: HashSet<&str> = prev
+                    .iter()
+                    .chain(curr.iter())
+                    .map(|b| b.block_id.as_str())
+                    .collect();
+
+                let (pw, ph) = page_sizes.get(&p_page).copied().unwrap_or(DEFAULT_PAGE);
+                let barrier = has_barrier_between(
+                    p_page,
+                    p_rect.y1,
+                    c_rect.y0,
+                    union_x0,
+                    union_x1,
+                    &all_by_page,
+                    &skip_ids,
+                );
+                let compatible = (p_abs && c_abs) || (!p_anchor && !c_anchor);
+                if compatible && !barrier && vgap >= -4.0 {
+                    let prev_last = prev.last().unwrap();
+                    let curr_first = &curr[0];
+                    let a_is_head =
+                        crate::models::role_in(&prev_last.role, crate::models::HEADING_ROLES);
+                    let b_is_head =
+                        crate::models::role_in(&curr_first.role, crate::models::HEADING_ROLES);
+                    let a_ends_sentence = prev_last
+                        .text
+                        .trim_end()
+                        .ends_with(['.', '!', '?', '。', '！', '？']);
+                    let p_merge = crate::layout_model::predict_flow_merge_prob(
+                        p_rect,
+                        c_rect,
+                        prev_last.font_size.max(8.0),
+                        curr_first.font_size.max(8.0),
+                        p_abs,
+                        c_abs,
+                        a_is_head,
+                        b_is_head,
+                        !p_anchor && !c_anchor,
+                        false,
+                        false,
+                        barrier,
+                        p_page == 1,
+                        a_ends_sentence,
+                        pw,
+                        ph,
+                    );
+                    p_merge >= 0.55
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if can_merge_into_prev {
+            grouped.last_mut().unwrap().extend(curr);
+        } else {
+            grouped.push(curr);
+        }
     }
 
     fn is_rule_barrier(block: &Block) -> bool {

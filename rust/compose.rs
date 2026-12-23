@@ -364,9 +364,78 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
     let mut run_hit_rect: Option<[f64; 4]> = None;
     let mut removed = 0usize;
     let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
+    // Buffer simple non-text path ops (`m`, `l`, `re`) so stray hyperlink underlines
+    // drawn strictly inside an erased text block are removed alongside the English text.
+    let mut path_buf: Vec<Operation> = Vec::new();
+    let mut path_pts: Vec<(f64, f64)> = Vec::new();
+    let flush_path =
+        |buf: &mut Vec<Operation>, pts: &mut Vec<(f64, f64)>, out: &mut Vec<Operation>| {
+            out.append(buf);
+            pts.clear();
+        };
 
     for op in ops {
         let operator = op.operator.as_str();
+        if !in_text {
+            match operator {
+                "m" | "l" if op.operands.len() >= 2 => {
+                    let x = as_float(&op.operands[0], 0.0);
+                    let y = as_float(&op.operands[1], 0.0);
+                    path_pts.push(apply_mat(state.ctm, x, y));
+                    path_buf.push(op);
+                    continue;
+                }
+                "re" if op.operands.len() >= 4 => {
+                    let x = as_float(&op.operands[0], 0.0);
+                    let y = as_float(&op.operands[1], 0.0);
+                    let w = as_float(&op.operands[2], 0.0);
+                    let h = as_float(&op.operands[3], 0.0);
+                    path_pts.push(apply_mat(state.ctm, x, y));
+                    path_pts.push(apply_mat(state.ctm, x + w, y + h));
+                    path_buf.push(op);
+                    continue;
+                }
+                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" if !path_buf.is_empty() => {
+                    let mut is_stray_underline = false;
+                    if path_pts.len() >= 2 && path_pts.len() <= 4 {
+                        let min_x = path_pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                        let max_x = path_pts
+                            .iter()
+                            .map(|p| p.0)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let min_y = path_pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                        let max_y = path_pts
+                            .iter()
+                            .map(|p| p.1)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let pw = max_x - min_x;
+                        let ph = max_y - min_y;
+                        // Thin horizontal hyperlink underline strictly inside an erased text rect.
+                        if ph <= 2.5 && (8.0..=300.0).contains(&pw) {
+                            is_stray_underline = rects.iter().any(|r| {
+                                min_x >= r[0] - 2.0
+                                    && max_x <= r[2] + 2.0
+                                    && min_y >= r[1] - 4.0
+                                    && max_y <= r[3] + 2.0
+                            });
+                        }
+                    }
+                    if is_stray_underline {
+                        path_buf.clear();
+                        path_pts.clear();
+                        continue;
+                    }
+                    flush_path(&mut path_buf, &mut path_pts, &mut out);
+                    out.push(op);
+                    continue;
+                }
+                _ => {
+                    if !path_buf.is_empty() {
+                        flush_path(&mut path_buf, &mut path_pts, &mut out);
+                    }
+                }
+            }
+        }
         match operator {
             "q" => state_stack.push(state),
             "Q" => {
@@ -534,6 +603,9 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
             _ => out.push(op),
         }
     }
+    if !path_buf.is_empty() {
+        out.append(&mut path_buf);
+    }
     (out, removed)
 }
 
@@ -630,6 +702,31 @@ fn line_runs<'a>(
     owned
 }
 
+fn style_rgb(style: &str, bold: bool) -> Rgb {
+    if bold || style == "title" || style == "heading" {
+        Rgb {
+            r: 0.067,
+            g: 0.094,
+            b: 0.153,
+            icc_profile: None,
+        }
+    } else if style == "caption" || style == "footnote" {
+        Rgb {
+            r: 0.216,
+            g: 0.255,
+            b: 0.317,
+            icc_profile: None,
+        }
+    } else {
+        Rgb {
+            r: 0.110,
+            g: 0.122,
+            b: 0.149,
+            icc_profile: None,
+        }
+    }
+}
+
 fn draw_line(
     fonts: &mut FontCache,
     doc: &mut PdfDocument,
@@ -650,6 +747,27 @@ fn draw_line(
         return Ok(Vec::new());
     }
 
+    // Compute per-weight justification increment across CLReq CJK-safe boundaries
+    // (zero extra spacing inside English words/acronyms/numbers!).
+    let per_weight_extra = if line.justify && line.justify_extra > 0.0 {
+        let normal_chars: Vec<char> = runs
+            .iter()
+            .filter(|r| r.script.is_none())
+            .flat_map(|r| r.text.chars())
+            .collect();
+        let total_w: f64 = normal_chars
+            .windows(2)
+            .map(|w| crate::typeset::cjk_justify_slot_weight(w[0], w[1]))
+            .sum();
+        if total_w > 0.0 {
+            (line.justify_extra / total_w).min(0.30 * fs)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
     let mut ops = vec![
         Op::SaveGraphicsState,
         Op::SetTransformationMatrix {
@@ -661,39 +779,75 @@ fn draw_line(
         },
         Op::StartTextSection,
     ];
-    // NOTE: runs advance the text pen automatically; char spacing via Tc.
+    let mut prev_normal_ch: Option<char> = None;
+    let mut last_color: Option<(u8, u8, u8)> = None;
     for run in &runs {
         if run.text.is_empty() {
             continue;
         }
+        let rgb = style_rgb(&line.style, run.bold);
+        let col_key = (
+            (rgb.r * 255.0) as u8,
+            (rgb.g * 255.0) as u8,
+            (rgb.b * 255.0) as u8,
+        );
+        if last_color != Some(col_key) {
+            ops.push(Op::SetFillColor {
+                col: Color::Rgb(rgb),
+            });
+            last_color = Some(col_key);
+        }
         let id = fonts.id_for(doc, &run.font)?;
         let script = run.script;
         let scale = if script.is_some() { SCRIPT_SCALE } else { 1.0 };
+        let run_fs = fs * scale;
         let dy = match script {
             Some(Script::Sup) => 0.34 * fs,
             Some(Script::Sub) => -0.20 * fs,
             None => 0.0,
         };
-        if line.char_spacing != 0.0 {
-            let spacing = if script.is_some() {
-                0.0
-            } else {
-                line.char_spacing
-            };
-            ops.push(Op::SetCharacterSpacing {
-                multiplier: spacing as f32,
-            });
-        }
         ops.push(Op::SetLineOffset {
             multiplier: dy as f32,
         });
         ops.push(Op::SetFont {
             font: PdfFontHandle::External(id),
-            size: Pt((fs * scale) as f32),
+            size: Pt(run_fs as f32),
         });
-        ops.push(Op::ShowText {
-            items: vec![TextItem::Text(run.text.clone())],
-        });
+
+        if script.is_some() {
+            ops.push(Op::ShowText {
+                items: vec![TextItem::Text(run.text.clone())],
+            });
+            prev_normal_ch = None;
+            continue;
+        }
+
+        // Emit precision TJ items with 盘古之白 optical kerning, consecutive CJK
+        // punctuation compression, and CJK-safe justification.
+        let mut items: Vec<TextItem> = Vec::new();
+        let mut chunk = String::new();
+        for ch in run.text.chars() {
+            if let Some(prev) = prev_normal_ch {
+                let mut delta_pt = crate::typeset::cjk_pair_kern_em(prev, ch) * fs;
+                if per_weight_extra > 0.0 {
+                    delta_pt +=
+                        crate::typeset::cjk_justify_slot_weight(prev, ch) * per_weight_extra;
+                }
+                if delta_pt.abs() > 1e-4 {
+                    if !chunk.is_empty() {
+                        items.push(TextItem::Text(std::mem::take(&mut chunk)));
+                    }
+                    // PDF TJ offset is in thousandths of em; positive moves left, negative moves right.
+                    items.push(TextItem::Offset((-delta_pt / run_fs * 1000.0) as f32));
+                }
+            }
+            chunk.push(ch);
+            prev_normal_ch = Some(ch);
+        }
+        if !chunk.is_empty() {
+            items.push(TextItem::Text(chunk));
+        }
+        ops.push(Op::ShowText { items });
     }
     ops.push(Op::EndTextSection);
     ops.push(Op::RestoreGraphicsState);
