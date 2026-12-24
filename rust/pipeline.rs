@@ -456,7 +456,6 @@ pub fn transform(
         cache_read_paths.push(cache_in.clone());
     }
     let (cache_write_path, cache_meta) = if let Some(ref cache_out) = request.cache_out {
-        cache_read_paths.push(cache_out.clone());
         let source_pdf_sha256 = source_fingerprint(&pdf_path)?
             .get("sha256")
             .and_then(Value::as_str)

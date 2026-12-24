@@ -4,7 +4,6 @@
 
 use crate::mathrich::{protect_math, restore_math_with_count};
 use crate::models::{role_in, TranslationUnit, HEADING_ROLES};
-use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -12,8 +11,8 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CANCELLED_MARKER: &str = "translation cancelled";
@@ -502,6 +501,38 @@ fn strip_think_prefix(text: &str) -> &str {
     }
 }
 
+fn is_loopback_base_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+    )
+}
+
+fn build_http_client(base_url: &str, timeout: Duration) -> Result<reqwest::blocking::Client, reqwest::Error> {
+    let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
+    if is_loopback_base_url(base_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build()
+}
+
 impl OpenAICompatProvider {
     pub fn new(
         api_key: impl Into<String>,
@@ -516,10 +547,7 @@ impl OpenAICompatProvider {
         let resolved_timeout = timeout
             .filter(|duration| !duration.is_zero())
             .unwrap_or_else(default_timeout);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(resolved_timeout)
-            .build()
-            .ok();
+        let client = build_http_client(&base_url, resolved_timeout).ok();
         Self {
             api_key: api_key.into(),
             base_url,
@@ -768,9 +796,7 @@ impl OpenAICompatProvider {
         let client = match &self.client {
             Some(client) => client,
             None => {
-                fallback_client = reqwest::blocking::Client::builder()
-                    .timeout(self.timeout)
-                    .build()
+                fallback_client = build_http_client(&self.base_url, self.timeout)
                     .map_err(|err| format!("provider request failed: {err}"))?;
                 &fallback_client
             }
@@ -2199,69 +2225,16 @@ fn translate_units_inner(
         progress("translate_start", start);
 
         let workers = env_i64("PAPERFORGE_TRANS_WORKERS", 4).max(1) as usize;
-        let results: Vec<Result<TaskResult, TaskError>> = if workers > 1 && pending.len() > 1 {
-            let thread_count = workers.min(pending.len());
-            let run_all = |pending: &[Task]| -> Vec<Result<TaskResult, TaskError>> {
-                pending
-                    .par_iter()
-                    .map(|task| {
-                        set_thread_cancel(mirror.cloned());
-                        let result = run_task(
-                            task,
-                            &work_units,
-                            provider,
-                            source_lang,
-                            target_lang,
-                            glossary,
-                            cancel,
-                        );
-                        set_thread_cancel(None);
-                        result
-                    })
-                    .collect()
-            };
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(thread_count)
-                .build()
-            {
-                Ok(pool) => pool.install(|| run_all(&pending)),
-                Err(_) => pending
-                    .iter()
-                    .map(|task| {
-                        run_task(
-                            task,
-                            &work_units,
-                            provider,
-                            source_lang,
-                            target_lang,
-                            glossary,
-                            cancel,
-                        )
-                    })
-                    .collect(),
-            }
-        } else {
-            let mut collected = Vec::with_capacity(pending.len());
-            for task in &pending {
-                check_cancel(cancel)?;
-                collected.push(run_task(
-                    task,
-                    &work_units,
-                    provider,
-                    source_lang,
-                    target_lang,
-                    glossary,
-                    cancel,
-                ));
-            }
-            collected
-        };
-
         let total_tasks = pending.len();
         let total_units = pending_units;
         let mut done_tasks = 0usize;
         let mut done_units = 0usize;
-        for (task, result) in pending.iter().zip(results) {
+        let source_work = work_units.clone();
+
+        let mut apply_task_result = |task_idx: usize,
+                                     result: Result<TaskResult, TaskError>|
+         -> Result<(), String> {
+            let task = &pending[task_idx];
             let (parts, cache_value, fallback, failed_members) = match result {
                 Ok(result) => (
                     result.parts,
@@ -2343,6 +2316,91 @@ fn translate_units_inner(
             event.insert("units_done".to_string(), json!(done_units));
             event.insert("units_total".to_string(), json!(total_units));
             progress("translate_progress", event);
+            Ok(())
+        };
+
+        if workers > 1 && pending.len() > 1 {
+            let thread_count = workers.min(pending.len());
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let (tx, rx) = mpsc::channel::<(usize, Result<TaskResult, TaskError>)>();
+            let mut fatal_err: Option<String> = None;
+
+            std::thread::scope(|scope| {
+                for _ in 0..thread_count {
+                    let tx_w = tx.clone();
+                    let mirror_w = mirror.cloned();
+                    let next_ref = &next_idx;
+                    let abort_ref = &abort;
+                    let pending_ref = &pending;
+                    let source_ref = &source_work;
+                    scope.spawn(move || {
+                        set_thread_cancel(mirror_w);
+                        loop {
+                            if abort_ref.load(Ordering::Relaxed) || check_cancel(cancel).is_err() {
+                                break;
+                            }
+                            let ti = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if ti >= pending_ref.len() {
+                                break;
+                            }
+                            let res = run_task(
+                                &pending_ref[ti],
+                                source_ref,
+                                provider,
+                                source_lang,
+                                target_lang,
+                                glossary,
+                                cancel,
+                            );
+                            let is_abort = matches!(
+                                res,
+                                Err(TaskError::Cancelled) | Err(TaskError::Fatal(_))
+                            );
+                            if tx_w.send((ti, res)).is_err() || is_abort {
+                                if is_abort {
+                                    abort_ref.store(true, Ordering::Relaxed);
+                                }
+                                break;
+                            }
+                        }
+                        set_thread_cancel(None);
+                    });
+                }
+                drop(tx);
+                for (ti, res) in rx {
+                    if let Err(err) = apply_task_result(ti, res) {
+                        abort.store(true, Ordering::Relaxed);
+                        fatal_err = Some(err);
+                        break;
+                    }
+                }
+            });
+
+            if let Some(err) = fatal_err {
+                return Err(err);
+            }
+            if done_tasks < total_tasks {
+                cache.save();
+                check_cancel(cancel)?;
+            }
+        } else {
+            for ti in 0..pending.len() {
+                if check_cancel(cancel).is_err() {
+                    cache.save();
+                    return Err(CANCELLED_MARKER.to_string());
+                }
+                let res = run_task(
+                    &pending[ti],
+                    &source_work,
+                    provider,
+                    source_lang,
+                    target_lang,
+                    glossary,
+                    cancel,
+                );
+                apply_task_result(ti, res)?;
+            }
         }
         cache.save();
         let mut done_event = Map::new();
@@ -2601,5 +2659,62 @@ mod tests {
         assert_eq!(stats.output_fallbacks, 0);
         assert!(units[0].target_text.starts_with("译文：First paragraph"));
         assert!(units[1].target_text.starts_with("译文：Second paragraph"));
+    }
+
+    #[test]
+    fn streams_translate_progress_incrementally_and_detects_loopback() {
+        assert!(is_loopback_base_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_base_url("http://localhost:11434/v1"));
+        assert!(is_loopback_base_url("http://[::1]:11434/v1"));
+        assert!(!is_loopback_base_url("https://api.deepseek.com/v1"));
+
+        let mut units = vec![
+            TranslationUnit {
+                unit_id: "h1".into(),
+                kind: "heading".into(),
+                role: "section_heading".into(),
+                text: "1 | Introduction".into(),
+                block_ids: vec!["p1:1".into()],
+                ..Default::default()
+            },
+            TranslationUnit {
+                unit_id: "h2".into(),
+                kind: "heading".into(),
+                role: "section_heading".into(),
+                text: "2 | Results".into(),
+                block_ids: vec!["p2:1".into()],
+                ..Default::default()
+            },
+            TranslationUnit {
+                unit_id: "h3".into(),
+                kind: "heading".into(),
+                role: "section_heading".into(),
+                text: "3 | Conclusion".into(),
+                block_ids: vec!["p3:1".into()],
+                ..Default::default()
+            },
+        ];
+        let provider = MockProvider;
+        let mut progress_dones: Vec<u64> = Vec::new();
+        let mut on_progress = |name: &str, payload: Map<String, Value>| {
+            if name == "translate_progress" {
+                if let Some(d) = payload.get("done").and_then(Value::as_u64) {
+                    progress_dones.push(d);
+                }
+            }
+        };
+        let stats = translate_units(
+            &mut units,
+            &provider,
+            "en",
+            "zh",
+            &BTreeMap::new(),
+            None,
+            &mut on_progress,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.tasks, 3);
+        assert_eq!(progress_dones, vec![1, 2, 3]);
     }
 }
