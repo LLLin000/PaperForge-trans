@@ -525,7 +525,10 @@ fn is_loopback_base_url(url: &str) -> bool {
     )
 }
 
-fn build_http_client(base_url: &str, timeout: Duration) -> Result<reqwest::blocking::Client, reqwest::Error> {
+fn build_http_client(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
     let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
     if is_loopback_base_url(base_url) {
         builder = builder.no_proxy();
@@ -2231,93 +2234,92 @@ fn translate_units_inner(
         let mut done_units = 0usize;
         let source_work = work_units.clone();
 
-        let mut apply_task_result = |task_idx: usize,
-                                     result: Result<TaskResult, TaskError>|
-         -> Result<(), String> {
-            let task = &pending[task_idx];
-            let (parts, cache_value, fallback, failed_members) = match result {
-                Ok(result) => (
-                    result.parts,
-                    result.cache_value,
-                    result.batch_fallback,
-                    result.failed_members,
-                ),
-                Err(TaskError::Cancelled) => {
-                    cache.save();
-                    return Err(CANCELLED_MARKER.to_string());
-                }
-                Err(TaskError::Fatal(message)) => {
-                    cache.save();
-                    return Err(message);
-                }
-                Err(TaskError::Output(_message)) => {
-                    output_fallbacks += 1;
-                    for &idx in &task.indices {
+        let mut apply_task_result =
+            |task_idx: usize, result: Result<TaskResult, TaskError>| -> Result<(), String> {
+                let task = &pending[task_idx];
+                let (parts, cache_value, fallback, failed_members) = match result {
+                    Ok(result) => (
+                        result.parts,
+                        result.cache_value,
+                        result.batch_fallback,
+                        result.failed_members,
+                    ),
+                    Err(TaskError::Cancelled) => {
+                        cache.save();
+                        return Err(CANCELLED_MARKER.to_string());
+                    }
+                    Err(TaskError::Fatal(message)) => {
+                        cache.save();
+                        return Err(message);
+                    }
+                    Err(TaskError::Output(_message)) => {
+                        output_fallbacks += 1;
+                        for &idx in &task.indices {
+                            fallback_indices.insert(idx);
+                        }
+                        // Fall back to source text rather than aborting the run;
+                        // the fallback is not cached.
+                        (
+                            task.indices
+                                .iter()
+                                .map(|&idx| work_units[idx].text.clone())
+                                .collect::<Vec<String>>(),
+                            None,
+                            false,
+                            Vec::new(),
+                        )
+                    }
+                };
+                if !failed_members.is_empty() {
+                    output_fallbacks += failed_members.len();
+                    for &idx in &failed_members {
                         fallback_indices.insert(idx);
                     }
-                    // Fall back to source text rather than aborting the run;
-                    // the fallback is not cached.
-                    (
-                        task.indices
-                            .iter()
-                            .map(|&idx| work_units[idx].text.clone())
-                            .collect::<Vec<String>>(),
-                        None,
-                        false,
-                        Vec::new(),
-                    )
                 }
-            };
-            if !failed_members.is_empty() {
-                output_fallbacks += failed_members.len();
-                for &idx in &failed_members {
-                    fallback_indices.insert(idx);
+                if parts.len() != task.indices.len() {
+                    return Err(format!(
+                        "provider returned {} translations for {} units",
+                        parts.len(),
+                        task.indices.len()
+                    ));
                 }
-            }
-            if parts.len() != task.indices.len() {
-                return Err(format!(
-                    "provider returned {} translations for {} units",
-                    parts.len(),
-                    task.indices.len()
-                ));
-            }
-            if fallback {
-                batch_fallbacks += 1;
-                if cache_enabled {
-                    for (&idx, target) in task.indices.iter().zip(parts.iter()) {
-                        if !failed_members.contains(&idx) && !looks_like_prompt_leak(target) {
-                            let unit_key = cache_key(
-                                provider_name.as_str(),
-                                source_lang,
-                                target_lang,
-                                glossary,
-                                &work_units[idx],
-                            );
-                            cache.put(unit_key, target.clone());
+                if fallback {
+                    batch_fallbacks += 1;
+                    if cache_enabled {
+                        for (&idx, target) in task.indices.iter().zip(parts.iter()) {
+                            if !failed_members.contains(&idx) && !looks_like_prompt_leak(target) {
+                                let unit_key = cache_key(
+                                    provider_name.as_str(),
+                                    source_lang,
+                                    target_lang,
+                                    glossary,
+                                    &work_units[idx],
+                                );
+                                cache.put(unit_key, target.clone());
+                            }
                         }
+                        cache.save_if_due();
                     }
-                    cache.save_if_due();
                 }
-            }
-            for (&idx, target) in task.indices.iter().zip(parts.iter()) {
-                work_units[idx].target_text = target.clone();
-            }
-            if cache_enabled {
-                if let Some(value) = cache_value {
-                    cache.put(task.cache_key.clone(), value);
-                    cache.save_if_due();
+                for (&idx, target) in task.indices.iter().zip(parts.iter()) {
+                    work_units[idx].target_text = target.clone();
                 }
-            }
-            done_tasks += 1;
-            done_units += task.indices.len();
-            let mut event = Map::new();
-            event.insert("done".to_string(), json!(done_tasks));
-            event.insert("tasks".to_string(), json!(total_tasks));
-            event.insert("units_done".to_string(), json!(done_units));
-            event.insert("units_total".to_string(), json!(total_units));
-            progress("translate_progress", event);
-            Ok(())
-        };
+                if cache_enabled {
+                    if let Some(value) = cache_value {
+                        cache.put(task.cache_key.clone(), value);
+                        cache.save_if_due();
+                    }
+                }
+                done_tasks += 1;
+                done_units += task.indices.len();
+                let mut event = Map::new();
+                event.insert("done".to_string(), json!(done_tasks));
+                event.insert("tasks".to_string(), json!(total_tasks));
+                event.insert("units_done".to_string(), json!(done_units));
+                event.insert("units_total".to_string(), json!(total_units));
+                progress("translate_progress", event);
+                Ok(())
+            };
 
         if workers > 1 && pending.len() > 1 {
             let thread_count = workers.min(pending.len());
@@ -2353,10 +2355,8 @@ fn translate_units_inner(
                                 glossary,
                                 cancel,
                             );
-                            let is_abort = matches!(
-                                res,
-                                Err(TaskError::Cancelled) | Err(TaskError::Fatal(_))
-                            );
+                            let is_abort =
+                                matches!(res, Err(TaskError::Cancelled) | Err(TaskError::Fatal(_)));
                             if tx_w.send((ti, res)).is_err() || is_abort {
                                 if is_abort {
                                     abort_ref.store(true, Ordering::Relaxed);
