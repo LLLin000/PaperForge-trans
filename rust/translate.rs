@@ -2385,13 +2385,13 @@ fn translate_units_inner(
                 check_cancel(cancel)?;
             }
         } else {
-            for ti in 0..pending.len() {
+            for (ti, task) in pending.iter().enumerate() {
                 if check_cancel(cancel).is_err() {
                     cache.save();
                     return Err(CANCELLED_MARKER.to_string());
                 }
                 let res = run_task(
-                    &pending[ti],
+                    task,
                     &source_work,
                     provider,
                     source_lang,
