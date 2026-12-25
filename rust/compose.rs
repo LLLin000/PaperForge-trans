@@ -241,6 +241,29 @@ fn char_weight(ch: char) -> f64 {
     {
         return 1.0;
     }
+    if matches!(
+        ch,
+        'i' | 'l'
+            | 'j'
+            | 't'
+            | 'f'
+            | 'r'
+            | 'I'
+            | '1'
+            | '.'
+            | ','
+            | ':'
+            | ';'
+            | '!'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '\''
+            | '|'
+    ) {
+        return 0.28;
+    }
     if ch.is_uppercase() {
         return 0.62;
     }
@@ -315,11 +338,18 @@ fn text_bbox(
     Some([x0, y0, x1, y1])
 }
 
-fn find_hit_rect(bbox: [f64; 4], rects: &[[f64; 4]]) -> Option<[f64; 4]> {
+#[derive(Clone, Copy, Debug)]
+struct EraseRect {
+    bbox: [f64; 4],
+    is_table_cell: bool,
+}
+
+fn find_hit_rect(bbox: [f64; 4], rects: &[EraseRect]) -> Option<EraseRect> {
     let bh = (bbox[3] - bbox[1]).abs();
     let min_ov_y = (bh * 0.30).clamp(0.5, 2.2);
     let (x0, x1) = (bbox[0] - 1.0, bbox[2] + 1.0);
-    rects.iter().copied().find(|r| {
+    rects.iter().copied().find(|er| {
+        let r = er.bbox;
         if x1 <= r[0] || x0 >= r[2] {
             return false;
         }
@@ -349,7 +379,7 @@ struct GState {
 }
 
 /// Pure port of the Python loop. Returns (kept operations, removed count).
-fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>, usize) {
+fn strip_operations(ops: Vec<Operation>, rects: &[EraseRect]) -> (Vec<Operation>, usize) {
     if rects.is_empty() {
         return (ops, 0);
     }
@@ -366,7 +396,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
     };
     let mut state_stack: Vec<GState> = Vec::new();
     let mut in_text = false;
-    let mut run_hit_rect: Option<[f64; 4]> = None;
+    let mut run_hit_rect: Option<EraseRect> = None;
     let mut removed = 0usize;
     let mut out: Vec<Operation> = Vec::with_capacity(ops.len());
     // Buffer simple non-text path ops (`m`, `l`, `re`) so stray hyperlink underlines
@@ -419,14 +449,16 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                         // OR thin decorative vertical section-number bar (e.g. Wiley `1 | Intro`)
                         // strictly inside a short single-line heading erase rect.
                         if ph <= 2.5 && (8.0..=300.0).contains(&pw) {
-                            is_stray_underline = rects.iter().any(|r| {
+                            is_stray_underline = rects.iter().any(|er| {
+                                let r = er.bbox;
                                 min_x >= r[0] - 2.0
                                     && max_x <= r[2] + 2.0
                                     && min_y >= r[1] - 4.0
                                     && max_y <= r[3] + 2.0
                             });
                         } else if pw <= 2.5 && (6.0..=20.0).contains(&ph) {
-                            is_stray_underline = rects.iter().any(|r| {
+                            is_stray_underline = rects.iter().any(|er| {
+                                let r = er.bbox;
                                 let rh = (r[3] - r[1]).abs();
                                 rh <= 24.0
                                     && min_x >= r[0] + 2.0
@@ -583,10 +615,10 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                 // UNLESS the current bbox jumped horizontally far past `r` (e.g.
                 // across columns in a table row into an untouched numeric column!).
                 if matched_rect.is_none() {
-                    if let Some(prev_r) = run_hit_rect {
-                        let prev_is_table_cell = (prev_r[3] - prev_r[1]).abs() <= 14.0;
-                        let jumped_past_col =
-                            prev_is_table_cell && bbox_opt.is_some_and(|b| b[0] > prev_r[2] + 12.0);
+                    if let Some(prev_er) = run_hit_rect {
+                        let prev_r = prev_er.bbox;
+                        let jumped_past_col = prev_er.is_table_cell
+                            && bbox_opt.is_some_and(|b| b[0] > prev_r[2] + 12.0);
                         if jumped_past_col {
                             run_hit_rect = None;
                         } else {
@@ -597,7 +629,7 @@ fn strip_operations(ops: Vec<Operation>, rects: &[[f64; 4]]) -> (Vec<Operation>,
                                 && ay + state.font_size >= prev_r[1] - 2.0
                                 && ay <= prev_r[3] + 2.0
                             {
-                                matched_rect = Some(prev_r);
+                                matched_rect = Some(prev_er);
                             }
                         }
                     }
@@ -638,7 +670,7 @@ fn strip_page_text(
     doc: &mut Document,
     page_no: u32,
     page_id: ObjectId,
-    rects: &[[f64; 4]],
+    rects: &[EraseRect],
 ) -> Result<usize, String> {
     if rects.is_empty() {
         return Ok(0);
@@ -1205,7 +1237,7 @@ pub fn compose_pdf_to_bytes(
     // produced typeset overlay lines (when `rendered_block_ids` is populated),
     // preventing blank white holes on cache-miss or skipped units.
     let filter_by_rendered = !typeset.rendered_block_ids.is_empty();
-    let mut erase: BTreeMap<u32, Vec<Rect>> = BTreeMap::new();
+    let mut erase: BTreeMap<u32, Vec<(Rect, bool)>> = BTreeMap::new();
     for block in &layout.blocks {
         let should_erase = if filter_by_rendered {
             typeset.rendered_block_ids.contains(&block.block_id)
@@ -1213,21 +1245,32 @@ pub fn compose_pdf_to_bytes(
             is_translatable(block)
         };
         if should_erase {
-            let erase_rect = if block.role == "table_cell" {
+            let is_table_cell = block.role == "table_cell";
+            let erase_rect = if is_table_cell {
                 // Keep table_cell erase strictly inside its own cell bounds so
                 // adjacent table rows and numeric columns are never grazed.
                 block.rect
             } else {
                 block.rect.expand(1.5)
             };
-            erase.entry(block.page).or_default().push(erase_rect);
+            erase
+                .entry(block.page)
+                .or_default()
+                .push((erase_rect, is_table_cell));
         }
     }
     for (page_no, page_id) in &src_pages {
         let geom = geoms[page_no];
-        let rects: Vec<[f64; 4]> = erase
+        let rects: Vec<EraseRect> = erase
             .get(page_no)
-            .map(|rs| rs.iter().map(|r| map_layout_rect(r, &geom)).collect())
+            .map(|rs| {
+                rs.iter()
+                    .map(|(r, is_table_cell)| EraseRect {
+                        bbox: map_layout_rect(r, &geom),
+                        is_table_cell: *is_table_cell,
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         strip_page_text(&mut doc, *page_no, *page_id, &rects)?;
     }
@@ -1370,6 +1413,13 @@ mod tests {
         Operation::new(operator, operands)
     }
 
+    fn er(bbox: [f64; 4], is_table_cell: bool) -> EraseRect {
+        EraseRect {
+            bbox,
+            is_table_cell,
+        }
+    }
+
     #[test]
     fn strip_removes_intersecting_show_only() {
         let ops = vec![
@@ -1416,7 +1466,7 @@ mod tests {
             ),
             op("ET", vec![]),
         ];
-        let rects = [[90.0, 690.0, 200.0, 720.0]];
+        let rects = [er([90.0, 690.0, 200.0, 720.0], false)];
         let (kept, removed) = strip_operations(ops, &rects);
         assert_eq!(removed, 1);
         let shown: Vec<String> = kept
@@ -1456,7 +1506,7 @@ mod tests {
             )],
         ));
         ops.push(op("ET", vec![]));
-        let (kept, removed) = strip_operations(ops, &[[0.0, 0.0, 200.0, 100.0]]);
+        let (kept, removed) = strip_operations(ops, &[er([0.0, 0.0, 200.0, 100.0], false)]);
         assert_eq!(removed, 1);
         assert!(kept.iter().any(|o| o.operator == "T*"));
         assert!(!kept.iter().any(|o| o.operator == "'"));
@@ -1510,7 +1560,7 @@ mod tests {
             op("ET", vec![]),
         ];
         // Hit box at x=[150, 170] only intersects after the -5000 TJ kern shift!
-        let (_, removed) = strip_operations(ops, &[[150.0, 695.0, 170.0, 715.0]]);
+        let (_, removed) = strip_operations(ops, &[er([150.0, 695.0, 170.0, 715.0], false)]);
         assert_eq!(removed, 1);
     }
 
@@ -1610,7 +1660,7 @@ mod tests {
             ),
             op("ET", vec![]),
         ];
-        let (kept, removed) = strip_operations(ops, &[[70.0, 660.0, 205.0, 670.0]]);
+        let (kept, removed) = strip_operations(ops, &[er([70.0, 660.0, 205.0, 670.0], true)]);
         assert_eq!(removed, 1);
         let kept_text: Vec<String> = kept
             .iter()
@@ -1618,5 +1668,47 @@ mod tests {
             .map(|o| operand_text(&o.operands[0]))
             .collect();
         assert_eq!(kept_text, vec!["1.03 (1.00, 1.07)", "AST (IU/L)*"]);
+    }
+
+    #[test]
+    fn strip_single_line_heading_does_not_leave_trailing_number_or_paren() {
+        let ops = vec![
+            op("BT", vec![]),
+            op(
+                "Tf",
+                vec![Object::Name(b"F1".to_vec()), Object::Integer(10)],
+            ),
+            op(
+                "Tm",
+                vec![
+                    Object::Integer(1),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(1),
+                    Object::Integer(166),
+                    Object::Integer(500),
+                ],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(
+                    b"3.3. Multivariate Analyses (Table".to_vec(),
+                    lopdf::StringFormat::Literal,
+                )],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(b" 5".to_vec(), lopdf::StringFormat::Literal)],
+            ),
+            op(
+                "Tj",
+                vec![Object::String(b")".to_vec(), lopdf::StringFormat::Literal)],
+            ),
+            op("ET", vec![]),
+        ];
+        // Single-line heading height <= 14pt is NOT a table cell; trailing ` 5` and `)` must be erased.
+        let (kept, removed) = strip_operations(ops, &[er([165.0, 498.5, 313.0, 511.5], false)]);
+        assert_eq!(removed, 3);
+        assert!(!kept.iter().any(|o| o.operator == "Tj"));
     }
 }

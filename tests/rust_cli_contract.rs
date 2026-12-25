@@ -388,6 +388,12 @@ fn translate_ocr_config_file_keeps_secret_out_of_argv() {
             .any(|item| item.as_str().unwrap_or("").contains(secret)),
         "secret appeared in argv: {argv:?}"
     );
+    assert!(
+        !argv
+            .iter()
+            .any(|item| item.as_str() == Some("--cancel-stdin")),
+        "must not pass --cancel-stdin to paperforge-ocr (deadlocks v0.1.6 on Windows): {argv:?}"
+    );
     assert_eq!(recorded["provider_config"]["token"], secret);
     let _ = std::fs::remove_dir_all(&dir);
 }

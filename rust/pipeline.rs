@@ -351,9 +351,7 @@ pub fn transform(
             requested_provider.as_deref(),
             request.ocr_provider_config.as_ref(),
             &mut |event, payload| {
-                if event == "ocr_progress" {
-                    progress(event, payload);
-                }
+                progress(event, payload);
             },
             cancel,
         )

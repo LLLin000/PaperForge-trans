@@ -2,7 +2,7 @@
 //! client and content-addressed cache. Faithful port of
 //! `src/paperforge_trans/translate.py`.
 
-use crate::mathrich::{protect_math, restore_math_with_count};
+use crate::mathrich::{normalize_inline_latex, protect_math, restore_math_with_count};
 use crate::models::{role_in, TranslationUnit, HEADING_ROLES};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -409,7 +409,7 @@ fn clean_unit_output(raw: &str, source_text: &str) -> String {
     static SUP_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?sup>").unwrap());
     static SUB_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?sub>").unwrap());
 
-    let text = raw.trim().to_string();
+    let text = strip_think_artifacts(raw);
     let text = P_TAG_RE.replace_all(&text, "").trim().to_string();
     let text = ZH_CONTEXT_RE.replace(&text, "").into_owned();
     let mut text = EN_CONTEXT_RE.replace(&text, "").into_owned();
@@ -428,6 +428,12 @@ fn clean_unit_output(raw: &str, source_text: &str) -> String {
             if first == '/' || first == '／' {
                 text = text.trim_start_matches(['/', '／', ' ']).trim().to_string();
             }
+        }
+    }
+    if has_en_zh_duplication(source_text, &text) {
+        let deduped = strip_verbatim_en_prefix(source_text, &text);
+        if !deduped.is_empty() {
+            text = deduped;
         }
     }
     if looks_like_prompt_leak(&text) {
@@ -479,26 +485,188 @@ fn default_timeout() -> Duration {
     safe_duration_secs(env_f64("PAPERFORGE_TRANS_TIMEOUT", 90.0), 90.0, 3600.0)
 }
 
-/// OpenAI-compatible chat client; Ollama's /v1 endpoint works directly.
+/// OpenAI-compatible chat client; Ollama's native `/api/chat` and `/v1` endpoints work directly.
 #[derive(Clone, Debug)]
 pub struct OpenAICompatProvider {
     pub api_key: String,
     pub base_url: String,
     pub model: String,
     pub timeout: Duration,
+    /// When true, prefer Ollama's native `/api/chat` with `"think": false`
+    /// (falling back to `/v1/chat/completions` with `"reasoning_effort": "none"`).
+    pub is_ollama: bool,
     /// Optional cancellation flag consulted during HTTP retries.
     pub cancel: Option<Arc<AtomicBool>>,
     client: Option<reqwest::blocking::Client>,
 }
 
-fn strip_think_prefix(text: &str) -> &str {
-    static THINK_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?is)^\s*<think>.*?</think>\s*").unwrap());
-    if let Some(matched) = THINK_RE.find(text) {
-        text[matched.end()..].trim()
-    } else {
-        text.trim()
+fn strip_think_artifacts(text: &str) -> String {
+    static THINK_BLOCK_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").unwrap());
+    static THINK_UNCLOSED_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<think>.*$").unwrap());
+    static THINK_CLOSE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)</?think>").unwrap());
+    static SLASH_THINK_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|\s+)/(?:no_)?think\b").unwrap());
+    static MULTI_SPACE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+
+    let s = THINK_BLOCK_RE.replace_all(text, " ");
+    let s = THINK_UNCLOSED_RE.replace_all(&s, " ");
+    let s = THINK_CLOSE_RE.replace_all(&s, " ");
+    let s = SLASH_THINK_RE.replace_all(&s, " ");
+    MULTI_SPACE_RE.replace_all(s.trim(), " ").trim().to_string()
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    ('\u{3400}'..='\u{4dbf}').contains(&ch)
+        || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+        || ('\u{f900}'..='\u{faff}').contains(&ch)
+}
+
+fn alnum_lower(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+/// Detect when a small/reasoning model echoed the English source verbatim before
+/// appending the Chinese translation (e.g. Qwen3 Sec 2.10 EN+ZH duplication).
+fn has_en_zh_duplication(source: &str, target: &str) -> bool {
+    let src_alpha = source.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if src_alpha < 40 {
+        return false;
     }
+    let tgt_cjk = target.chars().filter(|&c| is_cjk_char(c)).count();
+    if tgt_cjk < 12 {
+        return false;
+    }
+    let Some(first_cjk_byte) = target
+        .char_indices()
+        .find(|&(_, c)| is_cjk_char(c))
+        .map(|(i, _)| i)
+    else {
+        return false;
+    };
+    let leading = &target[..first_cjk_byte];
+    let lead_alpha = leading.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if lead_alpha < 45 {
+        return false;
+    }
+    let src_norm = alnum_lower(source);
+    let lead_norm = alnum_lower(leading);
+    let probe: String = src_norm.chars().take(24).collect();
+    if probe.len() >= 20 && lead_norm.contains(&probe) {
+        return true;
+    }
+    lead_alpha >= 80 && (lead_alpha as f64) / (src_alpha as f64) >= 0.45
+}
+
+fn strip_verbatim_en_prefix(source: &str, target: &str) -> String {
+    if !has_en_zh_duplication(source, target) {
+        return target.to_string();
+    }
+    // Prefer splitting at a newline before the Chinese translation starts.
+    let lines = py_splitlines(target);
+    if lines.len() >= 2 {
+        if let Some(first_zh_line) = lines
+            .iter()
+            .position(|line| line.chars().filter(|&c| is_cjk_char(c)).count() >= 4)
+        {
+            if first_zh_line > 0 {
+                let tail = lines[first_zh_line..].join("\n").trim().to_string();
+                if tail.chars().filter(|&c| is_cjk_char(c)).count() >= 10 {
+                    return tail;
+                }
+            }
+        }
+    }
+    // Otherwise split at the sentence/delimiter boundary immediately preceding the first CJK char.
+    let Some(first_cjk_byte) = target
+        .char_indices()
+        .find(|&(_, c)| is_cjk_char(c))
+        .map(|(i, _)| i)
+    else {
+        return target.to_string();
+    };
+    let prefix = &target[..first_cjk_byte];
+    let cut = prefix
+        .rfind(['\n', '。', '!', '?'])
+        .or_else(|| prefix.rfind(". "))
+        .or_else(|| prefix.rfind(')'))
+        .map(|i| i + 1)
+        .unwrap_or(first_cjk_byte);
+    let candidate = target[cut..]
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '/' | '%' | '-' | '—' | ':' | '：' | '.')
+        })
+        .trim();
+    if candidate.chars().filter(|&c| is_cjk_char(c)).count() >= 10 {
+        candidate.to_string()
+    } else {
+        target[first_cjk_byte..].trim().to_string()
+    }
+}
+
+/// Guard against small reasoning models hallucinating multi-sentence prose inside
+/// short headings, paper titles, or table header cells.
+fn is_hallucinated_length(unit: &TranslationUnit, target: &str, target_lang: &str) -> bool {
+    if !is_zh_target(target_lang) {
+        return false;
+    }
+    let src_plain = plain_tags(&unit.text);
+    let tgt_plain = plain_tags(target);
+    let src_len = src_plain.chars().count();
+    let tgt_len = tgt_plain.chars().count();
+    let short_structural = matches!(unit.kind.as_str(), "heading" | "title" | "table_cell")
+        || matches!(unit.role.as_str(), "table_cell" | "paper_title")
+        || src_len <= 60;
+    if !short_structural || src_len == 0 {
+        return false;
+    }
+    let max_allowed = ((src_len as f64) * 2.2).max(src_len as f64 + 18.0).ceil() as usize;
+    tgt_len >= 32 && tgt_len > max_allowed
+}
+
+fn is_ollama_base_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&trimmed);
+    let authority = after_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    authority.ends_with(":11434") || authority.contains("ollama")
+}
+
+fn ollama_native_chat_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/v1/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/chat/completions"))
+        .or_else(|| trimmed.strip_suffix("/v1"))
+        .or_else(|| trimmed.strip_suffix("/api/chat"))
+        .unwrap_or(trimmed);
+    format!("{root}/api/chat")
+}
+
+fn is_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("qwen3")
+        || lower.contains("deepseek-r1")
+        || lower.contains("qwq")
+        || lower.contains("gpt-oss")
+        || lower.contains("thinking")
+        || lower.contains("reasoner")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
 }
 
 fn is_loopback_base_url(url: &str) -> bool {
@@ -550,12 +718,14 @@ impl OpenAICompatProvider {
         let resolved_timeout = timeout
             .filter(|duration| !duration.is_zero())
             .unwrap_or_else(default_timeout);
+        let is_ollama = is_ollama_base_url(&base_url);
         let client = build_http_client(&base_url, resolved_timeout).ok();
         Self {
             api_key: api_key.into(),
             base_url,
             model: model.into(),
             timeout: resolved_timeout,
+            is_ollama,
             cancel: None,
             client,
         }
@@ -645,49 +815,72 @@ impl OpenAICompatProvider {
         let mut last_text = String::new();
         for attempt in 0..=retries {
             let temperature_value = if is_title { 0.0 } else { temperature };
-            let payload = json!({
-                "model": self.model,
-                "temperature": temperature_value,
-                "max_tokens": max_tokens_value,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-            });
-            let data = self.request_json(&payload)?;
-            let choice = data
-                .get("choices")
-                .and_then(|choices| choices.as_array())
-                .and_then(|choices| choices.first());
-            let (finish_reason, response_content) = match choice {
-                Some(choice) => {
-                    let content_value = choice
-                        .get("message")
-                        .and_then(|message| message.get("content"))
-                        .cloned();
-                    match content_value {
-                        Some(content_value) => (
-                            choice
-                                .get("finish_reason")
-                                .and_then(|reason| reason.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            content_value,
-                        ),
-                        None => {
-                            return Err(format!(
-                                "unexpected provider response: {}",
-                                trunc_chars(&data.to_string(), 300)
-                            ))
+            let messages = json!([
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ]);
+            let (finish_reason, response_content) = if self.is_ollama {
+                let ollama_payload = json!({
+                    "model": self.model,
+                    "stream": false,
+                    "think": false,
+                    "options": {
+                        "temperature": temperature_value,
+                        "num_predict": max_tokens_value,
+                    },
+                    "messages": messages,
+                });
+                let native_url = ollama_native_chat_url(&self.base_url);
+                match self.request_json_url(&native_url, &ollama_payload) {
+                    Ok(data) => {
+                        let content_value = data
+                            .get("message")
+                            .and_then(|message| message.get("content"))
+                            .cloned();
+                        let done_reason = data
+                            .get("done_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        match content_value {
+                            Some(content_value) => (done_reason, content_value),
+                            None => {
+                                return Err(format!(
+                                    "unexpected provider response: {}",
+                                    trunc_chars(&data.to_string(), 300)
+                                ))
+                            }
                         }
                     }
+                    Err(err) if err.contains("HTTP 404") || err.contains("HTTP 405") => {
+                        // Fallback for OpenAI-only proxies/mocks listening on an Ollama port.
+                        let mut fallback_payload = json!({
+                            "model": self.model,
+                            "temperature": temperature_value,
+                            "max_tokens": max_tokens_value,
+                            "think": false,
+                            "reasoning_effort": "none",
+                            "messages": messages,
+                        });
+                        if !is_reasoning_model(&self.model) {
+                            if let Some(obj) = fallback_payload.as_object_mut() {
+                                obj.remove("reasoning_effort");
+                            }
+                        }
+                        let data = self.request_json(&fallback_payload)?;
+                        extract_openai_choice(&data)?
+                    }
+                    Err(err) => return Err(err),
                 }
-                None => {
-                    return Err(format!(
-                        "unexpected provider response: {}",
-                        trunc_chars(&data.to_string(), 300)
-                    ))
-                }
+            } else {
+                let payload = json!({
+                    "model": self.model,
+                    "temperature": temperature_value,
+                    "max_tokens": max_tokens_value,
+                    "messages": messages,
+                });
+                let data = self.request_json(&payload)?;
+                extract_openai_choice(&data)?
             };
             if finish_reason == "length" {
                 if length_retried {
@@ -710,10 +903,24 @@ impl OpenAICompatProvider {
                     .collect(),
                 _ => String::new(),
             };
-            let text = strip_think_prefix(&raw_text).to_string();
+            let mut text = strip_think_artifacts(&raw_text);
             let mut reasons: Vec<&str> = Vec::new();
             if text.is_empty() {
                 reasons.push("empty");
+            }
+            if is_zh_target(target_lang) && has_en_zh_duplication(&unit.text, &text) {
+                let stripped = strip_verbatim_en_prefix(&unit.text, &text);
+                if attempt == retries
+                    && !stripped.is_empty()
+                    && !has_en_zh_duplication(&unit.text, &stripped)
+                {
+                    text = stripped;
+                } else {
+                    reasons.push("source+target duplication");
+                }
+            }
+            if is_hallucinated_length(unit, &text, target_lang) {
+                reasons.push("hallucinated length overflow");
             }
             if is_zh_target(target_lang)
                 && unit
@@ -722,11 +929,7 @@ impl OpenAICompatProvider {
                     .filter(|ch| ch.is_ascii_alphabetic())
                     .count()
                     >= 8
-                && !text.chars().any(|ch| {
-                    ('\u{3400}'..='\u{4dbf}').contains(&ch)
-                        || ('\u{4e00}'..='\u{9fff}').contains(&ch)
-                        || ('\u{f900}'..='\u{faff}').contains(&ch)
-                })
+                && !text.chars().any(is_cjk_char)
             {
                 reasons.push("no target-language text");
             }
@@ -761,6 +964,14 @@ impl OpenAICompatProvider {
                         "You are a professional translator. Output ONLY the translation from {src_name} to {dst_name}."
                     );
                     user_content = format!("{}\n\n{corrective}", unit.text);
+                } else if last_reasons.contains(&"hallucinated length overflow") {
+                    user_content = format!(
+                        "{content}\n\nTranslate ONLY the given short label/heading concisely into {dst_name}. Do NOT add explanations, commentary, or extra sentences."
+                    );
+                } else if last_reasons.contains(&"source+target duplication") {
+                    user_content = format!(
+                        "{content}\n\nOutput ONLY the {dst_name} translation. Do NOT repeat the English source text."
+                    );
                 } else {
                     user_content = format!("{content}\n\n{corrective}");
                 }
@@ -788,6 +999,11 @@ impl OpenAICompatProvider {
     }
 
     fn request_json(&self, payload: &Value) -> Result<Value, String> {
+        let url = format!("{}/chat/completions", self.base_url);
+        self.request_json_url(&url, payload)
+    }
+
+    fn request_json_url(&self, url: &str, payload: &Value) -> Result<Value, String> {
         let retries = env_i64("PAPERFORGE_TRANS_MAX_RETRIES", 4).clamp(0, 20) as u64;
         let raw_backoff = env_f64("PAPERFORGE_TRANS_RETRY_BACKOFF", 1.0);
         let backoff = if raw_backoff.is_finite() && raw_backoff >= 0.0 {
@@ -804,13 +1020,12 @@ impl OpenAICompatProvider {
                 &fallback_client
             }
         };
-        let url = format!("{}/chat/completions", self.base_url);
         let mut attempt: u64 = 0;
         loop {
             if self.cancelled() {
                 return Err(CANCELLED_MARKER.to_string());
             }
-            let mut request = client.post(&url).json(payload);
+            let mut request = client.post(url).json(payload);
             if !self.api_key.is_empty() {
                 request = request.bearer_auth(&self.api_key);
             }
@@ -906,6 +1121,39 @@ impl TranslationProvider for OpenAICompatProvider {
 #[derive(Clone, Debug)]
 pub struct OllamaProvider(pub OpenAICompatProvider);
 
+fn extract_openai_choice(data: &Value) -> Result<(String, Value), String> {
+    let choice = data
+        .get("choices")
+        .and_then(|choices| choices.as_array())
+        .and_then(|choices| choices.first());
+    match choice {
+        Some(choice) => {
+            let content_value = choice
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .cloned();
+            match content_value {
+                Some(content_value) => Ok((
+                    choice
+                        .get("finish_reason")
+                        .and_then(|reason| reason.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    content_value,
+                )),
+                None => Err(format!(
+                    "unexpected provider response: {}",
+                    trunc_chars(&data.to_string(), 300)
+                )),
+            }
+        }
+        None => Err(format!(
+            "unexpected provider response: {}",
+            trunc_chars(&data.to_string(), 300)
+        )),
+    }
+}
+
 impl OllamaProvider {
     pub fn new(
         api_key: impl Into<String>,
@@ -917,7 +1165,9 @@ impl OllamaProvider {
         if !base_url.ends_with("/v1") && !base_url.ends_with("/chat/completions") {
             base_url.push_str("/v1");
         }
-        Self(OpenAICompatProvider::new(api_key, base_url, model, timeout))
+        let mut inner = OpenAICompatProvider::new(api_key, base_url, model, timeout);
+        inner.is_ollama = true;
+        Self(inner)
     }
 
     pub fn from_env() -> Self {
@@ -1331,10 +1581,11 @@ pub fn populate_units_from_cache(
     for (idx, original) in units.iter_mut().enumerate() {
         let tokens = &tokens_by_index[idx];
         let (restored, _) = restore_math_with_count(&work_units[idx].target_text, tokens);
+        let normalized = normalize_inline_latex(&restored);
         original.target_text = if is_zh_target(target_lang) {
-            to_simplified_chinese(&restored)
+            to_simplified_chinese(&normalized)
         } else {
-            restored
+            normalized
         };
     }
 
@@ -2492,6 +2743,9 @@ fn translate_units_inner(
         ) {
             Ok(parts) => parts,
             Err(message) => {
+                if is_output_error(&message) {
+                    continue;
+                }
                 cache.save();
                 return Err(if message == CANCELLED_MARKER {
                     CANCELLED_MARKER.to_string()
@@ -2528,12 +2782,13 @@ fn translate_units_inner(
         let tokens = &tokens_by_index[idx];
         let (restored, restored_count) =
             restore_math_with_count(&work_units[idx].target_text, tokens);
+        let normalized = normalize_inline_latex(&restored);
         math_tokens += tokens.len();
         missing_math += tokens.len().saturating_sub(restored_count);
         original.target_text = if is_zh_target(target_lang) {
-            to_simplified_chinese(&restored)
+            to_simplified_chinese(&normalized)
         } else {
-            restored
+            normalized
         };
     }
 
@@ -2558,12 +2813,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_think_blocks_without_zwsp() {
+    fn strips_think_blocks_and_slash_think_tokens() {
         let raw = "  <think>\nreasoning step 1\n</think>\n最终译文。";
-        assert_eq!(strip_think_prefix(raw), "最终译文。");
+        assert_eq!(strip_think_artifacts(raw), "最终译文。");
         let qwen = "<THINK>internal trace</THINK>结果";
-        assert_eq!(strip_think_prefix(qwen), "结果");
-        assert_eq!(strip_think_prefix("无思考标签"), "无思考标签");
+        assert_eq!(strip_think_artifacts(qwen), "结果");
+        assert_eq!(strip_think_artifacts("无思考标签"), "无思考标签");
+        assert_eq!(strip_think_artifacts("2.5 细胞培养 /think"), "2.5 细胞培养");
+        assert_eq!(
+            strip_think_artifacts("/no_think 2.11 统计分析 /think"),
+            "2.11 统计分析"
+        );
+        assert_eq!(
+            ollama_native_chat_url("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434/api/chat"
+        );
+        assert!(is_ollama_base_url("http://127.0.0.1:11434/v1"));
+        assert!(!is_ollama_base_url("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn detects_and_strips_en_zh_duplication_and_hallucinated_table_headers() {
+        let src = "After 8 and 12 weeks of implantation of specimens at joint defects, all rabbits were sacrificed and the operated distal femur condyles were harvested.";
+        let dup = "After 8 and 12 weeks of implantation of specimens at joint defects, all rabbits were sacrificed and the operated distal femur condyles were harvested. 植入 8 周和 12 周后，所有兔子均被处死并获取股骨远端髁标本。";
+        assert!(has_en_zh_duplication(src, dup));
+        let cleaned = strip_verbatim_en_prefix(src, dup);
+        assert!(cleaned.starts_with("植入 8 周"), "got: {cleaned}");
+        assert!(!cleaned.contains("After 8 and 12 weeks"));
+
+        let hdr = TranslationUnit {
+            unit_id: "u30".into(),
+            kind: "table_cell".into(),
+            role: "table_cell".into(),
+            text: "Gene symbol Sequence".into(),
+            ..Default::default()
+        };
+        let hall = "基因符号 序列 本研究通过化学合成方法制备了磁性纳米水凝胶，其结构由聚乙烯亚胺（PEI）和磁性纳米粒子组成。通过动态光散射技术测定其尺寸分布。";
+        assert!(is_hallucinated_length(&hdr, hall, "zh"));
+        assert!(!is_hallucinated_length(&hdr, "基因符号 序列", "zh"));
     }
 
     #[test]

@@ -1643,6 +1643,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 block.block_id, block.font_size, body_median
             ));
         }
+        let cur_trimmed = block.text.trim();
         // Protect frontmatter author lines that OCR already tagged as body_paragraph
         // (e.g. Radiology `Eun Sun Choi, MD • Boyeon Koo, MD ...`).
         if block.page == 1
@@ -1656,9 +1657,42 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 block.block_id
             ));
         }
+        // Protect short publisher web-badge / UI chrome strings that OCR sometimes
+        // promotes to headings or body_paragraph on pages 1-2 (e.g. MDPI `check for updates`,
+        // RSC `View Article Online` / `View Journal | View Issue` / `PAPER`).
+        let badge_lower = cur_trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if block.page <= 2
+            && !matches!(
+                block.role.as_str(),
+                "paper_title" | "frontmatter_noise" | "watermark"
+            )
+            && matches!(
+                badge_lower.as_str(),
+                "check for updates"
+                    | "view article online"
+                    | "view journal | view issue"
+                    | "view journal"
+                    | "view issue"
+                    | "crossmark"
+                    | "open access"
+                    | "paper"
+                    | "article"
+                    | "communication"
+                    | "review"
+            )
+        {
+            block.role = "frontmatter_noise".to_string();
+            warnings.push(format!(
+                "block {}: demoted publisher badge/chrome {:?} to frontmatter_noise",
+                block.block_id, cur_trimmed
+            ));
+        }
         // Protect short journal masthead / volume lines (e.g. `Orthopedic Reviews\nVol. 17, 2025`)
         // that OCR occasionally tags as body_paragraph on page 1.
-        let cur_trimmed = block.text.trim();
         if block.page == 1
             && block.role == "body_paragraph"
             && stripped_len <= 64
@@ -1673,6 +1707,174 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 "block {}: demoted masthead/volume line to frontmatter_noise",
                 block.block_id
             ));
+        }
+    }
+
+    // Coalesce fragmented same-line title words on Page 1 (e.g. `paperforge-ocr-rs --provider native_pdf`
+    // emitting one block per word where only 1-2 words received `frontmatter_heading` and the rest
+    // stayed `unknown`, leaving residual English title fragments unerased).
+    {
+        let has_complete_p1_title = blocks
+            .iter()
+            .any(|b| b.page == 1 && b.role == "paper_title" && char_len(b.text.trim()) >= 30);
+        if !has_complete_p1_title {
+            let p1_seed_idxs: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    b.page == 1
+                        && matches!(b.role.as_str(), "frontmatter_heading" | "paper_title")
+                        && !b.text.trim().is_empty()
+                        && b.rect.y0
+                            < page_sizes.get(&1).map(|s| s.1).unwrap_or(DEFAULT_PAGE.1) * 0.45
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !p1_seed_idxs.is_empty() {
+                let seed_y0 = p1_seed_idxs
+                    .iter()
+                    .map(|&i| blocks[i].rect.y0)
+                    .fold(f64::INFINITY, f64::min);
+                let seed_y1 = p1_seed_idxs
+                    .iter()
+                    .map(|&i| blocks[i].rect.y1)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let seed_x0 = p1_seed_idxs
+                    .iter()
+                    .map(|&i| blocks[i].rect.x0)
+                    .fold(f64::INFINITY, f64::min);
+                let seed_h = p1_seed_idxs
+                    .iter()
+                    .map(|&i| blocks[i].rect.height())
+                    .fold(0.0f64, f64::max)
+                    .max(10.0);
+                // Collect `unknown` word fragments sitting inside the same vertical title band
+                // (or on the same lines as the seeds) with title-like height and x0 near/right of title start.
+                let mut title_idxs: Vec<usize> = p1_seed_idxs.clone();
+                for (i, b) in blocks.iter().enumerate() {
+                    if b.page != 1 || b.role != "unknown" || b.text.trim().is_empty() {
+                        continue;
+                    }
+                    let txt = b.text.trim();
+                    if char_len(txt) > 40
+                        || txt.contains('@')
+                        || txt.to_ascii_lowercase().contains("cite this")
+                    {
+                        continue;
+                    }
+                    let in_band = b.rect.y0 >= seed_y0 - 4.0
+                        && b.rect.y1 <= seed_y1 + 4.0
+                        && b.rect.height() >= (seed_h * 0.65).max(9.5)
+                        && b.rect.x0 >= seed_x0 - 60.0;
+                    if in_band && !title_idxs.contains(&i) {
+                        title_idxs.push(i);
+                    }
+                }
+                if title_idxs.len() >= 3 {
+                    // Sort line-by-line (quantized y0) then left-to-right x0.
+                    let line_tol = (seed_h * 0.55).max(6.0);
+                    title_idxs.sort_by(|&a, &b| {
+                        let ya = blocks[a].rect.y0;
+                        let yb = blocks[b].rect.y0;
+                        if (ya - yb).abs() <= line_tol {
+                            blocks[a]
+                                .rect
+                                .x0
+                                .partial_cmp(&blocks[b].rect.x0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        } else {
+                            ya.partial_cmp(&yb).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                    });
+                    let union_rect = Rect::from_union(
+                        &title_idxs
+                            .iter()
+                            .map(|&i| blocks[i].rect)
+                            .collect::<Vec<_>>(),
+                    );
+                    let joined_text = title_idxs
+                        .iter()
+                        .map(|&i| blocks[i].text.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let min_ro = title_idxs
+                        .iter()
+                        .map(|&i| blocks[i].reading_order)
+                        .min()
+                        .unwrap_or(0);
+                    let max_fs = title_idxs
+                        .iter()
+                        .map(|&i| blocks[i].font_size.max(blocks[i].rect.height()))
+                        .fold(14.0f64, f64::max);
+                    let keep_idx = title_idxs[0];
+                    blocks[keep_idx].role = "paper_title".to_string();
+                    blocks[keep_idx].text = joined_text;
+                    blocks[keep_idx].rect = union_rect;
+                    blocks[keep_idx].reading_order = min_ro;
+                    blocks[keep_idx].font_size = max_fs;
+                    let drop_set: BTreeSet<usize> = title_idxs[1..].iter().copied().collect();
+                    warnings.push(format!(
+                        "block {}: coalesced {} fragmented page-1 title blocks into paper_title",
+                        blocks[keep_idx].block_id,
+                        title_idxs.len()
+                    ));
+                    let mut keep_pos = 0usize;
+                    blocks.retain(|_| {
+                        let keep = !drop_set.contains(&keep_pos);
+                        keep_pos += 1;
+                        keep
+                    });
+                }
+            }
+        }
+    }
+
+    // Promote Page-1 footnote email/affiliation continuation lines that OCR tagged
+    // `frontmatter_noise` / `unknown` while overlapping or sitting directly beneath a
+    // `footnote` block in the same column (prevents un-erased email residues like
+    // `dapingwang1963@qq.com` bleeding beneath translated footnotes).
+    {
+        let p1_footnotes: Vec<(Rect, f64)> = blocks
+            .iter()
+            .filter(|b| b.page == 1 && b.role == "footnote")
+            .map(|b| (b.rect, b.font_size))
+            .collect();
+        if !p1_footnotes.is_empty() {
+            for block in &mut blocks {
+                if block.page != 1
+                    || !matches!(block.role.as_str(), "frontmatter_noise" | "unknown")
+                    || block.text.trim().is_empty()
+                {
+                    continue;
+                }
+                let lower = block.text.to_ascii_lowercase();
+                let looks_like_fn_cont = lower.contains('@')
+                    || lower.contains("e-mail")
+                    || lower.contains("email")
+                    || lower.contains("china")
+                    || lower.contains("university")
+                    || lower.contains("hospital")
+                    || lower.contains("laboratory");
+                if !looks_like_fn_cont {
+                    continue;
+                }
+                let near_footnote = p1_footnotes.iter().any(|(fr, ffs)| {
+                    let min_w = fr.width().min(block.rect.width()).max(1.0);
+                    let h_ov = fr.horizontal_overlap(&block.rect) >= 0.60 * min_w;
+                    let v_near = block.rect.y0 >= fr.y0 - 2.0
+                        && block.rect.y0 <= fr.y1 + 8.0
+                        && (block.font_size <= (*ffs).max(body_median) + 1.0);
+                    h_ov && v_near
+                });
+                if near_footnote {
+                    block.role = "footnote".to_string();
+                    warnings.push(format!(
+                        "block {}: promoted footnote email/affiliation continuation to footnote",
+                        block.block_id
+                    ));
+                }
+            }
         }
     }
 
@@ -1852,6 +2054,10 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
     let trailing_stat_re =
         regex::Regex::new(r"\s+(?:[<>≤≥]?\d+(?:\.\d+)?(?:\s*\([^)]*\))?(?:\s*[†‡*])?)\s*$")
             .unwrap();
+    let multi_stat_col_re =
+        regex::Regex::new(r"(?:^|\s)[<>≤≥]?\d+(?:\.\d+)?(?:\s*\([^)]+\)|\s*%)").unwrap();
+    let dna_primer_re = regex::Regex::new(r"\b[ACGT]{10,}\b").unwrap();
+    let stacked_subrow_re = regex::Regex::new(r"\)[A-Za-z]").unwrap();
     for tb in &blocks {
         if tb.role != "table_asset" {
             continue;
@@ -1958,6 +2164,13 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             }
         }
 
+        // Snapshot every raw span rect across the entire table BEFORE row clustering
+        // so emitted table_cell rects NEVER expand horizontally over any neighboring
+        // column span (even multi-line stacked spans clustered into an adjacent row!).
+        let all_table_span_rects: Vec<(f64, f64, f64, f64)> =
+            parsed.iter().map(|s| (s.x0, s.y0, s.x1, s.y1)).collect();
+        let table_w = tb.rect.width().max(1.0);
+
         // Sort top-to-bottom then left-to-right
         parsed.sort_by(|a, b| {
             a.y0.partial_cmp(&b.y0)
@@ -1981,9 +2194,39 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             }
         }
 
-        let is_translatable_cell = |text: &str| -> bool {
+        let trailing_cmp_op = |s: &str| -> bool {
+            s.trim_end()
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, '<' | '>' | '≤' | '≥' | '=' | '±'))
+        };
+
+        let is_translatable_cell = |text: &str, cell_w: f64, cell_h: f64, cell_fs: f64| -> bool {
             let t = text.trim();
             if t.len() < 3 {
+                return false;
+            }
+            // Reject PyMuPDF-glued stacked multi-row cells (`No (n = 1131)Yes (n = 273)`):
+            // flattening two vertical sub-rows onto one horizontal line breaks row-to-stat alignment.
+            if cell_h > cell_fs * 1.60 && stacked_subrow_re.is_match(t) {
+                return false;
+            }
+            // Reject multi-column glued rows (e.g. `Apnoea–hypopnoea index 7 (2–22) 7 (2–21) ...`,
+            // `Aggrecan GCTACGGAGACAAGGATGAGTTC L38480`, or `Median (P25–P75) Median (P25–P75) ...`).
+            if multi_stat_col_re.find_iter(t).count() >= 2 || dna_primer_re.is_match(t) {
+                return false;
+            }
+            if cell_w > table_w * 0.42
+                && (t.matches("Median").count() >= 2
+                    || t.matches("Mean").count() >= 2
+                    || t.matches("P25").count() >= 2)
+            {
+                return false;
+            }
+            // Reject unbalanced-paren fragments split across a superscript (`Sequence (5` / `) GeneBank...`).
+            let opens = t.chars().filter(|&c| c == '(').count();
+            let closes = t.chars().filter(|&c| c == ')').count();
+            if opens != closes && cell_w > table_w * 0.28 {
                 return false;
             }
             // Reject pure numeric/stat/range/p-value cells or pure placeholders
@@ -2015,15 +2258,22 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         for (row_idx, row) in rows.iter_mut().enumerate() {
             row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
             // Merge horizontally adjacent spans within the same cell (never merge
-            // a text label into an adjacent numeric/statistical column!).
+            // a text label into an adjacent numeric/statistical column, EXCEPT when
+            // `prev` ends with a comparison operator like `without ODI ≥` followed
+            // immediately by its threshold value `15/h`!).
             let mut cells: Vec<RawCellSpan> = Vec::new();
             for sp in row.drain(..) {
                 let merge = cells.last().is_some_and(|prev| {
                     let gap = sp.x0 - prev.x1;
-                    gap >= -2.0
-                        && gap <= (prev.fs * 0.65).max(4.5)
-                        && !is_numeric_stat_span(&sp.text)
-                        && !is_numeric_stat_span(&prev.text)
+                    let is_threshold_cont = trailing_cmp_op(&prev.text)
+                        && sp.text.trim().chars().count() <= 14
+                        && gap >= -2.0
+                        && gap <= (prev.fs * 0.95).max(6.0);
+                    is_threshold_cont
+                        || (gap >= -2.0
+                            && gap <= (prev.fs * 0.65).max(4.5)
+                            && !is_numeric_stat_span(&sp.text)
+                            && !is_numeric_stat_span(&prev.text))
                 });
                 if merge {
                     let prev = cells.last_mut().unwrap();
@@ -2048,7 +2298,9 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             for ci in 0..cells.len() {
                 let cell = &cells[ci];
                 let clean_txt = cell.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !is_translatable_cell(&clean_txt) {
+                let cell_w = (cell.x1 - cell.x0).max(0.0);
+                let cell_h = (cell.y1 - cell.y0).max(0.0);
+                if !is_translatable_cell(&clean_txt, cell_w, cell_h, cell.fs) {
                     continue;
                 }
                 let mut max_x1 = if ci + 1 < cells.len() {
@@ -2072,9 +2324,24 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                         }
                     }
                 }
-                // Header rows (top 2 rows), bold spans, or solo group subheaders
-                // (e.g. `Clinical features`, `MRI features`) render crisply emphasized.
-                let is_header = row_idx <= 1 || cell.bold || row_only_one_cell;
+                // Hard neighbor guard across ALL spans in the table (including multi-line
+                // stacked spans clustered on neighboring rows): NEVER let `max_x1` graze
+                // ANY span to the right in `[cell.y0 - 2.5, cell.y1 + 2.5]`!
+                if let Some(nearest_right_x0) = all_table_span_rects
+                    .iter()
+                    .filter(|&&(sx0, sy0, _sx1, sy1)| {
+                        sx0 > cell.x1 - 1.5 && sy1 > cell.y0 - 2.5 && sy0 < cell.y1 + 2.5
+                    })
+                    .map(|&(sx0, _, _, _)| sx0)
+                    .reduce(f64::min)
+                {
+                    max_x1 = max_x1.min((nearest_right_x0 - 3.0).max(cell.x1));
+                }
+                // Header rows (top 2 rows), bold spans, or short solo group subheaders
+                // (`Clinical features`, `MRI features`) render crisply emphasized.
+                // Wide multi-column body rows are NEVER promoted to bold header.
+                let is_header =
+                    row_idx <= 1 || cell.bold || (row_only_one_cell && cell_w <= table_w * 0.40);
                 cell_seq += 1;
                 table_cell_blocks.push(Block {
                     block_id: format!("{}_c{cell_seq}", tb.block_id),
@@ -2528,5 +2795,120 @@ mod tests {
             .expect("Clinical features group header");
         assert!(group.rect.x1 <= 209.0, "got x1={}", group.rect.x1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn table_cell_hardening_guards_glued_rows_stacked_labels_and_thresholds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "paperforge_bundle_table_hardening_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("derived")).unwrap();
+        std::fs::create_dir_all(tmp.join("evidence")).unwrap();
+
+        let resolved = serde_json::json!({
+            "doc_id": "TABLEHARD",
+            "blocks": [
+                {
+                    "block_id": "p1_badge",
+                    "page": 1,
+                    "role": "subsection_heading",
+                    "text": "check for updates",
+                    "bbox": {"space": "pdf_user", "x0": 52.0, "y0": 444.0, "x1": 90.0, "y1": 462.0},
+                    "reading_order": 1
+                },
+                {
+                    "block_id": "p1_tbl",
+                    "page": 1,
+                    "role": "table_asset",
+                    "text": "Table",
+                    "bbox": {"space": "pdf_user", "x0": 40.0, "y0": 250.0, "x1": 550.0, "y1": 570.0},
+                    "reading_order": 2
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("derived").join("resolved_document.json"),
+            serde_json::to_string_pretty(&resolved).unwrap(),
+        )
+        .unwrap();
+
+        let evidence = serde_json::json!({
+            "pages": [
+                {
+                    "page": 1,
+                    "page_width_pt": 595.0,
+                    "page_height_pt": 790.0,
+                    "spans_by_block": {
+                        "p1_tbl": [
+                            // Glued full-row multi-stat span (Table 3) must NOT be collapsed.
+                            {"text": "Apnoea–hypopnoea index 7 (2–22) 7 (2–21) 8 (2–28) 0.151", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 60.0, "y0": 260.0, "x1": 530.0, "y1": 269.0}},
+                            // Glued DNA primer row (Table 1) must NOT be collapsed.
+                            {"text": "Aggrecan GCTACGGAGACAAGGATGAGTTC L38480", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 42.0, "y0": 280.0, "x1": 540.0, "y1": 288.0}},
+                            // Stacked multi-row label next to antihypertensive (Table 4): label must NOT expand past x=156.
+                            {"text": "antihypertensivetreatments", "size": 8.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 50.0, "y0": 490.0, "x1": 108.0, "y1": 504.0}},
+                            {"text": "0 (n = 533)1 (n = 510)2 (n = 236)", "size": 8.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 159.0, "y0": 478.0, "x1": 195.0, "y1": 501.0}},
+                            {"text": "38.0%", "size": 8.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 243.0, "y0": 478.0, "x1": 263.0, "y1": 484.0}},
+                            {"text": "36.3%", "size": 8.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 243.0, "y0": 486.0, "x1": 263.0, "y1": 492.0}},
+                            {"text": "16.8%", "size": 8.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 243.0, "y0": 494.0, "x1": 263.0, "y1": 500.0}},
+                            // Clinical threshold continuation (Table 5): `without ODI ≥` + `15/h` must merge!
+                            {"text": "without ODI ", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 41.4, "y0": 558.9, "x1": 92.0, "y1": 565.6}},
+                            {"text": "≥ ", "size": 9.3, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 95.2, "y0": 559.5, "x1": 101.6, "y1": 566.7}},
+                            {"text": "15/h", "size": 9.0, "is_bold": false, "bbox": {"space": "pdf_user", "x0": 104.5, "y0": 558.9, "x1": 123.5, "y1": 566.5}}
+                        ]
+                    }
+                }
+            ]
+        });
+        std::fs::write(
+            tmp.join("evidence").join("document_evidence.json"),
+            serde_json::to_string_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_bundle(&tmp, None).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let badge = loaded
+            .blocks
+            .iter()
+            .find(|b| b.block_id == "p1_badge")
+            .unwrap();
+        assert_eq!(badge.role, "frontmatter_noise");
+
+        let cells: Vec<&Block> = loaded
+            .blocks
+            .iter()
+            .filter(|b| b.role == "table_cell")
+            .collect();
+        assert!(
+            cells.iter().all(|c| !c.text.contains("Apnoea")),
+            "glued stat row should be skipped: {cells:?}"
+        );
+        assert!(
+            cells
+                .iter()
+                .all(|c| !c.text.contains("GCTACGGAGACAAGGATGAGTTC")),
+            "glued DNA row should be skipped"
+        );
+        let anti = cells
+            .iter()
+            .find(|c| c.text.contains("antihypertensive"))
+            .expect("antihypertensive cell");
+        assert!(
+            anti.rect.x1 <= 156.5,
+            "antihypertensive rect must not expand over column 2 (x0=159): got x1={}",
+            anti.rect.x1
+        );
+        let odi = cells
+            .iter()
+            .find(|c| c.text.contains("without ODI"))
+            .expect("without ODI cell");
+        assert!(
+            odi.text.contains("15/h"),
+            "clinical threshold 15/h must stay merged with `without ODI ≥`: got {:?}",
+            odi.text
+        );
     }
 }

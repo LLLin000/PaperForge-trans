@@ -38,12 +38,237 @@ fn median(mut xs: Vec<f64>) -> Option<f64> {
     }
 }
 
+fn percentile(mut xs: Vec<f64>, p: f64) -> Option<f64> {
+    if xs.is_empty() {
+        return None;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = (((xs.len() - 1) as f64) * p.clamp(0.0, 1.0)).round() as usize;
+    Some(xs[idx.min(xs.len() - 1)])
+}
+
+fn detect_page_columns(blocks: &[Block], page_w: f64) -> Vec<(f64, f64)> {
+    let narrow: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| {
+            crate::models::is_translatable(b)
+                && !matches!(
+                    b.role.as_str(),
+                    "table_cell" | "paper_title" | "abstract_body" | "abstract_heading"
+                )
+                && b.rect.width() >= 0.12 * page_w
+                && b.rect.width() <= 0.56 * page_w
+        })
+        .collect();
+    let mid = 0.50 * page_w;
+    let left: Vec<&Block> = narrow
+        .iter()
+        .copied()
+        .filter(|b| b.rect.center_x() < mid && b.rect.x1 <= 0.58 * page_w)
+        .collect();
+    let right: Vec<&Block> = narrow
+        .iter()
+        .copied()
+        .filter(|b| b.rect.center_x() >= mid && b.rect.x0 >= 0.42 * page_w)
+        .collect();
+    if !left.is_empty() && !right.is_empty() {
+        let left_chars: usize = left.iter().map(|b| b.text.trim().chars().count()).sum();
+        let right_chars: usize = right.iter().map(|b| b.text.trim().chars().count()).sum();
+        let left_x0 = left.iter().map(|b| b.rect.x0).fold(f64::INFINITY, f64::min);
+        // Use 85th/15th percentiles so a single stray OCR fragment straddling the
+        // center gutter never collapses a real 2-column page into 1 column.
+        let left_x1 =
+            percentile(left.iter().map(|b| b.rect.x1).collect(), 0.85).unwrap_or(0.48 * page_w);
+        let right_x0 =
+            percentile(right.iter().map(|b| b.rect.x0).collect(), 0.15).unwrap_or(0.52 * page_w);
+        let right_x1 = right
+            .iter()
+            .map(|b| b.rect.x1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if left_x1 <= right_x0 + 8.0
+            && (left.len() + right.len() >= 3 || (left_chars >= 40 && right_chars >= 40))
+        {
+            return vec![(left_x0, left_x1), (right_x0, right_x1)];
+        }
+    }
+    if !blocks.is_empty() {
+        vec![(
+            blocks
+                .iter()
+                .map(|b| b.rect.x0)
+                .fold(f64::INFINITY, f64::min),
+            blocks
+                .iter()
+                .map(|b| b.rect.x1)
+                .fold(f64::NEG_INFINITY, f64::max),
+        )]
+    } else {
+        vec![(0.07 * page_w, 0.93 * page_w)]
+    }
+}
+
+fn frame_column_for_rect(rect: &Rect, bands: &[(f64, f64)], is_anchor: bool) -> i32 {
+    if is_anchor {
+        return -1;
+    }
+    if bands.len() < 2 {
+        return 0;
+    }
+    let mid = 0.5 * (bands[0].1 + bands[1].0);
+    if rect.x0 < mid - 16.0 && rect.x1 > mid + 16.0 {
+        return -1;
+    }
+    if rect.center_x() < mid {
+        0
+    } else {
+        1
+    }
+}
+
+/// Repair scrambled cross-column reading orders (e.g. `native_pdf` interleaving
+/// left and right column blocks line-by-line on 2-col academic pages).
+fn repair_interleaved_two_col_order(
+    blocks: &mut [Block],
+    column_bands: &BTreeMap<u32, Vec<(f64, f64)>>,
+) {
+    for (&page, bands) in column_bands {
+        if bands.len() != 2 {
+            continue;
+        }
+        let mid = 0.5 * (bands[0].1 + bands[1].0);
+        let mut page_flow_idxs: Vec<usize> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.page == page
+                    && crate::models::is_translatable(b)
+                    && !role_in(&b.role, ANCHOR_ROLES)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if page_flow_idxs.len() < 4 {
+            continue;
+        }
+        page_flow_idxs.sort_by(|&a, &b| {
+            blocks[a].reading_order.cmp(&blocks[b].reading_order).then(
+                blocks[a]
+                    .rect
+                    .y0
+                    .partial_cmp(&blocks[b].rect.y0)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+        });
+
+        let col_of = |r: &Rect| -> i8 {
+            if r.x0 < mid - 16.0 && r.x1 > mid + 16.0 {
+                -1
+            } else if r.center_x() < mid {
+                0
+            } else {
+                1
+            }
+        };
+
+        // Detect back-and-forth Left <-> Right ping-pongs (Right -> Left with overlapping Y).
+        let mut ping_pongs = 0usize;
+        let mut prev_col: Option<(i8, f64)> = None;
+        for &idx in &page_flow_idxs {
+            let c = col_of(&blocks[idx].rect);
+            if c == -1 {
+                prev_col = None;
+                continue;
+            }
+            if let Some((pc, py1)) = prev_col {
+                if pc != c && (pc == 1 && c == 0 && blocks[idx].rect.y0 < py1 + 40.0) {
+                    ping_pongs += 1;
+                }
+            }
+            prev_col = Some((c, blocks[idx].rect.y1));
+        }
+        if ping_pongs == 0 {
+            continue;
+        }
+
+        // Preserve full-width horizontal barriers (full-width blocks/floats) by splitting into
+        // vertical bands separated by full-width spanning blocks.
+        let mut span_ys: Vec<f64> = blocks
+            .iter()
+            .filter(|b| {
+                b.page == page
+                    && b.rect.x0 < mid - 16.0
+                    && b.rect.x1 > mid + 16.0
+                    && b.rect.width() > (bands[1].1 - bands[0].0) * 0.60
+            })
+            .map(|b| b.rect.y1)
+            .collect();
+        span_ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let band_index =
+            |y: f64| -> usize { span_ys.iter().take_while(|&&sy| y >= sy - 2.0).count() };
+
+        let saved_orders: Vec<i64> = page_flow_idxs
+            .iter()
+            .map(|&i| blocks[i].reading_order)
+            .collect();
+        page_flow_idxs.sort_by(|&a, &b| {
+            let ra = &blocks[a].rect;
+            let rb = &blocks[b].rect;
+            let ba = band_index(ra.center_y());
+            let bb = band_index(rb.center_y());
+            let ca = col_of(ra);
+            let cb = col_of(rb);
+            ba.cmp(&bb)
+                .then(ca.cmp(&cb))
+                .then(
+                    ra.y0
+                        .partial_cmp(&rb.y0)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(
+                    ra.x0
+                        .partial_cmp(&rb.x0)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+        });
+        for (&idx, &ro) in page_flow_idxs.iter().zip(saved_orders.iter()) {
+            blocks[idx].reading_order = ro;
+        }
+    }
+}
+
 pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     let page_sizes = bundle.page_sizes.clone();
     let page_count = page_sizes.keys().copied().max().unwrap_or(0);
+    let mut blocks_working = bundle.blocks.clone();
+
+    let mut column_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut column_bands: BTreeMap<u32, Vec<(f64, f64)>> = BTreeMap::new();
+    for page in 1..=page_count {
+        let page_w = page_sizes.get(&page).copied().unwrap_or(DEFAULT_PAGE).0;
+        let page_blocks: Vec<Block> = blocks_working
+            .iter()
+            .filter(|b| b.page == page && role_in(&b.role, BODY_ROLES))
+            .cloned()
+            .collect();
+        let all_page_trans: Vec<Block> = blocks_working
+            .iter()
+            .filter(|b| b.page == page && crate::models::is_translatable(b))
+            .cloned()
+            .collect();
+        let bands = if !all_page_trans.is_empty() {
+            detect_page_columns(&all_page_trans, page_w)
+        } else {
+            detect_page_columns(&page_blocks, page_w)
+        };
+        column_counts.insert(page, bands.len().max(1) as u32);
+        column_bands.insert(page, bands);
+    }
+
+    repair_interleaved_two_col_order(&mut blocks_working, &column_bands);
+
     let mut body_by_page: BTreeMap<u32, Vec<Block>> =
         (1..=page_count).map(|p| (p, Vec::new())).collect();
-    for block in &bundle.blocks {
+    for block in &blocks_working {
         if body_by_page.contains_key(&block.page) && role_in(&block.role, BODY_ROLES) {
             body_by_page
                 .get_mut(&block.page)
@@ -52,8 +277,7 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         }
     }
 
-    let mut translated: Vec<Block> = bundle
-        .blocks
+    let mut translated: Vec<Block> = blocks_working
         .iter()
         .filter(|b| crate::models::is_translatable(b))
         .cloned()
@@ -77,6 +301,8 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
 
     // Footnote blocks form anchor regions per column/band, not one full-width
     // union: two-column papers can have footnotes in both columns.
+    // Search in reverse so a continuation block attaches to the immediately
+    // preceding footnote in the same column rather than jumping back to footnote 1.
     let mut footnote_groups: Vec<Vec<Block>> = Vec::new();
     let mut footnote_group_by_id: HashMap<String, usize> = HashMap::new();
     for block in &translated {
@@ -85,13 +311,21 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         }
         let starts_new = new_footnote_re().is_match(&block.text);
         let mut matched: Option<usize> = None;
-        for (index, group) in footnote_groups.iter().enumerate() {
-            if starts_new || group[0].page != block.page {
-                continue;
-            }
-            let union = Rect::from_union(&group.iter().map(|b| b.rect).collect::<Vec<_>>());
-            if union.horizontal_overlap(&block.rect) > 1.0 {
-                matched = Some(index);
+        if !starts_new {
+            for (index, group) in footnote_groups.iter().enumerate().rev() {
+                if group[0].page != block.page {
+                    continue;
+                }
+                let union = Rect::from_union(&group.iter().map(|b| b.rect).collect::<Vec<_>>());
+                if union.horizontal_overlap(&block.rect) <= 1.0 {
+                    continue;
+                }
+                let last_rect = group.last().map(|b| b.rect).unwrap_or(union);
+                if block.rect.y0 >= last_rect.y0 - 4.0 && block.rect.y0 - last_rect.y1 <= 24.0 {
+                    matched = Some(index);
+                }
+                // Stop at the nearest preceding footnote group in this horizontal band
+                // so we never skip over intermediate footnotes and double-stamp an earlier one.
                 break;
             }
         }
@@ -124,7 +358,7 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     }
 
     let mut all_by_page: HashMap<u32, Vec<Block>> = HashMap::new();
-    for block in &bundle.blocks {
+    for block in &blocks_working {
         all_by_page
             .entry(block.page)
             .or_default()
@@ -202,7 +436,14 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
                     &skip_ids,
                 );
                 let compatible = (p_abs && c_abs) || (!p_anchor && !c_anchor);
-                if compatible && !barrier && vgap >= -4.0 {
+                let min_w = p_rect.width().min(c_rect.width()).max(1.0);
+                let same_col_overlap = p_rect.horizontal_overlap(&c_rect) >= 0.35 * min_w;
+                if compatible && !barrier && vgap < -4.0 && same_col_overlap {
+                    // Vertically overlapping OCR blocks in the same column (e.g. native_pdf
+                    // fragmented paragraphs) MUST share one flow container instead of
+                    // creating overlapping separate frames that double-print Chinese lines.
+                    true
+                } else if compatible && !barrier && vgap >= -4.0 {
                     let prev_last = prev.last().unwrap();
                     let curr_first = &curr[0];
                     let a_is_head =
@@ -303,14 +544,20 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         // smaller than CJK line height (~9.5pt). Give them safe vertical clearance up to
         // `next_block.y0 - 2.0` so they are never silently dropped as overflow!
         let mut top_y = base.y0;
-        if group.len() == 1 && matches!(group[0].role.as_str(), "table_caption" | "figure_caption")
+        if group.len() == 1
+            && (matches!(group[0].role.as_str(), "table_caption" | "figure_caption")
+                || role_in(&group[0].role, crate::models::HEADING_ROLES))
         {
             let fs = group[0].font_size.max(8.0);
-            let need_h = fs * 1.40;
+            let need_h = if role_in(&group[0].role, crate::models::HEADING_ROLES) {
+                fs * 1.32
+            } else {
+                fs * 1.40
+            };
             if max_bottom - top_y < need_h {
                 let deficit = need_h - (max_bottom - top_y);
                 let top_pad = (deficit * 0.35).min(2.5);
-                let bot_limit = next_block.map(|(ny, _)| ny - 2.0).unwrap_or(page_h * 0.94);
+                let bot_limit = next_block.map(|(ny, _)| ny - 1.5).unwrap_or(page_h * 0.95);
                 top_y = (top_y - top_pad).max(0.0);
                 max_bottom = (max_bottom + (deficit - top_pad))
                     .min(bot_limit)
@@ -330,40 +577,45 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
             .unwrap_or(DEFAULT_PAGE)
             .1;
         let is_anchor = group.iter().all(|b| role_in(&b.role, ANCHOR_ROLES));
+        let rect = slot_rect(
+            group,
+            page_h,
+            if is_anchor { 4.0 } else { 0.2 },
+            &all_by_page,
+        );
+        let page_bands = column_bands
+            .get(&block.page)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let col = frame_column_for_rect(&rect, page_bands, is_anchor);
+        // Coalesce overlapping non-anchor flow frames in the same page & column
+        // (prevents fragmented OCR from producing stacked overlapping slots).
+        if !is_anchor {
+            if let Some(existing) = frames.iter_mut().rev().find(|f| {
+                f.page == block.page
+                    && f.column == col
+                    && f.column != -1
+                    && f.rect.horizontal_overlap(&rect) > 4.0
+                    && f.rect.vertical_overlap(&rect) > 2.0
+            }) {
+                existing.rect = existing.rect.union(&rect);
+                existing
+                    .block_ids
+                    .extend(group.iter().map(|b| b.block_id.clone()));
+                existing.order = existing
+                    .order
+                    .min(group.iter().map(|b| b.reading_order).min().unwrap_or(0));
+                continue;
+            }
+        }
         frames.push(Frame {
             frame_id: format!("f{order:03}_p{}", block.page),
             page: block.page,
-            column: if is_anchor { -1 } else { 0 },
-            rect: slot_rect(
-                group,
-                page_h,
-                if is_anchor { 4.0 } else { 0.2 },
-                &all_by_page,
-            ),
+            column: col,
+            rect,
             order: group.iter().map(|b| b.reading_order).min().unwrap_or(0),
             block_ids: group.iter().map(|b| b.block_id.clone()).collect(),
         });
-    }
-
-    let mut column_counts: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut column_bands: BTreeMap<u32, Vec<(f64, f64)>> = BTreeMap::new();
-    for page in 1..=page_count {
-        column_counts.insert(page, 1);
-        let body = &body_by_page[&page];
-        let page_w = page_sizes.get(&page).copied().unwrap_or(DEFAULT_PAGE).0;
-        column_bands.insert(
-            page,
-            if !body.is_empty() {
-                vec![(
-                    body.iter().map(|b| b.rect.x0).fold(f64::INFINITY, f64::min),
-                    body.iter()
-                        .map(|b| b.rect.x1)
-                        .fold(f64::NEG_INFINITY, f64::max),
-                )]
-            } else {
-                vec![(0.07 * page_w, 0.93 * page_w)]
-            },
-        );
     }
 
     let body_blocks: Vec<&Block> = body_by_page.values().flat_map(|v| v.iter()).collect();
@@ -390,7 +642,20 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
             .map(|(_, _, sz)| sz)
             .unwrap_or(DEFAULT_PAGE)
     };
-    let template_columns = if !body_blocks.is_empty() {
+    let two_col_bands: Vec<&Vec<(f64, f64)>> = column_bands
+        .values()
+        .filter(|bands| bands.len() == 2)
+        .collect();
+    let content_pages = body_by_page.values().filter(|v| !v.is_empty()).count();
+    let template_columns = if !two_col_bands.is_empty()
+        && two_col_bands.len() * 2 >= content_pages.max(1)
+    {
+        let lx0 = median(two_col_bands.iter().map(|b| b[0].0).collect()).unwrap_or(0.07 * page_w);
+        let lx1 = median(two_col_bands.iter().map(|b| b[0].1).collect()).unwrap_or(0.48 * page_w);
+        let rx0 = median(two_col_bands.iter().map(|b| b[1].0).collect()).unwrap_or(0.52 * page_w);
+        let rx1 = median(two_col_bands.iter().map(|b| b[1].1).collect()).unwrap_or(0.93 * page_w);
+        vec![(lx0, lx1), (rx0, rx1)]
+    } else if !body_blocks.is_empty() {
         vec![(
             body_blocks
                 .iter()
@@ -423,7 +688,7 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     LayoutSkeleton {
         doc_id: bundle.doc_id.clone(),
         page_sizes,
-        blocks: bundle.blocks.clone(),
+        blocks: blocks_working,
         floats: bundle.floats.clone(),
         frames,
         column_counts,
@@ -475,5 +740,92 @@ mod tests {
             vec!["f1".to_string(), "f2".to_string()]
         );
         assert_eq!(layout.column_counts[&1], 1);
+    }
+
+    #[test]
+    fn detects_two_column_pages_and_prevents_footnote_jump_back() {
+        let mut f_a = blk(
+            "fa",
+            1,
+            "footnote",
+            "<sup>a</sup>First affiliation.",
+            534.0,
+            10,
+        );
+        f_a.rect = Rect::new(42.0, 534.0, 291.0, 560.0);
+        let mut f_b = blk(
+            "fb",
+            1,
+            "footnote",
+            "<sup>b</sup>Second affiliation.",
+            575.0,
+            11,
+        );
+        f_b.rect = Rect::new(42.0, 575.0, 291.0, 600.0);
+        let mut f_esi = blk(
+            "fesi",
+            1,
+            "footnote",
+            "† Electronic supplementary info.",
+            699.0,
+            12,
+        );
+        f_esi.rect = Rect::new(42.0, 699.0, 291.0, 716.0);
+        let mut f_eq = blk(
+            "feq",
+            1,
+            "footnote",
+            "Authors contributed equally.",
+            720.0,
+            13,
+        );
+        f_eq.rect = Rect::new(42.0, 720.0, 260.0, 728.0);
+
+        let mut left1 = blk(
+            "l1",
+            1,
+            "body_paragraph",
+            "Left column paragraph one with plenty of academic prose.",
+            450.0,
+            1,
+        );
+        left1.rect = Rect::new(42.0, 450.0, 291.0, 520.0);
+        let mut right1 = blk(
+            "r1",
+            1,
+            "body_paragraph",
+            "Right column paragraph one with plenty of academic prose.",
+            450.0,
+            2,
+        );
+        right1.rect = Rect::new(304.0, 450.0, 553.0, 520.0);
+
+        let bundle = LoadedBundle {
+            doc_id: "two_col".into(),
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            blocks: vec![left1, right1, f_a, f_b, f_esi, f_eq],
+            floats: vec![],
+            warnings: vec![],
+        };
+        let layout = build_layout(&bundle);
+        assert_eq!(layout.column_counts[&1], 2);
+        assert_eq!(layout.column_bands[&1].len(), 2);
+        assert_eq!(layout.template_columns.len(), 2);
+        // `feq` must attach to `fesi` (y=699), NEVER jump back to `fa` (y=534).
+        let fa_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"fa".to_string()))
+            .unwrap();
+        assert_eq!(fa_frame.block_ids, vec!["fa".to_string()]);
+        let fesi_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"fesi".to_string()))
+            .unwrap();
+        assert_eq!(
+            fesi_frame.block_ids,
+            vec!["fesi".to_string(), "feq".to_string()]
+        );
     }
 }

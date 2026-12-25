@@ -2114,6 +2114,73 @@ struct StreamOutput {
     vertical_overflow: bool,
 }
 
+fn only_trailing_headings_remain(stream_units: &[&TranslationUnit], from_idx: usize) -> bool {
+    let remaining: Vec<&TranslationUnit> = stream_units[from_idx..]
+        .iter()
+        .copied()
+        .filter(|u| !u.target_text.trim().is_empty())
+        .collect();
+    !remaining.is_empty() && remaining.len() <= 2 && remaining.iter().all(|u| is_heading_unit(u))
+}
+
+fn truncate_to_width(
+    text: &str,
+    max_width: f64,
+    font_size: f64,
+    measurer: &mut Measurer,
+    style: &str,
+) -> String {
+    if measurer.width(text, font_size, style) <= max_width {
+        return text.to_string();
+    }
+    let plain = strip_rich_tags(text);
+    let ellipsis = "…";
+    let mut out = String::new();
+    for ch in plain.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push_str(ellipsis);
+        if measurer.width(&cand, font_size, style) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        plain.chars().take(1).collect()
+    } else {
+        format!("{out}{ellipsis}")
+    }
+}
+
+fn bump_cursor_past_collisions(
+    page: u32,
+    frame_rect: &Rect,
+    cursor_y: f64,
+    line_h: f64,
+    placed: &[(u32, Rect)],
+) -> f64 {
+    let mut y = cursor_y;
+    for _ in 0..32 {
+        let mut bumped = false;
+        for &(pno, prect) in placed {
+            if pno != page {
+                continue;
+            }
+            if prect.horizontal_overlap(frame_rect) <= 4.0 {
+                continue;
+            }
+            if y < prect.y1 + 0.5 && y + line_h > prect.y0 - 0.5 {
+                y = prect.y1 + 0.5;
+                bumped = true;
+            }
+        }
+        if !bumped {
+            break;
+        }
+    }
+    y
+}
+
 fn push_overflow(overflow_units: &mut Vec<String>, unit_id: &str) {
     if !overflow_units.iter().any(|id| id == unit_id) {
         overflow_units.push(unit_id.to_string());
@@ -2194,7 +2261,7 @@ fn run_stream(
                 let mut total_h = 0.0f64;
                 for (pos, &ui) in member_indices.iter().enumerate() {
                     let u = stream_units[ui];
-                    let mut ut = u.target_text.trim().to_string();
+                    let mut ut = crate::mathrich::normalize_inline_latex(u.target_text.trim());
                     if ut.is_empty() {
                         continue;
                     }
@@ -2278,6 +2345,7 @@ fn run_stream(
 
     let mut stop = false;
     let mut prev_placed_frame: Option<usize> = None;
+    let mut placed_non_table_boxes: Vec<(u32, Rect)> = Vec::new();
     'units: for unit_idx in 0..stream_units.len() {
         let unit = stream_units[unit_idx];
         let target_frame = unit_target_frames[unit_idx];
@@ -2299,7 +2367,7 @@ fn run_stream(
                 }
             }
         }
-        let mut text = unit.target_text.trim().to_string();
+        let mut text = crate::mathrich::normalize_inline_latex(unit.target_text.trim());
         if text.is_empty() {
             continue;
         }
@@ -2320,6 +2388,22 @@ fn run_stream(
             text = restore_dropped_citation_superscripts(&unit.text, &text);
             text = normalize_cjk_micro_spaces(&text);
             text = decorate_lead_in_bold(&text, &style, &unit.role);
+        }
+        // Prevent any non-table frame transition from rewinding `cursor_y` onto an
+        // already-placed line on the same page in an overlapping horizontal band
+        // (eliminates double-printed overlapping lines on fragmented 2-col OCR & footnotes).
+        if style != "table_cell" && style != "table_header" && st.fi < st.pool.len() {
+            let cur_frame = &st.pool[st.fi];
+            for &(pno, prect) in &placed_non_table_boxes {
+                if pno == cur_frame.page
+                    && prect.horizontal_overlap(&cur_frame.rect) > 4.0
+                    && st.cursor_y < prect.y1 + 0.5
+                    && prect.y0 < cur_frame.rect.y1 + 4.0
+                    && (st.cursor_y - prect.y0).abs() <= (cur_frame.rect.height() + 40.0)
+                {
+                    st.cursor_y = st.cursor_y.max(prect.y1 + 0.5);
+                }
+            }
         }
         let mut raw_fs = effective_font_size_with_mode(unit, ctx.body_median, ctx.use_raw_heading);
         if ctx.cjk {
@@ -2532,18 +2616,31 @@ fn run_stream(
             }
         } else if style == "table_cell" || style == "table_header" {
             // Single-line tight fit for table cells: shrink horizontally if needed so the
-            // translated label NEVER wraps onto the next table row.
+            // translated label NEVER wraps onto the next table row or clips off the right margin.
             if st.fi < st.pool.len() {
-                let frame_w = st.pool[st.fi].rect.width();
+                let frame = &st.pool[st.fi];
+                let page_w = layout
+                    .page_sizes
+                    .get(&frame.page)
+                    .map(|s| s.0)
+                    .unwrap_or(595.276);
+                let cell_max_w = frame
+                    .rect
+                    .width()
+                    .min((page_w - 14.0 - frame.rect.x0).max(16.0))
+                    .max(12.0);
                 let mut k = 1.0f64;
-                while k >= 0.58 - 1e-6 {
-                    let cand_fs = (base_fs * k).max(5.5);
-                    if ctx.measurer.width(&text, cand_fs, &style) <= frame_w + 0.5 {
+                while k >= 0.45 - 1e-6 {
+                    let cand_fs = (base_fs * k).max(5.0);
+                    if ctx.measurer.width(&text, cand_fs, &style) <= cell_max_w + 0.5 {
                         fs = cand_fs;
                         break;
                     }
                     fs = cand_fs;
                     k -= 0.04;
+                }
+                if ctx.measurer.width(&text, fs, &style) > cell_max_w * 1.05 {
+                    text = truncate_to_width(&text, cell_max_w, fs, &mut ctx.measurer, &style);
                 }
             }
         } else if let Some(amin) = anchor_min {
@@ -2694,9 +2791,30 @@ fn run_stream(
                     break;
                 }
                 let frame = &st.pool[st.fi];
+                if style != "table_cell" && style != "table_header" {
+                    st.cursor_y = bump_cursor_past_collisions(
+                        frame.page,
+                        &frame.rect,
+                        st.cursor_y,
+                        line_h,
+                        &placed_non_table_boxes,
+                    );
+                }
+                let page_h = layout
+                    .page_sizes
+                    .get(&frame.page)
+                    .map(|s| s.1)
+                    .unwrap_or(790.866);
+                let trailing_lone_heading = !anchor_stream
+                    && st.fi + 1 >= st.pool.len()
+                    && only_trailing_headings_remain(stream_units, unit_idx)
+                    && st.cursor_y + line_h <= page_h * 0.96;
                 let tight_single_ok = (style == "table_cell" || style == "table_header")
                     && fs <= frame.rect.height() + 3.0;
-                if !tight_single_ok && st.cursor_y + line_h > frame.rect.y1 + 0.05 {
+                if !tight_single_ok
+                    && !trailing_lone_heading
+                    && st.cursor_y + line_h > frame.rect.y1 + 0.05
+                {
                     if anchor_stream {
                         if anchor_slot_end.is_some_and(|end| st.fi < end)
                             && st.fi + 1 < st.pool.len()
@@ -2779,11 +2897,36 @@ fn run_stream(
                 false
             };
             let mut consumed = 0usize;
+            let page_h = layout
+                .page_sizes
+                .get(&frame.page)
+                .map(|s| s.1)
+                .unwrap_or(790.866);
+            let allow_trailing_heading_slack = !anchor_stream
+                && st.fi + 1 >= st.pool.len()
+                && only_trailing_headings_remain(stream_units, unit_idx);
+            let effective_frame_y1 = if allow_trailing_heading_slack {
+                frame
+                    .rect
+                    .y1
+                    .max((page_h * 0.96).min(frame.rect.y1 + line_h * 2.0 + 8.0))
+            } else {
+                frame.rect.y1
+            };
             for line in &wrapped {
                 let single_cell_ok =
                     (style == "table_cell" || style == "table_header") && consumed == 0;
-                if !single_cell_ok && st.cursor_y + line_h > frame.rect.y1 + 0.05 {
-                    break;
+                if !single_cell_ok {
+                    st.cursor_y = bump_cursor_past_collisions(
+                        frame.page,
+                        &frame.rect,
+                        st.cursor_y,
+                        line_h,
+                        &placed_non_table_boxes,
+                    );
+                    if st.cursor_y + line_h > effective_frame_y1 + 0.05 {
+                        break;
+                    }
                 }
                 let line_indent = if !first_line_done { indent } else { 0.0 };
                 let max_line_width = (frame.rect.width() - line_indent).max(1.0);
@@ -2842,11 +2985,15 @@ fn run_stream(
                 if style == "title" && title_centered && width <= frame.rect.width() {
                     x0 = frame.rect.x0 + ((frame.rect.width() - width) / 2.0).max(0.0);
                 }
+                let placed_rect = Rect::new(x0, st.cursor_y, x0 + width, st.cursor_y + line_h);
+                if style != "table_cell" && style != "table_header" {
+                    placed_non_table_boxes.push((frame.page, placed_rect));
+                }
                 lines.push(make_line(
                     ctx,
                     &unit.unit_id,
                     frame.page,
-                    Rect::new(x0, st.cursor_y, x0 + width, st.cursor_y + line_h),
+                    placed_rect,
                     line.clone(),
                     fs,
                     &style,
@@ -3660,5 +3807,85 @@ mod tests {
             None => std::env::remove_var("PAPERFORGE_TRANS_FONT_PRESET"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lone_trailing_reference_heading_does_not_spawn_extension_page() {
+        let typo = dummy_typography();
+        let layout = LayoutSkeleton {
+            page_sizes: [(1, (595.0, 800.0))].into_iter().collect(),
+            template_columns: vec![(40.0, 290.0), (305.0, 555.0)],
+            template_top: 50.0,
+            template_bottom: 744.0,
+            blocks: vec![
+                Block {
+                    block_id: "b1".into(),
+                    page: 1,
+                    role: "body_paragraph".into(),
+                    rect: Rect::new(305.0, 680.0, 555.0, 720.0),
+                    font_size: 10.0,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "h_ref".into(),
+                    page: 1,
+                    role: "reference_heading".into(),
+                    rect: Rect::new(305.0, 722.0, 555.0, 730.0),
+                    font_size: 10.0,
+                    ..Default::default()
+                },
+            ],
+            frames: vec![
+                Frame {
+                    frame_id: "f1".into(),
+                    page: 1,
+                    column: 1,
+                    rect: Rect::new(305.0, 680.0, 555.0, 720.0),
+                    order: 1,
+                    block_ids: vec!["b1".into()],
+                },
+                Frame {
+                    frame_id: "f2".into(),
+                    page: 1,
+                    column: 1,
+                    rect: Rect::new(305.0, 722.0, 555.0, 730.0),
+                    order: 2,
+                    block_ids: vec!["h_ref".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        let units = vec![
+            TranslationUnit {
+                unit_id: "u1".into(),
+                kind: "paragraph".into(),
+                role: "body_paragraph".into(),
+                block_ids: vec!["b1".into()],
+                font_size: 10.0,
+                target_text: "本研究证实脉冲电磁场联合磁性纳米水凝胶可显著促进关节软骨缺损的修复。"
+                    .into(),
+                ..Default::default()
+            },
+            TranslationUnit {
+                unit_id: "u_ref".into(),
+                kind: "heading".into(),
+                role: "reference_heading".into(),
+                block_ids: vec!["h_ref".into()],
+                font_size: 10.0,
+                heading_level: Some(1),
+                target_text: "参考文献".into(),
+                ..Default::default()
+            },
+        ];
+        let res = fit_typeset(&units, &layout, &typo, true).unwrap();
+        assert!(
+            res.extension_pages.is_empty(),
+            "lone trailing reference_heading must not spawn extension page: {:?}",
+            res.extension_pages
+        );
+        assert!(res
+            .lines
+            .iter()
+            .any(|l| l.text.contains("参考文献") && l.page == 1));
     }
 }

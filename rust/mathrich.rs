@@ -10,7 +10,11 @@ use std::sync::LazyLock;
 
 fn placeholder_re() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)[⟦\[⟨]\s*(?:MATH)?\s*(\d+)\s*[⟧\]⟩]").expect("placeholder regex")
+        // Strictly disjoint from academic numeric citations (`[1]`, `[2]`, `[10]`):
+        // - Unicode mathematical brackets `⟦...⟧` / `⟨...⟩` accept `MATHn`, `PFMATHn`, or bare `n`.
+        // - ASCII `[...]` ONLY matches when an explicit `MATH` / `PFMATH` namespace prefix is present.
+        Regex::new(r"(?i)(?:[⟦⟨]\s*(?:(?:PF)?MATH)?\s*(\d+)\s*[⟧⟩]|\[\s*(?:PF)?MATH\s*(\d+)\s*\])")
+            .expect("placeholder regex")
     });
     &RE
 }
@@ -388,7 +392,11 @@ pub fn restore_math_with_count(text: &str, tokens: &[String]) -> (String, usize)
     let rendered: Vec<String> = tokens.iter().map(|t| latex_to_rich(t)).collect();
     let mut used: HashSet<usize> = HashSet::new();
     let out = placeholder_re().replace_all(text, |caps: &regex::Captures<'_>| {
-        let idx: usize = caps[1].parse().unwrap_or(usize::MAX);
+        let idx: usize = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(usize::MAX);
         if idx < rendered.len() && !used.contains(&idx) {
             used.insert(idx);
             return rendered[idx].clone();
@@ -809,6 +817,55 @@ pub fn latex_to_rich(latex: &str) -> String {
     rendered.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn looks_like_inline_latex_body(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+        return false;
+    }
+    let has_cjk = trimmed
+        .chars()
+        .any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+    let has_latex_syntax = trimmed
+        .chars()
+        .any(|c| matches!(c, '^' | '_' | '\\' | '{' | '}'));
+    if has_cjk && !has_latex_syntax {
+        return false;
+    }
+    if has_latex_syntax {
+        return true;
+    }
+    // Simple math comparisons / short expressions like `< 10`, `>= 3`, `n = 5`, `p < 0.05`.
+    trimmed.chars().count() <= 48
+        && trimmed
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '=' | '≤' | '≥' | '±' | '×' | '·' | '+' | '-'))
+}
+
+/// Normalize any remaining inline LaTeX math spans (`$ Fe_{3}O_{4} $`, `$ kg^{-1} $`,
+/// `$ ^{1-4} $`, `\( ... \)`, `\[ ... \]`) into rich Unicode + `<sup>`/`<sub>` text
+/// so raw `$` and `{}` never leak into rendered PDFs or cached translations.
+pub fn normalize_inline_latex(text: &str) -> String {
+    if !text.contains('$') && !text.contains("\\(") && !text.contains("\\[") {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((start, end, seg_end)) = math_at(&chars, i) {
+            let raw: String = chars[start..end].iter().collect();
+            if looks_like_inline_latex_body(&raw) {
+                out.push_str(&latex_to_rich(&raw));
+                i = seg_end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +876,7 @@ mod tests {
         let (protected, tokens) = protect_math(source);
         assert!(tokens.is_empty(), "unexpected math tokens: {tokens:?}");
         assert_eq!(protected, source);
+        assert_eq!(normalize_inline_latex(source), source);
     }
 
     #[test]
@@ -829,5 +887,47 @@ mod tests {
         assert!(protected.contains("⟦MATH0⟧"));
         assert!(protected.contains("⟦MATH2⟧"));
         assert_eq!(latex_to_rich(r"\vec{x}"), "x\u{20d7}");
+    }
+
+    #[test]
+    fn numeric_citations_never_collide_with_math_placeholders() {
+        // Exact Paper B (C4YCHQSE) P1 clinical cutoff + citation reproduction.
+        let source = "CRP relationship [1]. Higher than normotensive subjects [2]. Defined as $ \\ge 3 $ mg/L but $ < 10 $ mg/L.";
+        let (protected, tokens) = protect_math(source);
+        assert!(protected.contains("[1]") && protected.contains("[2]"));
+        assert!(protected.contains("⟦MATH0⟧") && protected.contains("⟦MATH1⟧"));
+        assert_eq!(tokens.len(), 2);
+        let translated =
+            "特定关系 [1]。高于正常血压个体 [2]。文献中定义为 ⟦MATH0⟧ mg/L 但 ⟦MATH1⟧ mg/L。";
+        let (restored, count) = restore_math_with_count(translated, &tokens);
+        assert_eq!(count, 2);
+        assert!(
+            restored.contains("[1]"),
+            "citation [1] overwritten: {restored}"
+        );
+        assert!(
+            restored.contains("[2]"),
+            "citation [2] overwritten: {restored}"
+        );
+        assert!(restored.contains("≥ 3 mg/L"), "cutoff >=3 lost: {restored}");
+        assert!(
+            restored.contains("< 10 mg/L"),
+            "cutoff <10 lost: {restored}"
+        );
+        // Bracketed [MATH0] recovery still works when explicit MATH prefix is present.
+        let (alt, alt_count) = restore_math_with_count("阈值 [MATH0] 且 [MATH1] [1]", &tokens);
+        assert_eq!(alt_count, 2);
+        assert_eq!(alt, "阈值 ≥ 3 且 < 10 [1]");
+    }
+
+    #[test]
+    fn normalize_inline_latex_converts_chemical_units_and_superscripts() {
+        let raw = "剂量 1 mL $ kg^{-1} $，磁性明胶/β-CD/ $ Fe_{3}O_{4} $ 水凝胶 $ ^{1-4} $。";
+        let norm = normalize_inline_latex(raw);
+        assert!(!norm.contains('$'), "raw $ leaked: {norm}");
+        assert!(!norm.contains('{'), "raw brace leaked: {norm}");
+        assert!(norm.contains("kg<sup>-1</sup>"), "got: {norm}");
+        assert!(norm.contains("Fe<sub>3</sub>O<sub>4</sub>"), "got: {norm}");
+        assert!(norm.contains("<sup>1-4</sup>"), "got: {norm}");
     }
 }
