@@ -4,21 +4,22 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 struct Options {
     outdir: PathBuf,
-    ocr_src: PathBuf,
     fonts_dir: PathBuf,
+    pdfium: Option<PathBuf>,
     python: String,
     binary: Option<PathBuf>,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: paperforge-trans-packager [--outdir DIR] [--ocr-src DIR] [--fonts-dir DIR]\n\
+        "Usage: paperforge-trans-packager [--outdir DIR] [--fonts-dir DIR] [--pdfium PATH]\n\
          \x20 [--python EXE] [--binary PATH]"
     );
     std::process::exit(2);
@@ -28,10 +29,8 @@ fn parse_args() -> Options {
     let root = repo_root();
     let mut opts = Options {
         outdir: root.join("dist-desktop"),
-        ocr_src: env::var_os("PAPERFORGE_OCR_SRC")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.parent().unwrap_or(&root).join("PaperForge-ocr")),
         fonts_dir: root.join("build").join("fonts"),
+        pdfium: None,
         python: env::var("PAPERFORGE_TRANS_PYTHON").unwrap_or_else(|_| {
             if cfg!(windows) {
                 "python".into()
@@ -46,8 +45,8 @@ fn parse_args() -> Options {
         let mut value = |name: &str| args.next().unwrap_or_else(|| usage_named(name));
         match arg.as_str() {
             "--outdir" => opts.outdir = PathBuf::from(value("--outdir")),
-            "--ocr-src" => opts.ocr_src = PathBuf::from(value("--ocr-src")),
             "--fonts-dir" => opts.fonts_dir = PathBuf::from(value("--fonts-dir")),
+            "--pdfium" => opts.pdfium = Some(PathBuf::from(value("--pdfium"))),
             "--python" => opts.python = value("--python"),
             "--binary" => opts.binary = Some(PathBuf::from(value("--binary"))),
             "-h" | "--help" => usage(),
@@ -58,8 +57,10 @@ fn parse_args() -> Options {
         }
     }
     opts.outdir = absolute(opts.outdir);
-    opts.ocr_src = absolute(opts.ocr_src);
     opts.fonts_dir = absolute(opts.fonts_dir);
+    if let Some(pdfium) = opts.pdfium {
+        opts.pdfium = Some(absolute(pdfium));
+    }
     if let Some(binary) = opts.binary {
         opts.binary = Some(absolute(binary));
     }
@@ -127,13 +128,6 @@ fn project_version(root: &Path) -> Result<String, String> {
 
 fn verify_versions(root: &Path) -> Result<String, String> {
     let version = project_version(root)?;
-    if let Some(python_version) = pyproject_version(root) {
-        if python_version != version {
-            return Err(format!(
-                "version mismatch: Cargo.toml has {version}, pyproject.toml has {python_version}; keep them aligned before packaging"
-            ));
-        }
-    }
     for rel in ["gui/Cargo.toml", "packager/Cargo.toml"] {
         let path = root.join(rel);
         if path.is_file() {
@@ -146,22 +140,6 @@ fn verify_versions(root: &Path) -> Result<String, String> {
         }
     }
     Ok(version)
-}
-
-fn pyproject_version(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join("pyproject.toml")).ok()?;
-    let mut in_project = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_project = trimmed == "[project]";
-            continue;
-        }
-        if in_project && trimmed.starts_with("version") {
-            return trimmed.split('"').nth(1).map(ToString::to_string);
-        }
-    }
-    None
 }
 
 fn os_name() -> &'static str {
@@ -177,14 +155,6 @@ fn target_exe_name() -> &'static str {
         "paperforge-trans.exe"
     } else {
         "paperforge-trans"
-    }
-}
-
-fn ocr_exe_name() -> &'static str {
-    if cfg!(windows) {
-        "paperforge-ocr.exe"
-    } else {
-        "paperforge-ocr"
     }
 }
 
@@ -265,41 +235,6 @@ fn locate_rust_cli(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     Ok(exe)
 }
 
-fn build_ocr_sidecar(root: &Path, opts: &Options) -> Result<PathBuf, String> {
-    let dist = opts.outdir.join("ocr-pyinstaller-dist");
-    let work = opts.outdir.join("ocr-pyinstaller-work");
-    if dist.exists() {
-        fs::remove_dir_all(&dist).map_err(|e| format!("{}: {e}", dist.display()))?;
-    }
-    let mut command = Command::new(&opts.python);
-    command
-        .args(["-m", "PyInstaller", "--noconfirm", "--clean", "--distpath"])
-        .arg(&dist)
-        .arg("--workpath")
-        .arg(&work)
-        .arg(root.join("packaging").join("paperforge_ocr_cli.spec"))
-        .current_dir(root);
-    let mut paths = vec![opts.ocr_src.join("src")];
-    if let Some(existing) = env::var_os("PYTHONPATH") {
-        paths.extend(env::split_paths(&existing));
-    }
-    command.env("PAPERFORGE_OCR_SRC", opts.ocr_src.join("src"));
-    command.env(
-        "PYTHONPATH",
-        env::join_paths(paths).map_err(|e| e.to_string())?,
-    );
-    run(command)?;
-    let folder = dist.join("paperforge-ocr");
-    let exe = folder.join(ocr_exe_name());
-    if !exe.is_file() {
-        return Err(format!(
-            "PyInstaller OCR sidecar output missing: {}",
-            exe.display()
-        ));
-    }
-    Ok(folder)
-}
-
 fn find_named_file(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf> {
     if depth == 0 || !dir.is_dir() {
         return None;
@@ -318,6 +253,35 @@ fn find_named_file(dir: &Path, names: &[&str], depth: usize) -> Option<PathBuf> 
             }
         } else if let Some(found) = find_named_file(&path, names, depth - 1) {
             return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_pdfium_path(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file() {
+        Some(candidate.to_path_buf())
+    } else if candidate.is_dir() {
+        find_named_file(candidate, pdfium_search_names(), 4)
+    } else {
+        None
+    }
+}
+
+fn locate_pdfium_from_env() -> Option<PathBuf> {
+    for key in [
+        "PAPERFORGE_TRANS_PDFIUM",
+        "PAPERFORGE_PDFIUM_PATH",
+        "PDFIUM_PATH",
+        "PDFIUM_LIBRARY_PATH",
+    ] {
+        if let Ok(value) = env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                if let Some(found) = resolve_pdfium_path(Path::new(trimmed)) {
+                    return Some(found);
+                }
+            }
         }
     }
     None
@@ -344,29 +308,197 @@ fn locate_pdfium_with_python(opts: &Options) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn copy_pdfium(ocr_dir: &Path, work: &Path, opts: &Options) -> Result<PathBuf, String> {
-    let source = find_named_file(ocr_dir, pdfium_search_names(), 6)
-        .or_else(|| locate_pdfium_with_python(opts))
-        .ok_or_else(|| {
-            "Pdfium runtime not found in OCR sidecar or Python pypdfium2 installation".to_string()
-        })?;
+fn copy_pdfium(root: &Path, work: &Path, opts: &Options) -> Result<PathBuf, String> {
+    let source = if let Some(ref explicit) = opts.pdfium {
+        resolve_pdfium_path(explicit).ok_or_else(|| {
+            format!(
+                "Pdfium library not found at --pdfium path: {}",
+                explicit.display()
+            )
+        })?
+    } else {
+        locate_pdfium_from_env()
+            .or_else(|| resolve_pdfium_path(&root.join("build").join("pdfium")))
+            .or_else(|| locate_pdfium_with_python(opts))
+            .ok_or_else(|| {
+                format!(
+                    "Pdfium library ({}) not found; pass --pdfium PATH, place it under build/pdfium/, or set PAPERFORGE_PDFIUM_PATH",
+                    pdfium_target_name()
+                )
+            })?
+    };
     let target = work.join(pdfium_target_name());
     copy_file(&source, &target)?;
     Ok(target)
 }
 
-fn make_smoke_fixture(root: &Path, outdir: &Path, opts: &Options) -> Result<PathBuf, String> {
-    let fixture = outdir.join("smoke-fixture");
-    if fixture.exists() {
-        fs::remove_dir_all(&fixture).map_err(|e| format!("{}: {e}", fixture.display()))?;
+fn write_smoke_pdf(path: &Path) -> Result<(), String> {
+    let lines = [
+        "Left column original paragraph about medical image",
+        "segmentation.",
+        "Right column original paragraph about foundation",
+        "models.",
+    ];
+    let content = format!(
+        "BT /F1 10 Tf 40 725 Td ({}) Tj 0 -14 Td ({}) Tj ET\n\
+         BT /F1 10 Tf 310 725 Td ({}) Tj 0 -14 Td ({}) Tj ET\n",
+        lines[0], lines[1], lines[2], lines[3]
+    );
+    let content_bytes = content.as_bytes();
+    let stream_obj = [
+        format!("<< /Length {} >>\nstream\n", content_bytes.len()).into_bytes(),
+        content_bytes.to_vec(),
+        b"endstream".to_vec(),
+    ]
+    .concat();
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream_obj,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = vec![0usize];
+    for (idx, obj) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        out.extend_from_slice(obj);
+        out.extend_from_slice(b"\nendobj\n");
     }
-    let mut command = Command::new(&opts.python);
-    command
-        .arg(root.join("packaging").join("make_smoke_fixture.py"))
-        .arg(&fixture)
-        .current_dir(root);
-    run(command)?;
-    Ok(fixture)
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_smoke_fixture(fixture: &Path) -> Result<(), String> {
+    if fixture.exists() {
+        fs::remove_dir_all(fixture).map_err(|e| format!("{}: {e}", fixture.display()))?;
+    }
+    fs::create_dir_all(fixture).map_err(|e| format!("{}: {e}", fixture.display()))?;
+    write_smoke_pdf(&fixture.join("source.pdf"))?;
+
+    let left_rect = [40.0, 60.0, 290.0, 140.0];
+    let right_rect = [310.0, 60.0, 560.0, 140.0];
+    let left_text = "Left column original paragraph about medical image segmentation.";
+    let right_text = "Right column original paragraph about foundation models.";
+
+    let span = |text: &str, rect: [f64; 4]| {
+        json!({
+            "text": text,
+            "size": 10.0,
+            "bbox": {
+                "space": "pdf_user",
+                "x0": rect[0],
+                "y0": rect[1],
+                "x1": rect[2],
+                "y1": rect[3],
+            },
+        })
+    };
+
+    let bundle = fixture.join("bundle");
+    let derived = bundle.join("derived");
+    let evidence_dir = bundle.join("evidence");
+    fs::create_dir_all(&derived).map_err(|e| format!("{}: {e}", derived.display()))?;
+    fs::create_dir_all(&evidence_dir).map_err(|e| format!("{}: {e}", evidence_dir.display()))?;
+
+    let resolved = json!({
+        "doc_id": "smoke_doc",
+        "blocks": [
+            {
+                "block_id": "p1_l",
+                "page": 1,
+                "role": "body_paragraph",
+                "text": left_text,
+                "bbox": {"space": "provider", "x0": 40, "y0": 60, "x1": 290, "y1": 140},
+                "reading_order": 1,
+                "zone": "body",
+            },
+            {
+                "block_id": "p1_r",
+                "page": 1,
+                "role": "body_paragraph",
+                "text": right_text,
+                "bbox": {"space": "provider", "x0": 310, "y0": 60, "x1": 560, "y1": 140},
+                "reading_order": 2,
+                "zone": "body",
+            },
+        ],
+        "figures": [],
+        "tables": [],
+    });
+    fs::write(
+        derived.join("resolved_document.json"),
+        serde_json::to_string(&resolved).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let rows = [
+        json!({
+            "block_id": "p1_l",
+            "page": 1,
+            "role": "body_paragraph",
+            "bbox": left_rect,
+            "text": left_text,
+            "page_width": 600.0,
+            "page_height": 800.0,
+            "span_metadata": [{"size": 10.0}],
+        }),
+        json!({
+            "block_id": "p1_r",
+            "page": 1,
+            "role": "body_paragraph",
+            "bbox": right_rect,
+            "text": right_text,
+            "page_width": 600.0,
+            "page_height": 800.0,
+            "span_metadata": [{"size": 10.0}],
+        }),
+    ];
+    let mut jsonl = String::new();
+    for row in rows {
+        jsonl.push_str(&serde_json::to_string(&row).map_err(|e| e.to_string())?);
+        jsonl.push('\n');
+    }
+    fs::write(derived.join("blocks.structured.jsonl"), jsonl).map_err(|e| e.to_string())?;
+
+    let evidence = json!({
+        "pages": [
+            {
+                "page": 1,
+                "page_width_pt": 600.0,
+                "page_height_pt": 800.0,
+                "spans_by_block": {
+                    "p1_l": [span(left_text, left_rect)],
+                    "p1_r": [span(right_text, right_rect)],
+                },
+            }
+        ]
+    });
+    fs::write(
+        evidence_dir.join("document_evidence.json"),
+        serde_json::to_string(&evidence).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+
+    fs::write(
+        bundle.join("bundle.manifest.json"),
+        serde_json::to_string(&json!({"doc_id": "smoke_doc"})).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn base_smoke_command(cli: &Path, work: &Path, config: &Path) -> Command {
@@ -382,18 +514,19 @@ fn base_smoke_command(cli: &Path, work: &Path, config: &Path) -> Command {
         .env_remove("PAPERFORGE_TRANS_FONT")
         .env_remove("PAPERFORGE_TRANS_FONT_DIR")
         .env_remove("PAPERFORGE_TRANS_PDFIUM")
+        .env_remove("PAPERFORGE_PDFIUM_PATH")
+        .env_remove("PDFIUM_PATH")
+        .env_remove("PDFIUM_LIBRARY_PATH")
         .env("PAPERFORGE_TRANS_NO_PROMPT", "1")
         .env("PAPERFORGE_TRANS_CONFIG", config);
     command
 }
 
-fn run_smoke(
-    root: &Path,
-    cli: &Path,
-    work: &Path,
-    outdir: &Path,
-    opts: &Options,
-) -> Result<(), String> {
+fn run_smoke(cli: &Path, work: &Path, outdir: &Path, version: &str) -> Result<(), String> {
+    if work.join("ocr").exists() {
+        return Err("legacy PyInstaller ocr/ directory must not be bundled".into());
+    }
+
     let config = outdir.join("smoke-no-config.toml");
     let _ = fs::remove_file(&config);
 
@@ -417,42 +550,23 @@ fn run_smoke(
     let doctor_output = doctor_command
         .output()
         .map_err(|error| format!("packaged CLI doctor failed: {error}"))?;
-    if !doctor_output.status.success() {
-        return Err(format!(
-            "packaged CLI doctor failed with {}: stdout={} stderr={}",
-            doctor_output.status,
-            String::from_utf8_lossy(&doctor_output.stdout),
-            String::from_utf8_lossy(&doctor_output.stderr)
-        ));
-    }
-    let doctor: serde_json::Value = serde_json::from_slice(&doctor_output.stdout)
-        .map_err(|error| format!("packaged doctor returned invalid JSON: {error}"))?;
-    if doctor.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err(format!("packaged doctor not ok: {doctor}"));
-    }
+    let doctor: serde_json::Value =
+        serde_json::from_slice(&doctor_output.stdout).map_err(|error| {
+            format!(
+                "packaged doctor returned invalid JSON ({}): {error}; stderr={}",
+                doctor_output.status,
+                String::from_utf8_lossy(&doctor_output.stderr)
+            )
+        })?;
     let checks = doctor.get("checks").cloned().unwrap_or_default();
-    if checks
-        .get("paperforge_ocr")
-        .is_none_or(serde_json::Value::is_null)
-    {
+    if checks.get("rust_core").and_then(serde_json::Value::as_str) != Some(version) {
         return Err(format!(
-            "packaged doctor did not find bundled OCR sidecar: {doctor}"
+            "packaged doctor rust_core mismatch (expected {version}): {doctor}"
         ));
     }
-    if checks
-        .get("ocr_provider_status_error")
-        .is_some_and(|v| !v.is_null())
-    {
+    if checks.get("font_zh").is_none_or(serde_json::Value::is_null) {
         return Err(format!(
-            "packaged doctor reported ocr_provider_status_error: {doctor}"
-        ));
-    }
-    if !checks
-        .get("ocr_provider_status")
-        .is_some_and(serde_json::Value::is_array)
-    {
-        return Err(format!(
-            "packaged doctor checks.ocr_provider_status is not a JSON array: {doctor}"
+            "packaged doctor did not find bundled CJK fonts: {doctor}"
         ));
     }
     if checks
@@ -461,33 +575,30 @@ fn run_smoke(
         != Some(true)
     {
         return Err(format!(
-            "packaged doctor did not find bundled Pdfium: {doctor}"
+            "packaged doctor did not find bundled libpdfium: {doctor}"
         ));
+    }
+    if checks.get("paperforge_ocr").is_some_and(|v| !v.is_null()) {
+        if checks
+            .get("ocr_provider_status_error")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(format!(
+                "packaged doctor reported ocr_provider_status_error: {doctor}"
+            ));
+        }
+        if !checks
+            .get("ocr_provider_status")
+            .is_some_and(serde_json::Value::is_array)
+        {
+            return Err(format!(
+                "packaged doctor checks.ocr_provider_status is not a JSON array: {doctor}"
+            ));
+        }
     }
 
-    let ocr_exe = work.join("ocr").join(ocr_exe_name());
-    let ocr_doctor_output = Command::new(&ocr_exe)
-        .current_dir(work)
-        .args(["doctor", "--json"])
-        .output()
-        .map_err(|error| format!("bundled OCR sidecar doctor failed to start: {error}"))?;
-    if !ocr_doctor_output.status.success() {
-        return Err(format!(
-            "bundled OCR sidecar doctor failed with {}: stdout={} stderr={}",
-            ocr_doctor_output.status,
-            String::from_utf8_lossy(&ocr_doctor_output.stdout),
-            String::from_utf8_lossy(&ocr_doctor_output.stderr)
-        ));
-    }
-    let ocr_doctor: serde_json::Value = serde_json::from_slice(&ocr_doctor_output.stdout)
-        .map_err(|error| format!("bundled OCR sidecar doctor returned invalid JSON: {error}"))?;
-    if ocr_doctor.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
-        return Err(format!(
-            "bundled OCR sidecar doctor status != ok: {ocr_doctor}"
-        ));
-    }
-
-    let fixture = make_smoke_fixture(root, outdir, opts)?;
+    let fixture = outdir.join("smoke-fixture");
+    write_smoke_fixture(&fixture)?;
     let smoke_out = outdir.join("smoke-out");
     if smoke_out.exists() {
         fs::remove_dir_all(&smoke_out).map_err(|e| format!("{}: {e}", smoke_out.display()))?;
@@ -651,17 +762,10 @@ fn run_packager() -> Result<(), String> {
     let version = verify_versions(&root)?;
     let os = os_name();
     let arch = arch_name();
-    if !opts.ocr_src.is_dir() {
-        return Err(format!(
-            "PaperForge-ocr source not found: {}",
-            opts.ocr_src.display()
-        ));
-    }
     fs::create_dir_all(&opts.outdir).map_err(|e| e.to_string())?;
     ensure_fonts(&root, &opts.fonts_dir, &opts.python)?;
 
     let rust_exe = locate_rust_cli(&root, &opts)?;
-    let ocr_dir = build_ocr_sidecar(&root, &opts)?;
 
     let work = opts
         .outdir
@@ -672,20 +776,18 @@ fn run_packager() -> Result<(), String> {
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let cli = work.join(target_exe_name());
     copy_file(&rust_exe, &cli)?;
-    copy_dir_all(&ocr_dir, &work.join("ocr"))?;
-    copy_pdfium(&work.join("ocr"), &work, &opts)?;
+    copy_pdfium(&root, &work, &opts)?;
     copy_dir_all(&opts.fonts_dir, &work.join("fonts"))?;
     copy_file(&root.join("README.md"), &work.join("README.md"))?;
     if root.join("INSTALLATION.md").is_file() {
         copy_file(&root.join("INSTALLATION.md"), &work.join("INSTALLATION.md"))?;
     }
     copy_file(&root.join("LICENSE"), &work.join("LICENSE"))?;
-    copy_file(&opts.ocr_src.join("LICENSE"), &work.join("OCR-LICENSE"))?;
     copy_file(
         &root.join("packaging").join("THIRD_PARTY_NOTICES.md"),
         &work.join("THIRD_PARTY_NOTICES.md"),
     )?;
-    run_smoke(&root, &cli, &work, &opts.outdir, &opts)?;
+    run_smoke(&cli, &work, &opts.outdir, &version)?;
 
     let archive = opts
         .outdir
@@ -697,4 +799,29 @@ fn run_packager() -> Result<(), String> {
     println!("Size: {size} bytes");
     println!("SHA-256: {digest}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_versions_matches_workspace() {
+        let version = verify_versions(&repo_root()).expect("workspace versions must align");
+        assert!(!version.is_empty());
+    }
+
+    #[test]
+    fn smoke_fixture_generates_valid_pdf_and_bundle() {
+        let dir = env::temp_dir().join(format!("pftrans_packager_fixture_{}", std::process::id()));
+        write_smoke_fixture(&dir).expect("write_smoke_fixture should succeed");
+        let pdf = fs::read(dir.join("source.pdf")).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.windows(5).any(|w| w == b"%%EOF"));
+        assert!(dir.join("bundle/bundle.manifest.json").is_file());
+        assert!(dir.join("bundle/derived/resolved_document.json").is_file());
+        assert!(dir.join("bundle/derived/blocks.structured.jsonl").is_file());
+        assert!(dir.join("bundle/evidence/document_evidence.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

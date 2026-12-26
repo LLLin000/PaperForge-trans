@@ -1,14 +1,15 @@
-//! PNG page previews using the system/pypdfium2 Pdfium library via pdfium-render.
+//! PNG page previews using native `libpdfium` via `pdfium-render`.
 //!
 //! printpdf's built-in SVG renderer drops glyph positioning for CJK overlays and
 //! many source PDF fonts, so previews are rendered by Pdfium directly. The
-//! library is discovered from an explicit override, beside the executable, or
-//! from the installed PaperForge-ocr Python environment (`pypdfium2_raw`).
+//! shared library (`libpdfium.so` / `libpdfium.dylib` / `pdfium.dll`) is
+//! discovered from an explicit environment variable (`PAPERFORGE_TRANS_PDFIUM`,
+//! `PAPERFORGE_PDFIUM_PATH`, `PDFIUM_PATH`, `PDFIUM_LIBRARY_PATH`), beside the
+//! executable, in the current directory, or from the system library search path.
 
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
@@ -29,38 +30,11 @@ fn platform_library_names() -> &'static [&'static str] {
     }
 }
 
-fn python_library_path() -> Option<PathBuf> {
-    let script = "import pathlib,pypdfium2_raw\np=pathlib.Path(pypdfium2_raw.__file__).parent\nnames={'pdfium.dll','libpdfium.so','pdfium.so','libpdfium.dylib','pdfium.dylib'}\nfor f in p.rglob('*'):\n    if f.is_file() and f.name.lower() in names:\n        print(f)\n        break";
-    let mut programs: Vec<String> = Vec::new();
-    if let Ok(python) = std::env::var("PAPERFORGE_TRANS_PYTHON") {
-        if !python.trim().is_empty() {
-            programs.push(python.trim().to_string());
-        }
-    }
-    programs.push("python".to_string());
-    programs.push("python3".to_string());
-    for program in programs {
-        let Ok(output) = Command::new(&program).args(["-c", script]).output() else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !text.is_empty() {
-            let path = PathBuf::from(text);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    None
-}
-
 fn candidate_libraries() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     for key in [
         "PAPERFORGE_TRANS_PDFIUM",
+        "PAPERFORGE_PDFIUM_PATH",
         "PDFIUM_PATH",
         "PDFIUM_LIBRARY_PATH",
     ] {
@@ -70,6 +44,13 @@ fn candidate_libraries() -> Vec<PathBuf> {
                 let path = PathBuf::from(trimmed);
                 if path.is_file() {
                     paths.push(path);
+                } else if path.is_dir() {
+                    for name in platform_library_names() {
+                        let candidate = path.join(name);
+                        if candidate.is_file() {
+                            paths.push(candidate);
+                        }
+                    }
                 }
             }
         }
@@ -80,10 +61,6 @@ fn candidate_libraries() -> Vec<PathBuf> {
                 let path = parent.join(name);
                 if path.is_file() {
                     paths.push(path);
-                }
-                // Frozen OCR sidecar (PyInstaller onedir) also carries Pdfium.
-                if let Some(found) = find_library_under(&parent.join("ocr"), name, 4) {
-                    paths.push(found);
                 }
             }
         }
@@ -96,32 +73,7 @@ fn candidate_libraries() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(path) = python_library_path() {
-        paths.push(path);
-    }
     paths
-}
-
-fn find_library_under(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    if depth == 0 || !dir.is_dir() {
-        return None;
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_file() {
-            if path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case(name))
-            {
-                return Some(path);
-            }
-        } else if let Some(found) = find_library_under(&path, name, depth - 1) {
-            return Some(found);
-        }
-    }
-    None
 }
 
 /// Whether a Pdfium-backed preview engine can be initialized.
@@ -142,7 +94,8 @@ fn init_pdfium() -> Result<Pdfium, String> {
         Err(error) => errors.push(format!("system library: {error}")),
     }
     Err(format!(
-        "PDF preview engine unavailable (install pypdfium2/pdfium, place pdfium beside the executable, or set PAPERFORGE_TRANS_PDFIUM){}",
+        "PDF preview engine unavailable (place {} beside the executable, install system libpdfium, or set PAPERFORGE_TRANS_PDFIUM / PAPERFORGE_PDFIUM_PATH){}",
+        platform_library_names()[0],
         if errors.is_empty() {
             String::new()
         } else {
@@ -173,64 +126,6 @@ fn write_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), St
     Ok(())
 }
 
-fn render_previews_python(
-    pdf_path: &Path,
-    output_dir: &Path,
-    pages: Option<&[u32]>,
-    dpi: f64,
-) -> Result<Vec<PathBuf>, String> {
-    let script = "import sys, pathlib, pypdfium2 as pdfium\npdf=pdfium.PdfDocument(sys.argv[1])\nout=pathlib.Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)\ndpi=float(sys.argv[3]); spec=sys.argv[4]; total=len(pdf)\npages=[int(x) for x in spec.split(',') if x] if spec else list(range(1,min(total,2)+1))\nfor n in pages:\n    if n < 1 or n > total: continue\n    img=pdf[n-1].render(scale=dpi/72).to_pil()\n    p=out/f'page_{n:03}.png'; img.save(p); print(str(p.resolve()))";
-    let spec = pages
-        .map(|values| {
-            values
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        })
-        .unwrap_or_default();
-    let mut programs: Vec<String> = Vec::new();
-    if let Ok(python) = std::env::var("PAPERFORGE_TRANS_PYTHON") {
-        if !python.trim().is_empty() {
-            programs.push(python.trim().to_string());
-        }
-    }
-    programs.push("python".to_string());
-    programs.push("python3".to_string());
-    let mut last_error = String::new();
-    for program in programs {
-        match Command::new(&program)
-            .args(["-c", script])
-            .arg(pdf_path)
-            .arg(output_dir)
-            .arg(dpi.to_string())
-            .arg(&spec)
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                let paths: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(PathBuf::from)
-                    .collect();
-                if !paths.is_empty() || pages.is_none() {
-                    return Ok(paths);
-                }
-            }
-            Ok(output) => {
-                last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            }
-            Err(error) => last_error = error.to_string(),
-        }
-    }
-    Err(if last_error.is_empty() {
-        "pypdfium2/Pillow not available".to_string()
-    } else {
-        last_error
-    })
-}
-
 /// Render `pages` (1-based) of `pdf_path` to `output_dir/page_NNN.png`.
 /// `pages=None` renders the first two pages (or fewer). Returns written paths.
 pub fn render_previews(
@@ -244,14 +139,7 @@ pub fn render_previews(
     } else {
         110.0
     };
-    let engine = match pdfium() {
-        Ok(engine) => engine,
-        Err(error) => {
-            return render_previews_python(pdf_path, output_dir, pages, dpi).map_err(|fallback| {
-                format!("{error}; Python pypdfium2 fallback failed: {fallback}")
-            });
-        }
-    };
+    let engine = pdfium()?;
     let doc = engine
         .load_pdf_from_file(pdf_path, None)
         .map_err(|error| format!("cannot read {}: {error}", pdf_path.display()))?;
@@ -292,6 +180,10 @@ mod tests {
 
     #[test]
     fn renders_blank_page_png() {
+        if !preview_engine_available() {
+            eprintln!("skipping renders_blank_page_png: libpdfium not available in test env");
+            return;
+        }
         let mut doc = PdfDocument::new("preview-test");
         doc.pages.push(PdfPage::new(
             Mm::from(Pt(100.0)),

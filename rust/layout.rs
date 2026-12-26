@@ -47,19 +47,7 @@ fn percentile(mut xs: Vec<f64>, p: f64) -> Option<f64> {
     Some(xs[idx.min(xs.len() - 1)])
 }
 
-fn detect_page_columns(blocks: &[Block], page_w: f64) -> Vec<(f64, f64)> {
-    let narrow: Vec<&Block> = blocks
-        .iter()
-        .filter(|b| {
-            crate::models::is_translatable(b)
-                && !matches!(
-                    b.role.as_str(),
-                    "table_cell" | "paper_title" | "abstract_body" | "abstract_heading"
-                )
-                && b.rect.width() >= 0.12 * page_w
-                && b.rect.width() <= 0.56 * page_w
-        })
-        .collect();
+fn detect_two_col_pair(narrow: &[&Block], page_w: f64) -> Option<Vec<(f64, f64)>> {
     let mid = 0.50 * page_w;
     let left: Vec<&Block> = narrow
         .iter()
@@ -88,8 +76,41 @@ fn detect_page_columns(blocks: &[Block], page_w: f64) -> Vec<(f64, f64)> {
         if left_x1 <= right_x0 + 8.0
             && (left.len() + right.len() >= 3 || (left_chars >= 40 && right_chars >= 40))
         {
-            return vec![(left_x0, left_x1), (right_x0, right_x1)];
+            return Some(vec![(left_x0, left_x1), (right_x0, right_x1)]);
         }
+    }
+    None
+}
+
+fn detect_page_columns(blocks: &[Block], page_w: f64) -> Vec<(f64, f64)> {
+    let narrow: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| {
+            crate::models::is_translatable(b)
+                && !matches!(
+                    b.role.as_str(),
+                    "table_cell" | "paper_title" | "abstract_body" | "abstract_heading"
+                )
+                && b.rect.width() >= 0.12 * page_w
+                && b.rect.width() <= 0.56 * page_w
+        })
+        .collect();
+    if let Some(bands) = detect_two_col_pair(&narrow, page_w) {
+        return bands;
+    }
+    // Secondary pass for Page-1 2-column layouts (e.g. Advanced Materials / Wiley / RSNA)
+    // where a narrow shaded abstract box occupies one column beside the opposite body column.
+    let narrow_with_abstract: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| {
+            crate::models::is_translatable(b)
+                && !matches!(b.role.as_str(), "table_cell" | "paper_title")
+                && b.rect.width() >= 0.12 * page_w
+                && b.rect.width() <= 0.56 * page_w
+        })
+        .collect();
+    if let Some(bands) = detect_two_col_pair(&narrow_with_abstract, page_w) {
+        return bands;
     }
     if !blocks.is_empty() {
         vec![(
@@ -240,6 +261,8 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     let page_sizes = bundle.page_sizes.clone();
     let page_count = page_sizes.keys().copied().max().unwrap_or(0);
     let mut blocks_working = bundle.blocks.clone();
+    let mut warnings = bundle.warnings.clone();
+    crate::bundle::demote_page1_author_rosters(&mut blocks_working, &page_sizes, &mut warnings);
 
     let mut column_counts: BTreeMap<u32, u32> = BTreeMap::new();
     let mut column_bands: BTreeMap<u32, Vec<(f64, f64)>> = BTreeMap::new();
@@ -402,6 +425,36 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         false
     }
 
+    fn has_merged_collision(
+        page: u32,
+        p_rect: &Rect,
+        c_rect: &Rect,
+        all_by_page: &HashMap<u32, Vec<Block>>,
+        skip_ids: &HashSet<&str>,
+    ) -> bool {
+        let Some(blocks) = all_by_page.get(&page) else {
+            return false;
+        };
+        let candidate = p_rect.union(c_rect);
+        for b in blocks {
+            if skip_ids.contains(b.block_id.as_str()) {
+                continue;
+            }
+            if b.rect.horizontal_overlap(&candidate) > 2.0
+                && b.rect.vertical_overlap(&candidate) > 2.0
+            {
+                let already_hit_p = b.rect.horizontal_overlap(p_rect) > 2.0
+                    && b.rect.vertical_overlap(p_rect) > 2.0;
+                let already_hit_c = b.rect.horizontal_overlap(c_rect) > 2.0
+                    && b.rect.vertical_overlap(c_rect) > 2.0;
+                if !already_hit_p && !already_hit_c {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     let mut grouped: Vec<Vec<Block>> = Vec::with_capacity(raw_grouped.len());
     for curr in raw_grouped {
         let can_merge_into_prev = if let Some(prev) = grouped.last() {
@@ -426,15 +479,16 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
                     .collect();
 
                 let (pw, ph) = page_sizes.get(&p_page).copied().unwrap_or(DEFAULT_PAGE);
-                let barrier = has_barrier_between(
-                    p_page,
-                    p_rect.y1,
-                    c_rect.y0,
-                    union_x0,
-                    union_x1,
-                    &all_by_page,
-                    &skip_ids,
-                );
+                let barrier =
+                    has_barrier_between(
+                        p_page,
+                        p_rect.y1,
+                        c_rect.y0,
+                        union_x0,
+                        union_x1,
+                        &all_by_page,
+                        &skip_ids,
+                    ) || has_merged_collision(p_page, &p_rect, &c_rect, &all_by_page, &skip_ids);
                 let compatible = (p_abs && c_abs) || (!p_anchor && !c_anchor);
                 let min_w = p_rect.width().min(c_rect.width()).max(1.0);
                 let same_col_overlap = p_rect.horizontal_overlap(&c_rect) >= 0.35 * min_w;
@@ -589,15 +643,33 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
             .unwrap_or(&[]);
         let col = frame_column_for_rect(&rect, page_bands, is_anchor);
         // Coalesce overlapping non-anchor flow frames in the same page & column
-        // (prevents fragmented OCR from producing stacked overlapping slots).
+        // (prevents fragmented OCR from producing stacked overlapping slots),
+        // without widening across any anchor frame (e.g. Page-1 shaded abstract box).
         if !is_anchor {
-            if let Some(existing) = frames.iter_mut().rev().find(|f| {
-                f.page == block.page
+            let candidate_idx = frames.iter().enumerate().rev().find_map(|(i, f)| {
+                if f.page == block.page
                     && f.column == col
                     && f.column != -1
                     && f.rect.horizontal_overlap(&rect) > 4.0
                     && f.rect.vertical_overlap(&rect) > 2.0
-            }) {
+                {
+                    let merged_rect = f.rect.union(&rect);
+                    let hits_anchor = frames.iter().any(|other| {
+                        other.page == block.page
+                            && other.column == -1
+                            && other.rect.horizontal_overlap(&merged_rect) > 2.0
+                            && other.rect.vertical_overlap(&merged_rect) > 2.0
+                            && !(other.rect.horizontal_overlap(&f.rect) > 2.0
+                                && other.rect.vertical_overlap(&f.rect) > 2.0)
+                    });
+                    if !hits_anchor {
+                        return Some(i);
+                    }
+                }
+                None
+            });
+            if let Some(idx) = candidate_idx {
+                let existing = &mut frames[idx];
                 existing.rect = existing.rect.union(&rect);
                 existing
                     .block_ids
@@ -669,6 +741,16 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
     } else {
         vec![(0.07 * page_w, 0.93 * page_w)]
     };
+
+    clamp_page1_abstract_column_collisions(
+        &mut frames,
+        &mut blocks_working,
+        &mut column_bands,
+        &mut column_counts,
+        &template_columns,
+        &page_sizes,
+    );
+
     let template_top = if !body_blocks.is_empty() {
         let tops: Vec<f64> = body_by_page
             .values()
@@ -696,7 +778,262 @@ pub fn build_layout(bundle: &LoadedBundle) -> LayoutSkeleton {
         template_columns,
         template_top,
         template_bottom: page_h * 0.93,
-        warnings: bundle.warnings.clone(),
+        warnings,
+    }
+}
+
+/// Guard Page-1 2-column *Advanced Materials* / Wiley / Nature / RSNA layouts against
+/// horizontal and vertical bleed between shaded abstract/callout boxes and adjacent
+/// body columns:
+/// 1. Right-column body frames never encroach leftward across the gutter into an
+///    adjacent shaded abstract box (and vice versa on right-side abstract layouts).
+/// 2. Shaded abstract/callout boxes never expand rightward into the opposite column's
+///    horizontal span and never vertically overflow into neighboring blocks.
+/// 3. Tightened Page-1 horizontal frame bounds are synced back to member blocks so
+///    source-text erasure never strips text across the column gutter.
+fn clamp_page1_abstract_column_collisions(
+    frames: &mut [Frame],
+    blocks: &mut [Block],
+    column_bands: &mut BTreeMap<u32, Vec<(f64, f64)>>,
+    column_counts: &mut BTreeMap<u32, u32>,
+    template_columns: &[(f64, f64)],
+    page_sizes: &BTreeMap<u32, (f64, f64)>,
+) {
+    const GUTTER_SAFETY_PAD: f64 = 4.0;
+    const VERT_SAFETY_PAD: f64 = 3.0;
+    const MIN_FRAME_W: f64 = 48.0;
+    const MIN_FRAME_H: f64 = 16.0;
+
+    let p1_w = page_sizes.get(&1).copied().unwrap_or(DEFAULT_PAGE).0;
+    if p1_w <= 0.0 {
+        return;
+    }
+
+    let role_by_id: HashMap<String, String> = blocks
+        .iter()
+        .map(|b| (b.block_id.clone(), b.role.clone()))
+        .collect();
+    let is_abs_or_callout = |f: &Frame| -> bool {
+        f.page == 1
+            && !f.block_ids.is_empty()
+            && f.block_ids.iter().any(|bid| {
+                matches!(
+                    role_by_id.get(bid).map(String::as_str),
+                    Some("abstract_body" | "abstract_heading" | "callout_box")
+                )
+            })
+    };
+    let is_body_flow = |f: &Frame| -> bool {
+        f.page == 1
+            && !is_abs_or_callout(f)
+            && !f.block_ids.is_empty()
+            && f.block_ids.iter().all(|bid| {
+                !matches!(
+                    role_by_id.get(bid).map(String::as_str),
+                    Some("paper_title" | "table_cell" | "footnote")
+                )
+            })
+    };
+
+    let abs_idxs: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_abs_or_callout(f))
+        .map(|(i, _)| i)
+        .collect();
+    if abs_idxs.is_empty() {
+        return;
+    }
+
+    // Inherit document-wide 2-column bands onto Page 1 if Page 1 collapsed to 1 column
+    // (e.g. a noisy right-column OCR box straddled the gutter beside the shaded abstract box)
+    // while Page 1 genuinely has narrow frames on both sides of the gutter.
+    let p1_has_two_cols = column_bands.get(&1).map(|b| b.len() == 2).unwrap_or(false);
+    if !p1_has_two_cols && template_columns.len() == 2 {
+        let mid = 0.5 * (template_columns[0].1 + template_columns[1].0);
+        let has_left = frames
+            .iter()
+            .any(|f| f.page == 1 && f.rect.width() <= 0.62 * p1_w && f.rect.center_x() < mid);
+        let has_right = frames
+            .iter()
+            .any(|f| f.page == 1 && f.rect.width() <= 0.62 * p1_w && f.rect.center_x() >= mid);
+        if has_left && has_right {
+            column_bands.insert(1, template_columns.to_vec());
+            column_counts.insert(1, 2);
+        }
+    }
+
+    let two_col: Option<((f64, f64), (f64, f64))> = column_bands
+        .get(&1)
+        .filter(|b| b.len() == 2)
+        .map(|b| (b[0], b[1]))
+        .or_else(|| {
+            if template_columns.len() == 2 {
+                Some((template_columns[0], template_columns[1]))
+            } else {
+                None
+            }
+        });
+
+    let body_idxs: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_body_flow(f))
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut tightened_frames: HashSet<usize> = HashSet::new();
+
+    // Pass A: Horizontal side-by-side collision & gutter clamp between Page-1 shaded
+    // abstract/callout boxes and adjacent body/heading columns.
+    for &ai in &abs_idxs {
+        for &bi in &body_idxs {
+            let a_rect = frames[ai].rect;
+            let b_rect = frames[bi].rect;
+            if a_rect.vertical_overlap(&b_rect) <= 1.0 {
+                continue;
+            }
+            // Genuine full-width banners (> 65% of page width) are vertically stacked, not side-by-side.
+            if a_rect.width() > 0.65 * p1_w || b_rect.width() > 0.65 * p1_w {
+                continue;
+            }
+            let abs_on_left = a_rect.center_x() < b_rect.center_x();
+            let (left_idx, right_idx) = if abs_on_left { (ai, bi) } else { (bi, ai) };
+            let mut l_rect = frames[left_idx].rect;
+            let mut r_rect = frames[right_idx].rect;
+
+            if let Some(((_lx0, lx1), (rx0, _rx1))) = two_col {
+                if rx0 > lx1 && l_rect.x0 < rx0 && r_rect.x1 > lx1 {
+                    let gutter = rx0 - lx1;
+                    let mid = 0.5 * (lx1 + rx0);
+                    let half_pad = (gutter * 0.25).clamp(0.5 * GUTTER_SAFETY_PAD, 4.0);
+
+                    let mut left_max_x1 = (mid - half_pad).max(l_rect.x0 + MIN_FRAME_W);
+                    let mut right_min_x0 = (mid + half_pad).min(r_rect.x1 - MIN_FRAME_W);
+
+                    // If the left frame is clean (within `lx1`) and the right frame bled leftward
+                    // across the gutter, snap the right frame cleanly back to `rx0`.
+                    if l_rect.x1 <= lx1 + 2.0 && r_rect.x0 < rx0 && r_rect.x0 < mid + half_pad {
+                        right_min_x0 = right_min_x0.max(rx0.min(r_rect.x1 - MIN_FRAME_W));
+                    }
+                    // Symmetric: if the right frame is clean (at/right of `rx0`) and the left frame
+                    // bled rightward across the gutter, snap the left frame cleanly back to `lx1`.
+                    if r_rect.x0 >= rx0 - 2.0 && l_rect.x1 > lx1 && l_rect.x1 > mid - half_pad {
+                        left_max_x1 = left_max_x1.min(lx1.max(l_rect.x0 + MIN_FRAME_W));
+                    }
+
+                    if l_rect.x1 > left_max_x1 {
+                        l_rect.x1 = left_max_x1;
+                        tightened_frames.insert(left_idx);
+                    }
+                    if r_rect.x0 < right_min_x0 {
+                        r_rect.x0 = right_min_x0;
+                        tightened_frames.insert(right_idx);
+                    }
+                }
+            }
+
+            // Final side-by-side safety invariant (also handles 1-page asymmetric sidebar layouts
+            // where no symmetric 2-column bands were detected): enforce >= GUTTER_SAFETY_PAD gap.
+            if l_rect.x1 > r_rect.x0 - GUTTER_SAFETY_PAD {
+                let split = 0.5 * (l_rect.x1 + r_rect.x0);
+                let new_l_x1 = (split - 0.5 * GUTTER_SAFETY_PAD).max(l_rect.x0 + MIN_FRAME_W);
+                let new_r_x0 = (split + 0.5 * GUTTER_SAFETY_PAD).min(r_rect.x1 - MIN_FRAME_W);
+                if new_l_x1 < l_rect.x1 {
+                    l_rect.x1 = new_l_x1;
+                    tightened_frames.insert(left_idx);
+                }
+                if new_r_x0 > r_rect.x0 {
+                    r_rect.x0 = new_r_x0;
+                    tightened_frames.insert(right_idx);
+                }
+            }
+
+            frames[left_idx].rect = l_rect;
+            frames[right_idx].rect = r_rect;
+        }
+    }
+
+    // Re-evaluate `column` for tightened non-anchor Page-1 frames so previously straddling
+    // right-column frames are no longer misclassified as full-width (`column == -1`).
+    if let Some(p1_bands) = column_bands.get(&1).cloned() {
+        for &idx in &tightened_frames {
+            if is_body_flow(&frames[idx]) {
+                frames[idx].column = frame_column_for_rect(&frames[idx].rect, &p1_bands, false);
+            }
+        }
+    }
+
+    // Pass B: Vertical collision clamp so Page-1 shaded abstract/callout boxes never
+    // vertically overflow into neighboring frames or non-translatable blocks below/above.
+    let total_frames = frames.len();
+    for &ai in &abs_idxs {
+        for oi in 0..total_frames {
+            if oi == ai || frames[oi].page != 1 {
+                continue;
+            }
+            let a_rect = frames[ai].rect;
+            let o_rect = frames[oi].rect;
+            if a_rect.horizontal_overlap(&o_rect) <= 4.0 {
+                continue;
+            }
+            if a_rect.y0 < o_rect.y0 && a_rect.y1 > o_rect.y0 - VERT_SAFETY_PAD {
+                let max_y1 = (o_rect.y0 - VERT_SAFETY_PAD).max(a_rect.y0 + MIN_FRAME_H);
+                frames[ai].rect.y1 = frames[ai].rect.y1.min(max_y1);
+                if frames[ai].rect.y1 > frames[oi].rect.y0 - VERT_SAFETY_PAD {
+                    let min_y0 =
+                        (frames[ai].rect.y1 + VERT_SAFETY_PAD).min(o_rect.y1 - MIN_FRAME_H);
+                    frames[oi].rect.y0 = frames[oi].rect.y0.max(min_y0);
+                }
+            } else if o_rect.y0 < a_rect.y0 && o_rect.y1 > a_rect.y0 - VERT_SAFETY_PAD {
+                let max_y1 = (a_rect.y0 - VERT_SAFETY_PAD).max(o_rect.y0 + MIN_FRAME_H);
+                frames[oi].rect.y1 = frames[oi].rect.y1.min(max_y1);
+            }
+        }
+        // Also clamp against non-translatable Page-1 blocks directly beneath the abstract box.
+        let a_rect = frames[ai].rect;
+        let abs_member_ids: HashSet<&str> =
+            frames[ai].block_ids.iter().map(String::as_str).collect();
+        let mut min_below_y0 = f64::INFINITY;
+        for b in blocks.iter() {
+            if b.page != 1
+                || abs_member_ids.contains(b.block_id.as_str())
+                || crate::models::is_translatable(b)
+            {
+                continue;
+            }
+            if b.rect.horizontal_overlap(&a_rect) > 4.0 && b.rect.y0 > a_rect.y0 + 12.0 {
+                min_below_y0 = min_below_y0.min(b.rect.y0);
+            }
+        }
+        if min_below_y0.is_finite() && frames[ai].rect.y1 > min_below_y0 - VERT_SAFETY_PAD {
+            let max_y1 = (min_below_y0 - VERT_SAFETY_PAD).max(a_rect.y0 + MIN_FRAME_H);
+            frames[ai].rect.y1 = frames[ai].rect.y1.min(max_y1);
+        }
+    }
+
+    // Pass C: Sync tightened Page-1 horizontal bounds back to member blocks so
+    // `compose.rs` source-text erasure never strips text across the column gutter.
+    if !tightened_frames.is_empty() {
+        let mut block_bounds: HashMap<&str, (f64, f64)> = HashMap::new();
+        for &idx in &tightened_frames {
+            let r = frames[idx].rect;
+            for bid in &frames[idx].block_ids {
+                block_bounds.insert(bid.as_str(), (r.x0, r.x1));
+            }
+        }
+        for b in blocks.iter_mut() {
+            if b.page == 1 {
+                if let Some(&(min_x0, max_x1)) = block_bounds.get(b.block_id.as_str()) {
+                    let nx0 = b.rect.x0.max(min_x0);
+                    let nx1 = b.rect.x1.min(max_x1);
+                    if nx1 - nx0 >= 12.0 {
+                        b.rect.x0 = nx0;
+                        b.rect.x1 = nx1;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -826,6 +1163,211 @@ mod tests {
         assert_eq!(
             fesi_frame.block_ids,
             vec!["fesi".to_string(), "feq".to_string()]
+        );
+    }
+
+    #[test]
+    fn page1_advanced_materials_guards_right_column_and_abstract_box_bleed() {
+        // Classic 2-column Advanced Materials Page-1 layout (595x842):
+        // - Left shaded abstract box (`p1_abs`) slightly over-wide rightward (x1=312)
+        //   and slightly overlapping left body block below (y1=416 vs y0=412).
+        // - Right-column intro paragraph (`p1_r1`) noisy OCR x0=275 encroaching leftward
+        //   into the shaded abstract box!
+        // - Page 2 clean 2-column bands: left=(42..285), right=(304..553).
+        let mut p1_title = blk(
+            "p1_title",
+            1,
+            "paper_title",
+            "High-Entropy Perovskite Catalysts for Oxygen Evolution",
+            55.0,
+            1,
+        );
+        p1_title.rect = Rect::new(42.0, 55.0, 553.0, 105.0);
+        p1_title.font_size = 18.0;
+
+        let mut p1_abs = blk(
+            "p1_abs",
+            1,
+            "abstract_body",
+            "Shaded abstract box summarizing high-entropy perovskite catalyst synthesis and electrocatalytic durability.",
+            180.0,
+            2,
+        );
+        p1_abs.rect = Rect::new(42.0, 180.0, 312.0, 416.0);
+
+        let mut p1_r1 = blk(
+            "p1_r1",
+            1,
+            "body_paragraph",
+            "1. Introduction. Clean hydrogen generation via water electrolysis relies on robust oxygen evolution catalysts.",
+            185.0,
+            3,
+        );
+        p1_r1.rect = Rect::new(275.0, 185.0, 553.0, 345.0);
+
+        let mut p1_r2 = blk(
+            "p1_r2",
+            1,
+            "body_paragraph",
+            "Recent efforts have focused on transition-metal oxides with tunable electronic structures and high surface activity.",
+            355.0,
+            4,
+        );
+        p1_r2.rect = Rect::new(304.0, 355.0, 553.0, 680.0);
+
+        let mut p1_l2 = blk(
+            "p1_l2",
+            1,
+            "body_paragraph",
+            "Left-column continuation below the shaded abstract box discussing experimental procedures and characterizations.",
+            412.0,
+            5,
+        );
+        p1_l2.rect = Rect::new(42.0, 412.0, 285.0, 700.0);
+
+        let mut p2_l = blk(
+            "p2_l",
+            2,
+            "body_paragraph",
+            "Page two left column body paragraph establishing canonical left column margin bounds.",
+            70.0,
+            6,
+        );
+        p2_l.rect = Rect::new(42.0, 70.0, 285.0, 420.0);
+
+        let mut p2_r = blk(
+            "p2_r",
+            2,
+            "body_paragraph",
+            "Page two right column body paragraph establishing canonical right column margin bounds.",
+            70.0,
+            7,
+        );
+        p2_r.rect = Rect::new(304.0, 70.0, 553.0, 420.0);
+
+        let bundle = LoadedBundle {
+            doc_id: "adv_mater_p1".into(),
+            page_sizes: [(1, (595.0, 842.0)), (2, (595.0, 842.0))]
+                .into_iter()
+                .collect(),
+            blocks: vec![p1_title, p1_abs, p1_r1, p1_r2, p1_l2, p2_l, p2_r],
+            floats: vec![],
+            warnings: vec![],
+        };
+        let layout = build_layout(&bundle);
+        assert_eq!(layout.column_counts[&1], 2);
+
+        let abs_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"p1_abs".to_string()))
+            .expect("abstract frame");
+        let r1_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"p1_r1".to_string()))
+            .expect("right-column frame");
+        let l2_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"p1_l2".to_string()))
+            .expect("left-below frame");
+
+        // Horizontal gutter invariant: shaded abstract box stays left of gutter,
+        // right-column body stays right of gutter, >= 4pt safety gap, ZERO horizontal overlap.
+        assert!(
+            abs_frame.rect.x1 <= 292.5,
+            "abstract box must not bleed rightward into right column: {:?}",
+            abs_frame.rect
+        );
+        assert!(
+            r1_frame.rect.x0 >= 296.5,
+            "right-column body must not bleed leftward into abstract box: {:?}",
+            r1_frame.rect
+        );
+        assert!(
+            abs_frame.rect.x1 + 4.0 <= r1_frame.rect.x0,
+            "expected >=4pt gutter between abstract {:?} and right col {:?}",
+            abs_frame.rect,
+            r1_frame.rect
+        );
+        assert_eq!(
+            r1_frame.column, 1,
+            "clamped right-column frame must be tagged as column 1"
+        );
+
+        // Vertical non-overflow invariant: abstract box never bleeds into left block below.
+        assert!(
+            abs_frame.rect.y1 <= l2_frame.rect.y0 - 2.5,
+            "abstract box {:?} must not vertically overlap block below {:?}",
+            abs_frame.rect,
+            l2_frame.rect
+        );
+
+        // Synced block rects must also obey the gutter so compose.rs never erases across columns.
+        let abs_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.block_id == "p1_abs")
+            .unwrap();
+        let r1_block = layout
+            .blocks
+            .iter()
+            .find(|b| b.block_id == "p1_r1")
+            .unwrap();
+        assert!(
+            abs_block.rect.x1 + 4.0 <= r1_block.rect.x0,
+            "synced block rects must preserve gutter: abs={:?}, r1={:?}",
+            abs_block.rect,
+            r1_block.rect
+        );
+    }
+
+    #[test]
+    fn page1_asymmetric_sidebar_abstract_box_enforces_horizontal_gutter() {
+        let mut sidebar_abs = blk(
+            "p1_callout",
+            1,
+            "callout_box",
+            "Graphical abstract and highlights box on left sidebar.",
+            180.0,
+            1,
+        );
+        sidebar_abs.rect = Rect::new(42.0, 180.0, 230.0, 400.0);
+
+        let mut wide_right = blk(
+            "p1_right",
+            1,
+            "body_paragraph",
+            "Main introduction paragraph sitting beside an asymmetric left abstract sidebar.",
+            185.0,
+            2,
+        );
+        wide_right.rect = Rect::new(222.0, 185.0, 553.0, 450.0);
+
+        let bundle = LoadedBundle {
+            doc_id: "asymmetric_p1".into(),
+            page_sizes: [(1, (595.0, 842.0))].into_iter().collect(),
+            blocks: vec![sidebar_abs, wide_right],
+            floats: vec![],
+            warnings: vec![],
+        };
+        let layout = build_layout(&bundle);
+        let abs_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"p1_callout".to_string()))
+            .unwrap();
+        let right_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"p1_right".to_string()))
+            .unwrap();
+        assert!(
+            abs_frame.rect.x1 + 3.9 <= right_frame.rect.x0,
+            "asymmetric sidebar {:?} and right body {:?} must maintain >=4pt gutter",
+            abs_frame.rect,
+            right_frame.rect
         );
     }
 }

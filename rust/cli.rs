@@ -24,7 +24,7 @@ use std::time::Duration;
 #[command(
     name = "paperforge-trans",
     version,
-    about = "Layout-preserving academic PDF translation built on PaperForge-ocr."
+    about = "Layout-preserving academic PDF translation built on PaperForge-ocr (paperforge-ocr-rs)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -39,9 +39,9 @@ enum Commands {
     Render(RenderArgs),
     /// Inspect bundle layout skeleton inference.
     Inspect(InspectArgs),
-    /// Check runtime prerequisites.
+    /// Check runtime prerequisites (paperforge-ocr-rs, libpdfium, CJK fonts).
     Doctor(DoctorArgs),
-    /// Configure the translation provider (OCR belongs to PaperForge-ocr).
+    /// Configure the translation provider (OCR belongs to paperforge-ocr-rs).
     Setup(SetupArgs),
 }
 
@@ -52,10 +52,10 @@ struct TranslateArgs {
     /// Existing PaperForge-ocr bundle; when omitted, OCR writes to <output>/ocr_bundle.
     #[arg(long, short = 'b')]
     bundle: Option<PathBuf>,
-    /// Pass-through PaperForge-ocr provider name (default: OCR library decides).
+    /// Pass-through paperforge-ocr-rs provider name (default: OCR engine decides).
     #[arg(long)]
     ocr_provider: Option<String>,
-    /// OCR provider configuration as a JSON object (pass-through to PaperForge-ocr).
+    /// OCR provider configuration as a JSON object (pass-through to paperforge-ocr-rs).
     #[arg(long)]
     ocr_config: Option<String>,
     /// Path to a JSON file containing OCR provider configuration (avoids secrets in argv).
@@ -534,7 +534,7 @@ fn setup_wizard(config_file: Option<&Path>, skip_test: bool) -> i32 {
         Ok(saved) => {
             println!("\n[OK] 配置已保存：{}", saved.display());
             println!("下一步：");
-            println!("  paperforge-ocr doctor          # 或 ocr/paperforge-ocr doctor，检查 OCR 运行时与提供方状态");
+            println!("  paperforge-ocr-rs doctor       # 检查 OCR 运行时与提供方状态");
             println!("  paperforge-trans doctor");
             println!("  paperforge-trans translate paper.pdf --output out");
             0
@@ -611,7 +611,7 @@ fn setup_non_interactive(args: &SetupArgs) -> i32 {
                     "Translation test: {}",
                     if tested { "passed" } else { "skipped" }
                 );
-                println!("OCR: managed by PaperForge-ocr (pass --ocr-provider/--ocr-config-file; check `paperforge-ocr doctor` or `ocr/paperforge-ocr doctor`)");
+                println!("OCR: managed by paperforge-ocr-rs (pass --ocr-provider/--ocr-config-file; check `paperforge-ocr-rs doctor`)");
                 println!("Next: paperforge-trans doctor --json");
                 println!("      paperforge-trans translate paper.pdf --output out --events");
             }
@@ -1101,12 +1101,12 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
     }
     if ocr_probe.is_none() {
         warnings.push(
-            "PaperForge-ocr runtime not found; use a complete release archive or install paperforge-ocr (bundled copy lives under `ocr/paperforge-ocr`)."
+            "PaperForge-ocr runtime not found; install paperforge-ocr-rs (beside paperforge-trans or on PATH) or set PAPERFORGE_OCR_BIN."
                 .to_string(),
         );
     } else if let Some(error) = provider_status_error.as_deref() {
         warnings.push(format!(
-            "PaperForge-ocr provider status check failed ({error}); inspect `ocr/paperforge-ocr doctor` or `paperforge-ocr doctor`."
+            "PaperForge-ocr provider status check failed ({error}); inspect `paperforge-ocr-rs doctor`."
         ));
     } else if let Some(items) = ocr_status.as_array() {
         let any_ready = items
@@ -1114,7 +1114,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
             .any(|item| item.get("ready").and_then(Value::as_bool) == Some(true));
         if !any_ready {
             warnings.push(
-                "No OCR provider reports ready=true; configure OCR provider credentials and verify via `ocr/paperforge-ocr doctor` or `paperforge-ocr doctor`."
+                "No OCR provider reports ready=true; configure OCR provider credentials and verify via `paperforge-ocr-rs doctor`."
                     .to_string(),
             );
         }
@@ -1127,7 +1127,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<i32, String> {
     }
     if !preview_engine {
         warnings.push(
-            "PDF preview engine (Pdfium) not found; install pypdfium2/pdfium, place the library beside the executable, set PAPERFORGE_TRANS_PDFIUM, or pass --no-preview."
+            "PDF preview engine (libpdfium) not found; place libpdfium beside the executable, install system libpdfium, set PAPERFORGE_TRANS_PDFIUM / PAPERFORGE_PDFIUM_PATH, or pass --no-preview."
                 .to_string(),
         );
     }

@@ -9,7 +9,6 @@ permissions:
   contents: read
 
 env:
-  OCR_REF: v0.1.6
   SDK_REF: v0.3.1
 
 jobs:
@@ -43,11 +42,6 @@ jobs:
           repository: LLLin000/PaperForge-sdk
           ref: ${{ env.SDK_REF }}
           path: PaperForge-sdk
-      - uses: actions/checkout@v4
-        with:
-          repository: LLLin000/PaperForge-ocr
-          ref: ${{ env.OCR_REF }}
-          path: PaperForge-trans/vendor/PaperForge-ocr
       - name: Verify release tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
@@ -62,12 +56,29 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
-      - run: python -m pip install --upgrade pyinstaller setuptools
-      - run: python -m pip install -e vendor/PaperForge-ocr && python -m pip install -e .
+      - name: Extract libpdfium binary (build-time only; zero Python bundled)
+        shell: bash
+        run: |
+          python -m pip install --no-deps pypdfium2_raw
+          python - <<'PY'
+          import os, pathlib, shutil, pypdfium2_raw
+          names = {"pdfium.dll", "libpdfium.so", "pdfium.so", "libpdfium.dylib", "pdfium.dylib"}
+          src = next(
+              f for f in pathlib.Path(pypdfium2_raw.__file__).parent.rglob("*")
+              if f.is_file() and f.name.lower() in names
+          )
+          out_dir = pathlib.Path("build/pdfium")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          dst = out_dir / src.name
+          shutil.copy2(src, dst)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"PAPERFORGE_PDFIUM_PATH={dst.resolve()}\n")
+          print(f"Prepared {dst.resolve()}")
+          PY
       - run: python scripts/fetch_fonts.py --outdir build/fonts
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: cargo run --manifest-path packager/Cargo.toml --release --locked -- --ocr-src vendor/PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
+      - run: cargo run --manifest-path packager/Cargo.toml --release --locked -- --fonts-dir build/fonts --pdfium build/pdfium --outdir dist-desktop
       - name: Verify extracted archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -77,27 +88,37 @@ jobs:
           zip_file="$(ls dist-desktop/*.zip | head -n1)"
           unzip -q "$zip_file" -d "$tmp"
           app_dir="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-          "$app_dir/paperforge-trans" --version
-          doctor_json="$("$app_dir/paperforge-trans" doctor --json)"
+          test ! -e "$app_dir/ocr"
+          env -u PAPERFORGE_PDFIUM_PATH -u PAPERFORGE_TRANS_PDFIUM "$app_dir/paperforge-trans" --version
+          doctor_json="$(env -u PAPERFORGE_PDFIUM_PATH -u PAPERFORGE_TRANS_PDFIUM "$app_dir/paperforge-trans" doctor --json || true)"
           echo "$doctor_json"
-          python -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True, d' "$doctor_json"
+          python -c 'import json, sys; d = json.loads(sys.argv[1]); c = d["checks"]; assert c["preview_engine"] is True, d; assert c["font_zh"], d; assert c["rust_core"], d' "$doctor_json"
       - name: Verify extracted archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("pft-verify-" + [System.Guid]::NewGuid().ToString("N"))
+          $prevPdfium = $env:PAPERFORGE_PDFIUM_PATH
+          $prevTransPdfium = $env:PAPERFORGE_TRANS_PDFIUM
           try {
+            $env:PAPERFORGE_PDFIUM_PATH = $null
+            $env:PAPERFORGE_TRANS_PDFIUM = $null
             $zipFile = Get-ChildItem "dist-desktop/*.zip" | Select-Object -First 1 -ExpandProperty FullName
             Expand-Archive -Path $zipFile -DestinationPath $tmp -Force
             $appDir = Get-ChildItem $tmp -Directory | Select-Object -First 1 -ExpandProperty FullName
+            if (Test-Path (Join-Path $appDir "ocr")) {
+              throw "Legacy ocr/ directory must not exist in release archive"
+            }
             & (Join-Path $appDir "paperforge-trans.exe") --version
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $doctorJson = & (Join-Path $appDir "paperforge-trans.exe") doctor --json | Out-String
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -notin @(0, 1)) { exit $LASTEXITCODE }
             Write-Host $doctorJson
-            python -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True, d' $doctorJson
+            python -c 'import json, sys; d = json.loads(sys.argv[1]); c = d["checks"]; assert c["preview_engine"] is True, d; assert c["font_zh"], d; assert c["rust_core"], d' $doctorJson
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
+            $env:PAPERFORGE_PDFIUM_PATH = $prevPdfium
+            $env:PAPERFORGE_TRANS_PDFIUM = $prevTransPdfium
             Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
           }
       - uses: actions/upload-artifact@v4
