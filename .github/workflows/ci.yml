@@ -35,7 +35,7 @@ jobs:
       - name: Extract libpdfium for preview tests (build-time only)
         shell: bash
         run: |
-          python -m pip install --no-deps pypdfium2_raw
+          python -m pip install --no-deps pypdfium2
           python - <<'PY'
           import os, pathlib, shutil, pypdfium2_raw
           names = {"pdfium.dll", "libpdfium.so", "pdfium.so", "libpdfium.dylib", "pdfium.dylib"}
