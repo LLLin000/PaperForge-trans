@@ -1909,13 +1909,18 @@ fn merge_flow_frames(
                 if opage != frame.page {
                     continue;
                 }
-                if orect.horizontal_overlap(&candidate) <= 1.0 {
+                if orect.horizontal_overlap(&candidate) <= 1.0
+                    || orect.vertical_overlap(&candidate) <= 1.0
+                {
                     continue;
                 }
-                if orect.y0 >= prev.rect.y0 - 1.0
-                    && orect.y1 <= frame.rect.y1 + 1.0
-                    && orect.vertical_overlap(&candidate) > 1.0
-                {
+                let between_frames =
+                    orect.y0 >= prev.rect.y0 - 1.0 && orect.y1 <= frame.rect.y1 + 1.0;
+                let already_hit_prev = orect.horizontal_overlap(&prev.rect) > 1.0
+                    && orect.vertical_overlap(&prev.rect) > 1.0;
+                let already_hit_curr = orect.horizontal_overlap(&frame.rect) > 1.0
+                    && orect.vertical_overlap(&frame.rect) > 1.0;
+                if between_frames || (!already_hit_prev && !already_hit_curr) {
                     blocked = true;
                     break 'outer;
                 }
@@ -2193,6 +2198,7 @@ fn run_stream(
     base_frames: &[Frame],
     layout: &LayoutSkeleton,
     anchor_stream: bool,
+    initial_placed: &[(u32, Rect)],
 ) -> StreamOutput {
     let mut st = Stream {
         pool: base_frames.to_vec(),
@@ -2345,7 +2351,7 @@ fn run_stream(
 
     let mut stop = false;
     let mut prev_placed_frame: Option<usize> = None;
-    let mut placed_non_table_boxes: Vec<(u32, Rect)> = Vec::new();
+    let mut placed_non_table_boxes: Vec<(u32, Rect)> = initial_placed.to_vec();
     'units: for unit_idx in 0..stream_units.len() {
         let unit = stream_units[unit_idx];
         let target_frame = unit_target_frames[unit_idx];
@@ -3202,8 +3208,21 @@ fn typeset_units_inner(
     ctx.measurer.cache = std::mem::take(&mut measurer.cache);
     ctx.measurer.glyph_cache = std::mem::take(&mut measurer.glyph_cache);
 
-    let anchor = run_stream(&mut ctx, &anchor_units, &anchor_frames, layout, true);
-    let flow = run_stream(&mut ctx, &flow_units, &flow_frames, layout, false);
+    let anchor = run_stream(&mut ctx, &anchor_units, &anchor_frames, layout, true, &[]);
+    let anchor_boxes: Vec<(u32, Rect)> = anchor
+        .lines
+        .iter()
+        .filter(|l| l.style != "table_cell" && l.style != "table_header")
+        .map(|l| (l.page, l.rect))
+        .collect();
+    let flow = run_stream(
+        &mut ctx,
+        &flow_units,
+        &flow_frames,
+        layout,
+        false,
+        &anchor_boxes,
+    );
 
     let shrunken_units = ctx.shrunken.len();
     let min_font_ratio = if anchor.lines.is_empty() && flow.lines.is_empty() {
@@ -3887,5 +3906,183 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.text.contains("参考文献") && l.page == 1));
+    }
+
+    #[test]
+    fn page1_advanced_materials_typeset_lines_never_bleed_into_shaded_abstract_box() {
+        let typo = dummy_typography();
+        let bundle = crate::bundle::LoadedBundle {
+            doc_id: "adv_mater_e2e".into(),
+            page_sizes: [(1, (595.0, 842.0)), (2, (595.0, 842.0))]
+                .into_iter()
+                .collect(),
+            blocks: vec![
+                Block {
+                    block_id: "p1_title".into(),
+                    page: 1,
+                    role: "paper_title".into(),
+                    zone: "FRONTMATTER".into(),
+                    text: "Single-Atom Catalysts for Energy Conversion".into(),
+                    rect: Rect::new(42.0, 55.0, 553.0, 100.0),
+                    reading_order: 1,
+                    font_size: 18.0,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "p1_authors".into(),
+                    page: 1,
+                    role: "body_paragraph".into(),
+                    zone: "body".into(),
+                    text: "Wei Zhang,1,2 Li Chen,1* Kenji Tanaka,2 and David Smith3".into(),
+                    rect: Rect::new(42.0, 108.0, 553.0, 132.0),
+                    reading_order: 2,
+                    font_size: 10.5,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "p1_abs".into(),
+                    page: 1,
+                    role: "abstract_body".into(),
+                    zone: "body".into(),
+                    text:
+                        "Herein, we report a scalable synthesis of atomically dispersed catalysts."
+                            .into(),
+                    rect: Rect::new(42.0, 170.0, 310.0, 390.0),
+                    reading_order: 3,
+                    font_size: 9.5,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "p1_r1".into(),
+                    page: 1,
+                    role: "body_paragraph".into(),
+                    zone: "body".into(),
+                    text: "Clean energy conversion requires efficient and stable electrocatalysts."
+                        .into(),
+                    rect: Rect::new(272.0, 178.0, 553.0, 350.0),
+                    reading_order: 4,
+                    font_size: 10.0,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "p1_r2".into(),
+                    page: 1,
+                    role: "body_paragraph".into(),
+                    zone: "body".into(),
+                    text:
+                        "Conventional noble-metal catalysts suffer from scarcity and degradation."
+                            .into(),
+                    rect: Rect::new(304.0, 360.0, 553.0, 620.0),
+                    reading_order: 5,
+                    font_size: 10.0,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "p2_l".into(),
+                    page: 2,
+                    role: "body_paragraph".into(),
+                    zone: "body".into(),
+                    text: "Page two left column establishing two-column template geometry.".into(),
+                    rect: Rect::new(42.0, 70.0, 285.0, 320.0),
+                    reading_order: 6,
+                    font_size: 10.0,
+                    ..Default::default()
+                },
+                Block {
+                    block_id: "p2_r".into(),
+                    page: 2,
+                    role: "body_paragraph".into(),
+                    zone: "body".into(),
+                    text: "Page two right column establishing two-column template geometry.".into(),
+                    rect: Rect::new(304.0, 70.0, 553.0, 320.0),
+                    reading_order: 7,
+                    font_size: 10.0,
+                    ..Default::default()
+                },
+            ],
+            floats: vec![],
+            warnings: vec![],
+        };
+
+        let layout = crate::layout::build_layout(&bundle);
+        let mut units = crate::units::build_units(&layout);
+        // Author roster must be excluded from translation units.
+        assert!(units
+            .iter()
+            .all(|u| !u.block_ids.iter().any(|id| id == "p1_authors")));
+
+        for u in &mut units {
+            u.target_text = if u.block_ids.iter().any(|id| id == "p1_title") {
+                "用于能量转换的单原子催化剂".into()
+            } else if u.block_ids.iter().any(|id| id == "p1_abs") {
+                "本文报道了一种可扩展的原子分散催化剂合成方法，在苛刻电化学条件下表现出优异的活性与长期稳定性，为下一代清洁能源器件提供了新思路。".into()
+            } else {
+                "清洁能源转换亟需高效且稳定的电催化剂，传统贵金属催化剂受限于储量稀缺与长期循环衰减，因此开发原子级分散过渡金属体系具有重要意义。".into()
+            };
+        }
+
+        let res = fit_typeset(&units, &layout, &typo, true).unwrap();
+        let abs_unit_id = units
+            .iter()
+            .find(|u| u.block_ids.iter().any(|id| id == "p1_abs"))
+            .unwrap()
+            .unit_id
+            .clone();
+        let r1_unit_id = units
+            .iter()
+            .find(|u| u.block_ids.iter().any(|id| id == "p1_r1"))
+            .unwrap()
+            .unit_id
+            .clone();
+
+        let abs_lines: Vec<&PlacedLine> = res
+            .lines
+            .iter()
+            .filter(|l| l.page == 1 && l.unit_id == abs_unit_id)
+            .collect();
+        let right_lines: Vec<&PlacedLine> = res
+            .lines
+            .iter()
+            .filter(|l| l.page == 1 && l.unit_id == r1_unit_id)
+            .collect();
+        assert!(!abs_lines.is_empty(), "abstract box must render lines");
+        assert!(!right_lines.is_empty(), "right column must render lines");
+
+        let abs_frame = layout
+            .frames
+            .iter()
+            .find(|f| f.block_ids.contains(&"p1_abs".to_string()))
+            .unwrap();
+        let abs_max_x1 = abs_lines
+            .iter()
+            .map(|l| l.rect.x1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let right_min_x0 = right_lines
+            .iter()
+            .map(|l| l.rect.x0)
+            .fold(f64::INFINITY, f64::min);
+
+        assert!(
+            abs_max_x1 + 3.0 <= right_min_x0,
+            "abstract lines (max x1={abs_max_x1}) bled into right-column lines (min x0={right_min_x0})"
+        );
+        for al in &abs_lines {
+            assert!(
+                al.rect.y1 <= abs_frame.rect.y1 + 0.5,
+                "abstract line {:?} vertically overflowed frame {:?}",
+                al.rect,
+                abs_frame.rect
+            );
+            for rl in &right_lines {
+                let ov_x = al.rect.horizontal_overlap(&rl.rect);
+                let ov_y = al.rect.vertical_overlap(&rl.rect);
+                assert!(
+                    ov_x <= 0.0 || ov_y <= 0.0,
+                    "2D line collision between abstract {:?} and right column {:?}",
+                    al.rect,
+                    rl.rect
+                );
+            }
+        }
     }
 }

@@ -106,6 +106,14 @@ pub struct OcrProgram {
     pub prefix_args: Vec<String>,
 }
 
+fn ocr_rs_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "paperforge-ocr-rs.exe"
+    } else {
+        "paperforge-ocr-rs"
+    }
+}
+
 fn ocr_binary_name() -> &'static str {
     if cfg!(windows) {
         "paperforge-ocr.exe"
@@ -128,8 +136,9 @@ fn explicit_ocr_bin() -> Option<PathBuf> {
 /// as the sole candidate so misconfigured overrides fail fast instead of
 /// silently falling through to another installation.
 ///
-/// Otherwise the release archive places the frozen OCR CLI under `ocr/` beside
-/// the Rust binary; development installs use PATH or `python -m paperforge_ocr.cli`.
+/// Otherwise discovery prefers the native Rust `paperforge-ocr-rs` binary
+/// (beside the current executable first, then on `PATH`), falling back to
+/// `paperforge-ocr` (beside the current executable, then on `PATH`).
 pub fn ocr_program_candidates() -> Vec<OcrProgram> {
     if let Some(binary) = explicit_ocr_bin() {
         return vec![OcrProgram {
@@ -139,50 +148,29 @@ pub fn ocr_program_candidates() -> Vec<OcrProgram> {
     }
 
     let mut programs: Vec<OcrProgram> = Vec::new();
-    let mut push = |program: PathBuf, prefix_args: Vec<String>| {
-        if !program.as_os_str().is_empty()
-            && !programs
-                .iter()
-                .any(|item| item.program == program && item.prefix_args == prefix_args)
-        {
+    let mut push = |program: PathBuf| {
+        if !program.as_os_str().is_empty() && !programs.iter().any(|item| item.program == program) {
             programs.push(OcrProgram {
                 program,
-                prefix_args,
+                prefix_args: Vec::new(),
             });
         }
     };
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(directory) = exe.parent() {
-            let binary_name = ocr_binary_name();
-            for candidate in [
-                directory.join(binary_name),
-                directory.join("ocr").join(binary_name),
-            ] {
-                if candidate.is_file() {
-                    push(candidate, Vec::new());
-                }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+
+    for binary_name in [ocr_rs_binary_name(), ocr_binary_name()] {
+        if let Some(ref directory) = exe_dir {
+            let sibling = directory.join(binary_name);
+            if sibling.is_file() {
+                push(sibling);
             }
         }
+        push(PathBuf::from(binary_name));
     }
-    push(PathBuf::from(ocr_binary_name()), Vec::new());
-    if let Ok(python) = std::env::var("PAPERFORGE_TRANS_PYTHON") {
-        let trimmed = python.trim();
-        if !trimmed.is_empty() {
-            push(
-                PathBuf::from(trimmed),
-                vec!["-m".into(), "paperforge_ocr.cli".into()],
-            );
-        }
-    }
-    push(
-        PathBuf::from("python"),
-        vec!["-m".into(), "paperforge_ocr.cli".into()],
-    );
-    push(
-        PathBuf::from("python3"),
-        vec!["-m".into(), "paperforge_ocr.cli".into()],
-    );
+
     programs
 }
 
@@ -234,12 +222,12 @@ fn resolve_ocr_program() -> Result<OcrProgram, String> {
     }
     if last_reason.is_empty() {
         Err(
-            "PaperForge-ocr CLI not available (install the CLI or set PAPERFORGE_OCR_BIN)"
+            "PaperForge-ocr CLI not available (install paperforge-ocr-rs or set PAPERFORGE_OCR_BIN)"
                 .to_string(),
         )
     } else {
         Err(format!(
-            "PaperForge-ocr CLI not available (install the CLI or set PAPERFORGE_OCR_BIN): {last_reason}"
+            "PaperForge-ocr CLI not available (install paperforge-ocr-rs or set PAPERFORGE_OCR_BIN): {last_reason}"
         ))
     }
 }
@@ -946,4 +934,40 @@ pub fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
         return Err(CANCELLED.to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ocr_candidates_prefer_native_rs_with_zero_python_fallback() {
+        let prev = std::env::var_os("PAPERFORGE_OCR_BIN");
+        std::env::remove_var("PAPERFORGE_OCR_BIN");
+        let candidates = ocr_program_candidates();
+        if let Some(value) = prev {
+            std::env::set_var("PAPERFORGE_OCR_BIN", value);
+        }
+
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|item| item.program.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.contains("python")),
+            "unexpected python fallback in OCR candidates: {names:?}"
+        );
+        let rs_idx = names
+            .iter()
+            .position(|name| name.ends_with(ocr_rs_binary_name()))
+            .expect("paperforge-ocr-rs candidate missing");
+        let legacy_idx = names
+            .iter()
+            .position(|name| name.ends_with(ocr_binary_name()))
+            .expect("paperforge-ocr fallback candidate missing");
+        assert!(
+            rs_idx < legacy_idx,
+            "paperforge-ocr-rs must precede paperforge-ocr: {names:?}"
+        );
+    }
 }

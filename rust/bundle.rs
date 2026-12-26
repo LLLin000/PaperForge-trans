@@ -207,7 +207,1048 @@ fn sanitize_text(text: &str) -> String {
     re_ctrl().replace_all(&out, "").into_owned()
 }
 
+fn re_latex_sup() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\$\s*\^\s*\{[^$}]*\}\s*\$|\$\s*\^\s*[^\s$]+\s*\$|\^\s*\{[^}]*\}")
+            .unwrap()
+    });
+    &RE
+}
+
+fn re_orcid_marker() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\(\s*(?:orcid\s*[:：]?\s*)?0000-000[1-9]-\d{4}-\d{3}[\dX]\s*\)|\borcid\s*[:：]?\s*(?:https?://orcid\.org/)?0000-000[1-9]-\d{4}-\d{3}[\dX]\b|\b0000-000[1-9]-\d{4}-\d{3}[\dX]\b|\(\s*orcid\s*\)",
+        )
+        .unwrap()
+    });
+    &RE
+}
+
+fn re_orcid_badge() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b(?:iD|ORCID)\b").unwrap());
+    &RE
+}
+
+fn re_unicode_sup() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[\u{00B9}\u{00B2}\u{00B3}\u{2070}\u{2074}-\u{2079}\u{1D43}-\u{1D5B}\u{2071}\u{207F}\u{02D2}]+").unwrap()
+    });
+    &RE
+}
+
+fn re_non_author_prefix() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^\s*(?:abstract|summary|introduction|background|purpose|objectives?|aims?|methods?|materials\s+and\s+methods|patients\s+and\s+methods|results?|findings?|conclusions?|discussion|interpretation|significance|keywords?|key\s+words|index\s+terms|highlights?|graphical\s+abstract|table\s+\d|fig(?:ure)?\.?\s+\d|received\b|accepted\b|published\b|revised\b|copyright\b|©|doi\s*[:：]|https?://|correspondence\b|funding\b|acknowledg)",
+        )
+        .unwrap()
+    });
+    &RE
+}
+
+fn re_trial_or_model_code() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // Hyphenated alphanumeric codes (KEYNOTE-024, COVID-19, ACTT-1, ResNet-50, GPT-4)
+        // or ALL-CAPS/CamelCase+2+ digits (IMpower150, CheckMate067) are NEVER personal names.
+        regex::Regex::new(r"\b[A-Za-z][A-Za-z0-9]*-\d+[A-Za-z0-9]*\b|\b[A-Z]{2,}[a-z]*\d{2,}\b|\b[A-Za-z]+[A-Z][a-z]+\d{2,}\b").unwrap()
+    });
+    &RE
+}
+
+fn re_sentence_period() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // A period immediately following 2+ lowercase letters (e.g. "demonstrated.", "models.").
+        // Single-letter initials ("J. Doe", "A. B. Smith") and short abbreviations ("Jr.", "Sr.",
+        // "St.", "Dr.", "M.D.", "Ph.D.") are checked separately so initials are never rejected.
+        regex::Regex::new(r"([A-Za-z]{2,})\.(?:\s|$)").unwrap()
+    });
+    &RE
+}
+
+fn re_affil_digits() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // Affiliation indices after a comma or space (e.g. `Zhang,1,2`, `Chen,1*`, `Tanaka,2`, `Smith 2`).
+        // Restricted to 1-2 digit indices (1..=39) so 4-digit years like `2025` are not matched.
+        regex::Regex::new(
+            r"(?:,\s*|\s+)(?:[1-3]?\d)(?:\s*[,，\-–]\s*[1-3]?\d)*(?:\s*[*†‡§¶‖#∗✉⊥∥]+)?(?:\s|$|[,;•·])",
+        )
+        .unwrap()
+    });
+    &RE
+}
+
+fn re_trailing_affil_attached() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // Directly attached digits/symbols after a surname (`Smith3`, `Chen1*`, `Zhang*,1,2`, `Tanaka1,†`).
+        regex::Regex::new(
+            r"([A-Za-z\u{00C0}-\u{024F}\u{1E00}-\u{1EFF}])(?:[*†‡§¶‖#∗✉⊥∥]+(?:[,，]?\s*[1-3]?\d)*|[1-3]?\d(?:\s*[,，]\s*[1-3]?\d)*(?:\s*[*†‡§¶‖#∗✉⊥∥]+)?)(?:\s|$|[,;•·])",
+        )
+        .unwrap()
+    });
+    &RE
+}
+
+fn re_degree_suffix() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:,\s*|\s+)\b(?:jr\.?|sr\.?|ii|iii|iv|m\.?d\.?|ph\.?d\.?|mph|ms|msc|do|mbbs|dds|pharmd|facs|frcp)\b",
+        )
+        .unwrap()
+    });
+    &RE
+}
+
+fn re_author_and_sep() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[\s,\x1f]+)(?:and|&)\s+").unwrap());
+    &RE
+}
+
+fn re_joined_initials() -> &'static regex::Regex {
+    static RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"([A-Z]\.)([A-Z\u{00C0}-\u{024F}])").unwrap());
+    &RE
+}
+
+fn is_nobiliary_particle(word: &str) -> bool {
+    matches!(
+        word,
+        "van"
+            | "von"
+            | "de"
+            | "del"
+            | "della"
+            | "da"
+            | "di"
+            | "du"
+            | "la"
+            | "le"
+            | "der"
+            | "den"
+            | "ter"
+            | "ten"
+            | "ben"
+            | "bin"
+            | "ibn"
+            | "al"
+            | "el"
+            | "zu"
+            | "zum"
+            | "zur"
+            | "dos"
+            | "das"
+            | "do"
+    )
+}
+
+fn is_non_author_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        // Determiners, pronouns, conjunctions, prepositions
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "our"
+            | "we"
+            | "they"
+            | "their"
+            | "its"
+            | "it"
+            | "here"
+            | "which"
+            | "who"
+            | "whose"
+            | "where"
+            | "when"
+            | "while"
+            | "although"
+            | "however"
+            | "because"
+            | "therefore"
+            | "thus"
+            | "moreover"
+            | "furthermore"
+            | "for"
+            | "of"
+            | "in"
+            | "on"
+            | "to"
+            | "with"
+            | "from"
+            | "by"
+            | "at"
+            | "into"
+            | "through"
+            | "across"
+            | "between"
+            | "among"
+            | "under"
+            | "over"
+            | "via"
+            | "using"
+            | "based"
+            | "toward"
+            | "towards"
+            | "during"
+            | "after"
+            | "before"
+            | "without"
+            | "within"
+            | "against"
+            | "about"
+            | "as"
+            | "all"
+            | "you"
+            // Common verbs / auxiliaries
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "will"
+            | "would"
+            | "might"
+            | "must"
+            | "shall"
+            | "should"
+            | "show"
+            | "shows"
+            | "showed"
+            | "shown"
+            | "demonstrate"
+            | "demonstrates"
+            | "demonstrated"
+            | "present"
+            | "presents"
+            | "presented"
+            | "propose"
+            | "proposes"
+            | "proposed"
+            | "report"
+            | "reports"
+            | "reported"
+            | "reveal"
+            | "reveals"
+            | "revealed"
+            | "suggest"
+            | "suggests"
+            | "suggested"
+            | "indicate"
+            | "indicates"
+            | "indicated"
+            | "provide"
+            | "provides"
+            | "provided"
+            | "enable"
+            | "enables"
+            | "enabled"
+            | "achieve"
+            | "achieves"
+            | "achieved"
+            | "improve"
+            | "improves"
+            | "improved"
+            | "develop"
+            | "develops"
+            | "developed"
+            | "investigate"
+            | "investigates"
+            | "investigated"
+            | "analyze"
+            | "analyzes"
+            | "analyzed"
+            | "evaluate"
+            | "evaluates"
+            | "evaluated"
+            | "compare"
+            | "compares"
+            | "compared"
+            | "predict"
+            | "predicts"
+            | "predicted"
+            | "identify"
+            | "identifies"
+            | "identified"
+            | "require"
+            | "requires"
+            | "required"
+            | "remain"
+            | "remains"
+            | "remained"
+            | "affect"
+            | "affects"
+            | "affected"
+            | "include"
+            | "includes"
+            | "included"
+            | "contain"
+            | "contains"
+            | "contained"
+            | "observe"
+            | "observes"
+            | "observed"
+            | "find"
+            | "finds"
+            | "found"
+            | "use"
+            | "uses"
+            | "used"
+            | "make"
+            | "makes"
+            | "made"
+            | "exhibit"
+            | "exhibits"
+            | "exhibited"
+            | "yield"
+            | "yields"
+            | "yielded"
+            | "enhance"
+            | "enhances"
+            | "enhanced"
+            | "reduce"
+            | "reduces"
+            | "reduced"
+            | "increase"
+            | "increases"
+            | "increased"
+            | "cause"
+            | "causes"
+            | "caused"
+            | "result"
+            | "results"
+            | "resulted"
+            | "need"
+            | "needs"
+            | "needed"
+            | "recommend"
+            | "recommends"
+            | "recommended"
+            | "studied"
+            | "tested"
+            | "measured"
+            | "designed"
+            | "trained"
+            | "generated"
+            | "performed"
+            | "conducted"
+            | "assessed"
+            | "validated"
+            | "confirmed"
+            | "associated"
+            | "related"
+            // Common academic / title / institution / clinical-trial nouns & adjectives
+            | "abstract"
+            | "introduction"
+            | "background"
+            | "methods"
+            | "discussion"
+            | "conclusion"
+            | "conclusions"
+            | "keywords"
+            | "learning"
+            | "deep"
+            | "neural"
+            | "network"
+            | "networks"
+            | "model"
+            | "models"
+            | "modeling"
+            | "quantum"
+            | "computing"
+            | "machine"
+            | "artificial"
+            | "intelligence"
+            | "materials"
+            | "material"
+            | "discovery"
+            | "synthesis"
+            | "characterization"
+            | "application"
+            | "applications"
+            | "analysis"
+            | "imaging"
+            | "segmentation"
+            | "classification"
+            | "detection"
+            | "prediction"
+            | "recognition"
+            | "generation"
+            | "optimization"
+            | "design"
+            | "method"
+            | "approach"
+            | "approaches"
+            | "framework"
+            | "system"
+            | "systems"
+            | "algorithm"
+            | "algorithms"
+            | "architecture"
+            | "architectures"
+            | "transformer"
+            | "transformers"
+            | "attention"
+            | "mechanism"
+            | "mechanisms"
+            | "survey"
+            | "review"
+            | "study"
+            | "studies"
+            | "trial"
+            | "trials"
+            | "cohort"
+            | "cohorts"
+            | "clinical"
+            | "medical"
+            | "medicine"
+            | "patient"
+            | "patients"
+            | "disease"
+            | "diseases"
+            | "cancer"
+            | "tumor"
+            | "therapy"
+            | "treatment"
+            | "diagnosis"
+            | "prognosis"
+            | "survival"
+            | "virus"
+            | "cell"
+            | "cells"
+            | "protein"
+            | "proteins"
+            | "gene"
+            | "genes"
+            | "genome"
+            | "genomic"
+            | "molecule"
+            | "molecules"
+            | "molecular"
+            | "chemical"
+            | "chemistry"
+            | "physics"
+            | "biology"
+            | "biological"
+            | "energy"
+            | "storage"
+            | "battery"
+            | "batteries"
+            | "solar"
+            | "catalyst"
+            | "catalysis"
+            | "nanotube"
+            | "nanotubes"
+            | "graphene"
+            | "oxide"
+            | "perovskite"
+            | "polymer"
+            | "polymers"
+            | "composite"
+            | "composites"
+            | "membrane"
+            | "interface"
+            | "surface"
+            | "structure"
+            | "structures"
+            | "property"
+            | "properties"
+            | "performance"
+            | "efficiency"
+            | "stability"
+            | "dynamics"
+            | "mechanics"
+            | "optics"
+            | "photonics"
+            | "electronics"
+            | "semiconductor"
+            | "device"
+            | "devices"
+            | "sensor"
+            | "sensors"
+            | "robot"
+            | "robotics"
+            | "language"
+            | "vision"
+            | "speech"
+            | "multimodal"
+            | "foundation"
+            | "large"
+            | "small"
+            | "novel"
+            | "efficient"
+            | "robust"
+            | "scalable"
+            | "unified"
+            | "adaptive"
+            | "dynamic"
+            | "automated"
+            | "automatic"
+            | "interactive"
+            | "distributed"
+            | "federated"
+            | "generative"
+            | "contrastive"
+            | "human"
+            | "global"
+            | "national"
+            | "international"
+            | "university"
+            | "institute"
+            | "institutes"
+            | "department"
+            | "hospital"
+            | "laboratory"
+            | "center"
+            | "centre"
+            | "school"
+            | "college"
+            | "academy"
+            | "biobank"
+            | "health"
+            | "heart"
+            | "respiratory"
+            | "influenza"
+            | "syncytial"
+            | "syndrome"
+            | "covid"
+            | "vaccine"
+            | "drug"
+            | "drugs"
+            | "tissue"
+            | "brain"
+            | "blood"
+            | "data"
+            | "dataset"
+            | "benchmark"
+            | "evaluation"
+            | "metric"
+            | "metrics"
+            | "experiment"
+            | "experiments"
+            | "simulation"
+            | "simulations"
+            | "theory"
+            | "theoretical"
+            | "experimental"
+            | "computational"
+            | "quantitative"
+            | "qualitative"
+            | "statistical"
+            | "bayesian"
+            | "stochastic"
+            | "nonlinear"
+            | "spatial"
+            | "temporal"
+            | "spectral"
+            | "thermal"
+            | "magnetic"
+            | "electric"
+            | "electrical"
+            | "optical"
+            | "mechanical"
+            | "structural"
+            | "functional"
+            | "researchers"
+            | "research"
+            | "guidelines"
+            | "randomized"
+            | "residual"
+            | "image"
+            | "carbon"
+            | "mxene"
+            | "nurses"
+            | "solidarity"
+            | "recovery"
+    )
+}
+
+fn is_forbidden_acronym(token: &str) -> bool {
+    matches!(
+        token,
+        "AI" | "ML"
+            | "DL"
+            | "LLM"
+            | "LLMS"
+            | "NLP"
+            | "CV"
+            | "MRI"
+            | "CT"
+            | "PET"
+            | "DNA"
+            | "RNA"
+            | "COVID"
+            | "SARS"
+            | "HIV"
+            | "USA"
+            | "UK"
+            | "EU"
+            | "NIH"
+            | "WHO"
+            | "FDA"
+            | "MIT"
+            | "IEEE"
+            | "ACM"
+            | "RSNA"
+            | "MDPI"
+            | "PDF"
+            | "OCR"
+            | "ORCID"
+            | "KEYNOTE"
+            | "RECOVERY"
+            | "SOLIDARITY"
+            | "ACTT"
+    )
+}
+
+fn is_initial_token(tok: &str) -> bool {
+    // Matches `J.`, `A.`, `Ch.`, `J.-H.`, `A.-B.`
+    if !tok.ends_with('.') {
+        return false;
+    }
+    let parts: Vec<&str> = tok.split('-').collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        let Some(stem) = part.strip_suffix('.') else {
+            return false;
+        };
+        let chars: Vec<char> = stem.chars().collect();
+        match chars.len() {
+            1 => chars[0].is_uppercase(),
+            2 => chars[0].is_uppercase() && chars[1].is_lowercase(),
+            _ => false,
+        }
+    })
+}
+
+fn is_capitalized_name_word(tok: &str) -> bool {
+    let chars: Vec<char> = tok.chars().collect();
+    if chars.len() < 2 || chars.len() > 24 {
+        return false;
+    }
+    if !chars[0].is_uppercase() {
+        return false;
+    }
+    if !chars
+        .iter()
+        .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+    {
+        return false;
+    }
+    if tok.starts_with('-') || tok.ends_with('-') || tok.starts_with('\'') || tok.ends_with('\'') {
+        return false;
+    }
+    // Must have at least one lowercase letter (all-caps surnames handled separately).
+    if !chars.iter().any(|c| c.is_lowercase()) {
+        return false;
+    }
+    // Reject mixed camelCase starting with 2+ uppercase like `IMpower` unless Scottish/Irish (`Mc`/`Mac`).
+    if chars.len() >= 3
+        && chars[0].is_uppercase()
+        && chars[1].is_uppercase()
+        && !tok.starts_with("Mc")
+        && !tok.starts_with("Mac")
+    {
+        return false;
+    }
+    // Check sub-parts split by hyphen against stoplist too.
+    for sub in tok.split(['-', '\'', '’']) {
+        if sub.is_empty() {
+            return false;
+        }
+        if is_non_author_word(&sub.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_allcaps_surname(tok: &str) -> bool {
+    let chars: Vec<char> = tok.chars().collect();
+    if chars.len() < 2 || chars.len() > 20 || is_forbidden_acronym(tok) {
+        return false;
+    }
+    if is_non_author_word(&tok.to_ascii_lowercase()) {
+        return false;
+    }
+    chars.iter().all(|c| c.is_uppercase() || *c == '-')
+        && !tok.starts_with('-')
+        && !tok.ends_with('-')
+}
+
+fn is_plausible_person_name(segment: &str) -> (bool, bool) {
+    let expanded = re_joined_initials()
+        .replace_all(segment.trim(), "$1 $2")
+        .into_owned();
+    let expanded = re_joined_initials()
+        .replace_all(&expanded, "$1 $2")
+        .into_owned();
+    let raw_tokens: Vec<&str> = expanded
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')')))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.len() < 2 || raw_tokens.len() > 5 {
+        return (false, false);
+    }
+
+    let mut has_real_surname_or_given = false;
+    let mut has_non_allcaps = false;
+    let mut has_initial = false;
+
+    for (idx, &tok) in raw_tokens.iter().enumerate() {
+        if is_initial_token(tok) {
+            has_initial = true;
+            has_non_allcaps = true;
+            continue;
+        }
+        // Single-letter uppercase middle initial without period (`John A Smith`).
+        if tok.chars().count() == 1
+            && tok.chars().next().is_some_and(char::is_uppercase)
+            && idx > 0
+            && idx + 1 < raw_tokens.len()
+        {
+            has_initial = true;
+            has_non_allcaps = true;
+            continue;
+        }
+        let lower = tok.trim_end_matches('.').to_ascii_lowercase();
+        if is_non_author_word(&lower) {
+            return (false, false);
+        }
+        if is_nobiliary_particle(tok) && idx + 1 < raw_tokens.len() {
+            has_non_allcaps = true;
+            continue;
+        }
+        if is_capitalized_name_word(tok) {
+            has_real_surname_or_given = true;
+            has_non_allcaps = true;
+            continue;
+        }
+        if is_allcaps_surname(tok) {
+            has_real_surname_or_given = true;
+            continue;
+        }
+        return (false, false);
+    }
+
+    (has_real_surname_or_given && has_non_allcaps, has_initial)
+}
+
+/// High-precision detector for Page-1 personal author-name rosters
+/// (e.g. `Wei Zhang,1,2 Li Chen,1* Kenji Tanaka,2 and David Smith3`,
+/// `J. Doe, A. B. Smith, C. Wang`, `Lipeng Wang<sup>1</sup> Shuai Lu<sup>2,3</sup> ...`).
+///
+/// Designed to strictly reject English article titles, abstracts, prose sentences,
+/// institutional affiliations/keywords with descriptive text, and clinical trial lists.
+pub fn looks_like_page1_author_roster(text: &str) -> bool {
+    let trimmed = text.trim();
+    let len = char_len(trimmed);
+    if !(5..=2500).contains(&len) {
+        return false;
+    }
+    if re_non_author_prefix().is_match(trimmed) {
+        return false;
+    }
+    if trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('!')
+        || trimmed.contains('。')
+        || trimmed.contains('？')
+        || trimmed.contains('！')
+    {
+        return false;
+    }
+    if re_trial_or_model_code().is_match(trimmed) {
+        return false;
+    }
+
+    let has_sup_markup = re_sup_tag().is_match(trimmed) || re_latex_sup().is_match(trimmed);
+    let has_orcid = re_orcid_marker().is_match(trimmed) || re_orcid_badge().is_match(trimmed);
+    let has_unicode_sup = re_unicode_sup().is_match(trimmed);
+    let has_author_symbols = trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '*' | '†' | '‡' | '§' | '¶' | '‖' | '#' | '∗' | '✉' | '⊥' | '∥'
+        )
+    });
+    let has_degree_credentials = re_md_phd_author().is_match(trimmed);
+    let has_and_connector = re_author_and_sep().is_match(trimmed);
+    let has_dot_bullet_sep = trimmed.contains('•') || trimmed.contains('·');
+
+    // Strip ORCID blocks first so `ORCID:` colons and https://orcid.org/ slashes do not trip checks.
+    let no_orcid = re_orcid_marker().replace_all(trimmed, " ").into_owned();
+    let no_orcid = re_orcid_badge().replace_all(&no_orcid, " ").into_owned();
+    if no_orcid.contains(':') || no_orcid.contains('：') {
+        return false;
+    }
+
+    // Strip superscript markup and replace with a record delimiter so superscript-only
+    // Wiley/Nature rosters (`Lipeng Wang<sup>1</sup> Shuai Lu<sup>2,3</sup> ...`) split cleanly.
+    let s1 = re_sup_elem().replace_all(&no_orcid, "\x1f").into_owned();
+    let s2 = re_latex_sup().replace_all(&s1, "\x1f").into_owned();
+    let s3 = re_sup_sub_tags().replace_all(&s2, "").into_owned();
+    if s3.contains('%')
+        || s3.contains('=')
+        || s3.contains('/')
+        || s3.contains('[')
+        || s3.contains(']')
+    {
+        return false;
+    }
+
+    // Reject prose sentences (multi-letter word followed by period), allowing short
+    // name abbreviations like `Jr.`, `Sr.`, `St.`, `Dr.`, `Mr.`, `Ms.`, `Prof.`.
+    for cap in re_sentence_period().captures_iter(&s3) {
+        let word = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let lower = word.to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "jr" | "sr" | "st" | "dr" | "mr" | "ms" | "mrs" | "prof" | "ph" | "al" | "ch" | "th"
+        ) {
+            return false;
+        }
+    }
+
+    // Reject if the text contains institutional keywords (affiliations are handled
+    // separately by `looks_like_author_or_affiliation` in FRONTMATTER, never here).
+    if re_author_institution().is_match(&s3) {
+        return false;
+    }
+
+    // Strip degree / generational suffixes (`MD`, `PhD`, `Jr.`, `III`).
+    let s4 = re_degree_suffix().replace_all(&s3, " ").into_owned();
+
+    // Replace Unicode superscripts and footnote symbols with record delimiter.
+    let s5 = re_unicode_sup().replace_all(&s4, "\x1f").into_owned();
+    let has_trailing_affil_digits =
+        re_trailing_affil_attached().is_match(&s5) || re_affil_digits().is_match(&s5);
+    let s6 = re_trailing_affil_attached()
+        .replace_all(&s5, "$1\x1f")
+        .into_owned();
+    let s7 = re_affil_digits().replace_all(&s6, "\x1f").into_owned();
+    let s8: String = s7
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '*' | '†'
+                    | '‡'
+                    | '§'
+                    | '¶'
+                    | '‖'
+                    | '#'
+                    | '∗'
+                    | '✉'
+                    | '⊥'
+                    | '∥'
+                    | '•'
+                    | '·'
+                    | ';'
+                    | '\n'
+            ) {
+                '\x1f'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    // Reject any leftover digits (e.g. years like `2025`, percentages, measurements).
+    if s8.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+
+    // Split on `\x1f`, commas, and `and`/`&` connectors.
+    let s9 = re_author_and_sep().replace_all(&s8, "\x1f").into_owned();
+    let segments: Vec<&str> = s9
+        .split(['\x1f', ','])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+
+    let mut valid_count = 0usize;
+    let mut any_initials = false;
+    for seg in &segments {
+        // Hard reject if ANY non-initial word in ANY segment is a forbidden prose/academic word.
+        let seg_tokens: Vec<&str> = seg.split_whitespace().collect();
+        for (ti, &tok) in seg_tokens.iter().enumerate() {
+            if is_initial_token(tok) {
+                continue;
+            }
+            if tok.chars().count() == 1
+                && tok.chars().next().is_some_and(char::is_uppercase)
+                && ti > 0
+                && ti + 1 < seg_tokens.len()
+            {
+                continue;
+            }
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphabetic())
+                .to_ascii_lowercase();
+            if !clean.is_empty() && is_non_author_word(&clean) {
+                return false;
+            }
+        }
+        let (ok, has_init) = is_plausible_person_name(seg);
+        if ok {
+            valid_count += 1;
+            any_initials |= has_init;
+        }
+    }
+
+    let total = segments.len();
+    let has_affil_markers = has_sup_markup
+        || has_unicode_sup
+        || has_orcid
+        || has_author_symbols
+        || has_trailing_affil_digits
+        || has_degree_credentials;
+
+    if has_affil_markers {
+        if valid_count >= 2
+            && (valid_count == total || (total >= 4 && valid_count * 10 >= total * 8))
+        {
+            return true;
+        }
+        // Single-author paper with explicit strong author markup.
+        if total == 1
+            && valid_count == 1
+            && len <= 60
+            && (has_sup_markup || has_orcid || has_degree_credentials)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // Markerless rosters (`J. Doe, A. B. Smith, C. Wang` or `Wei Zhang, Li Chen, and David Smith`):
+    // require every segment to be a clean personal name.
+    if valid_count != total || total < 2 {
+        return false;
+    }
+    valid_count >= 3 || any_initials || has_and_connector || has_dot_bullet_sep
+}
+
+/// Demote Page-1 personal author-name roster blocks (above Abstract/Introduction in the
+/// frontmatter/title zone) to `frontmatter_noise` so they are preserved verbatim in English
+/// instead of being transliterated into target-language names.
+pub fn demote_page1_author_rosters(
+    blocks: &mut [Block],
+    page_sizes: &BTreeMap<u32, (f64, f64)>,
+    warnings: &mut Vec<String>,
+) {
+    let p1_h = page_sizes
+        .get(&1)
+        .map(|s| s.1)
+        .filter(|&h| h > 0.0)
+        .unwrap_or(DEFAULT_PAGE.1);
+
+    let title_y0 = blocks
+        .iter()
+        .filter(|b| b.page == 1 && b.role == "paper_title")
+        .map(|b| b.rect.y0)
+        .fold(f64::INFINITY, f64::min);
+
+    let abstract_or_body_y0 = blocks
+        .iter()
+        .filter(|b| {
+            if b.page != 1 {
+                return false;
+            }
+            if matches!(b.role.as_str(), "abstract_heading" | "abstract_body") {
+                return true;
+            }
+            let t = b.text.trim();
+            if b.role == "section_heading" {
+                let lower = t.to_ascii_lowercase();
+                if lower.starts_with("1.")
+                    || lower.starts_with("1 ")
+                    || lower.starts_with("i.")
+                    || lower.contains("introduction")
+                    || lower.starts_with("abstract")
+                    || lower.starts_with("background")
+                    || lower.starts_with("summary")
+                {
+                    return true;
+                }
+            }
+            b.role == "body_paragraph"
+                && !b.zone.eq_ignore_ascii_case("FRONTMATTER")
+                && char_len(t) >= 180
+                && !looks_like_page1_author_roster(t)
+        })
+        .map(|b| b.rect.y0)
+        .fold(f64::INFINITY, f64::min);
+
+    let cutoff_y = if abstract_or_body_y0.is_finite() {
+        (abstract_or_body_y0 + 12.0).min(p1_h * 0.60)
+    } else {
+        p1_h * 0.48
+    };
+
+    for block in blocks.iter_mut() {
+        if block.page != 1 {
+            continue;
+        }
+        // Only demote roles that OCR commonly misassigns to Page-1 author lines;
+        // never touch confirmed `paper_title`, `abstract_*`, captions, footnotes, or table cells.
+        if !matches!(
+            block.role.as_str(),
+            "body_paragraph"
+                | "frontmatter_heading"
+                | "callout_box"
+                | "section_heading"
+                | "subsection_heading"
+                | "sub_subsection_heading"
+                | "unknown"
+        ) {
+            continue;
+        }
+        let in_frontmatter_zone = block.zone.eq_ignore_ascii_case("FRONTMATTER")
+            || (block.rect.y0 <= cutoff_y && block.rect.y0 <= p1_h * 0.58);
+        if !in_frontmatter_zone {
+            continue;
+        }
+        if title_y0.is_finite()
+            && block.rect.y1 < title_y0 - 4.0
+            && !block.zone.eq_ignore_ascii_case("FRONTMATTER")
+        {
+            continue;
+        }
+        if looks_like_page1_author_roster(&block.text) {
+            block.role = "frontmatter_noise".to_string();
+            warnings.push(format!(
+                "block {}: demoted Page-1 personal author roster to frontmatter_noise",
+                block.block_id
+            ));
+        }
+    }
+}
+
 fn looks_like_author_or_affiliation(text: &str) -> bool {
+    if looks_like_page1_author_roster(text) {
+        return true;
+    }
     let plain = re_sup_sub_tags().replace_all(text, "").trim().to_string();
     if plain.is_empty() {
         return false;
@@ -1626,6 +2667,7 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
             && line_count <= 4
             && !block.text.contains('@')
             && !block.text.to_lowercase().contains("http")
+            && !looks_like_page1_author_roster(&block.text)
             && block.font_size >= 12.0f64.max(1.35 * body_median)
             && (block.page == 1 || stripped_len >= 20)
         {
@@ -2010,7 +3052,8 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
                 crate::layout_model::LayoutRoleClass::PaperTitle
                     if b.role == "frontmatter_noise"
                         && b.font_size >= 1.25 * body_median
-                        && b.text.trim().chars().count() <= 300 =>
+                        && b.text.trim().chars().count() <= 300
+                        && !looks_like_page1_author_roster(&b.text) =>
                 {
                     Some("paper_title")
                 }
@@ -2044,6 +3087,10 @@ pub fn load_bundle(bundle_dir: &Path, pdf_path: Option<&Path>) -> Result<LoadedB
         blocks[idx].role = nr;
         warnings.push(warn);
     }
+
+    // High-precision Page-1 personal author-name roster guard: demote English author
+    // rosters above Abstract/Introduction to `frontmatter_noise` regardless of OCR zone.
+    demote_page1_author_rosters(&mut blocks, &page_sizes, &mut warnings);
 
     // Safe In-Place Table Cell Extraction:
     // For every `table_asset` block with L2 native PDF spans in `document_evidence.json`,
@@ -2910,5 +3957,149 @@ mod tests {
             "clinical threshold 15/h must stay merged with `without ODI ≥`: got {:?}",
             odi.text
         );
+    }
+
+    #[test]
+    fn page1_author_roster_classifier_happy_paths_and_anti_false_positives() {
+        // Happy paths: personal author-name rosters across major publishers.
+        let positives = [
+            "Wei Zhang,1,2 Li Chen,1* Kenji Tanaka,2 and David Smith3",
+            "J. Doe, A. B. Smith, C. Wang",
+            "Wei Zhang*,1,2, Li Chen1,†, Kenji Tanaka2,‡, and David Smith3",
+            "Lipeng Wang<sup>1</sup> Shuai Lu<sup>2,3</sup> Ming Qu<sup>1</sup> Duanyang Liu<sup>4</sup> Chenyang Zhuang<sup>1,5</sup>",
+            "Wei Zhang (ORCID: 0000-0001-2345-6789), Li Chen, David Smith",
+            "Wei Zhang¹˒², Li Chen¹*, Kenji Tanaka², and David Smith³",
+            "J.-H. Kim, S. Y. Park, M. K. Lee*",
+            "Jan van der Berg, Maria de la Cruz, and Jean-Luc Picard",
+            "Eun Sun Choi, MD 1 • Boyeon Koo, MD 1,2 • Jihoon Park, PhD 2",
+            "Wei Zhang, Li Chen, Kenji Tanaka, and David Smith",
+            "Wei Zhang$^{1,2}$, Li Chen$^{1*}$, and David Smith$^{3}$",
+            "Wei Zhang iD 1,2, Li Chen iD 1*, David Smith 2",
+        ];
+        for sample in positives {
+            assert!(
+                looks_like_page1_author_roster(sample),
+                "expected author roster to be detected: {sample:?}"
+            );
+        }
+
+        // Anti-false-positive guardrails: titles, abstracts, institutions, clinical trials, prose.
+        let negatives = [
+            // Short & comma-separated article titles
+            "Attention Is All You Need",
+            "Deep Residual Learning for Image Recognition",
+            "Quantum Computing, Machine Learning, and Materials Discovery",
+            "Synthesis, Characterization, and Applications of Perovskite Solar Cells",
+            "Graphene Oxide, Carbon Nanotubes, and MXene Composites",
+            "Large Language Models in Clinical Medicine",
+            // Abstracts starting with proper nouns or institutions
+            "Stanford University and MIT researchers demonstrate a scalable foundation model.",
+            "National Institutes of Health guidelines recommend early screening.",
+            "Abstract: Wei Zhang and David Smith show that self-attention improves accuracy.",
+            "Background: Alzheimer's disease affects millions worldwide.",
+            // Clinical trial & cohort names
+            "KEYNOTE-024, CheckMate-067, and IMpower150 demonstrated improved survival.",
+            "The Framingham Heart Study, Nurses' Health Study, and UK Biobank cohorts.",
+            "RECOVERY, SOLIDARITY, and ACTT-1",
+            // Normal prose sentences with verbs
+            "John Smith and Jane Doe demonstrated improved accuracy.",
+            "Alice Wang proposed a novel approach for medical segmentation.",
+            // Keywords & affiliations with descriptive text
+            "Keywords: deep learning, medical imaging, transformers, segmentation",
+            "Department of Chemistry, Massachusetts Institute of Technology, Cambridge, MA 02139, USA",
+        ];
+        for sample in negatives {
+            assert!(
+                !looks_like_page1_author_roster(sample),
+                "false positive on non-author text: {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn demote_page1_author_rosters_skips_authors_but_preserves_title_abstract_and_body() {
+        let mut blocks = vec![
+            Block {
+                block_id: "p1_title".into(),
+                page: 1,
+                role: "paper_title".into(),
+                zone: "FRONTMATTER".into(),
+                text: "Quantum Computing, Machine Learning, and Materials Discovery".into(),
+                rect: Rect::new(42.0, 60.0, 553.0, 110.0),
+                reading_order: 1,
+                font_size: 18.0,
+                ..Default::default()
+            },
+            Block {
+                block_id: "p1_authors".into(),
+                page: 1,
+                role: "body_paragraph".into(),
+                // Simulate OCR tagging author line with `zone = "body"` instead of FRONTMATTER.
+                zone: "body".into(),
+                text: "Wei Zhang,1,2 Li Chen,1* Kenji Tanaka,2 and David Smith3".into(),
+                rect: Rect::new(42.0, 118.0, 553.0, 145.0),
+                reading_order: 2,
+                font_size: 10.5,
+                ..Default::default()
+            },
+            Block {
+                block_id: "p1_abs".into(),
+                page: 1,
+                role: "abstract_body".into(),
+                zone: "body".into(),
+                text: "Stanford University and MIT researchers demonstrate high-efficiency catalysts."
+                    .into(),
+                rect: Rect::new(42.0, 175.0, 285.0, 320.0),
+                reading_order: 3,
+                font_size: 9.5,
+                ..Default::default()
+            },
+            Block {
+                block_id: "p1_body".into(),
+                page: 1,
+                role: "body_paragraph".into(),
+                zone: "body".into(),
+                text: "In recent years, Wei Zhang and David Smith demonstrated notable progress in solid-state batteries across multiple benchmarks.".into(),
+                rect: Rect::new(304.0, 175.0, 553.0, 340.0),
+                reading_order: 4,
+                font_size: 10.0,
+                ..Default::default()
+            },
+        ];
+        let page_sizes: BTreeMap<u32, (f64, f64)> = [(1, (595.0, 842.0))].into_iter().collect();
+        let mut warnings = Vec::new();
+        demote_page1_author_rosters(&mut blocks, &page_sizes, &mut warnings);
+
+        assert_eq!(blocks[0].role, "paper_title");
+        assert_eq!(blocks[1].role, "frontmatter_noise");
+        assert_eq!(blocks[2].role, "abstract_body");
+        assert_eq!(blocks[3].role, "body_paragraph");
+        assert!(warnings.iter().any(|w| w.contains("p1_authors")));
+
+        // Verify end-to-end: build_layout + build_units skips p1_authors while keeping title/abstract/body.
+        let bundle = LoadedBundle {
+            doc_id: "author_guard".into(),
+            page_sizes,
+            blocks,
+            floats: vec![],
+            warnings,
+        };
+        let layout = crate::layout::build_layout(&bundle);
+        let units = crate::units::build_units(&layout);
+        assert!(
+            units
+                .iter()
+                .all(|u| !u.block_ids.iter().any(|id| id == "p1_authors")),
+            "Page-1 author roster must not appear in translation units: {units:?}"
+        );
+        assert!(units
+            .iter()
+            .any(|u| u.block_ids.iter().any(|id| id == "p1_title")));
+        assert!(units
+            .iter()
+            .any(|u| u.block_ids.iter().any(|id| id == "p1_abs")));
+        assert!(units
+            .iter()
+            .any(|u| u.block_ids.iter().any(|id| id == "p1_body")));
     }
 }
