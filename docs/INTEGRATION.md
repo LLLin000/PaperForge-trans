@@ -17,7 +17,7 @@ paperforge-trans doctor [--json] [--config <path>] [--base-url <url>] [--model <
 ```
 
 - `--bundle` 可选；默认 bundle 为 `<out_dir>/ocr_bundle`。当 `derived/resolved_document.json` 不存在时，调用 PaperForge-ocr 公共 OCR API 解析 PDF；已有可用 bundle 则复用并跳过 OCR。
-- `--ocr-provider` 是 PaperForge-ocr 的透传参数；省略时由 PaperForge-ocr 按源类型选择默认 provider（PDF 默认 `paddleocr`）。可用 provider、能力与认证状态以发行包内 `./ocr/paperforge-ocr providers --json`（Windows：`.\ocr\paperforge-ocr.exe providers --json`）为准；`--ocr-config`（内联 JSON）与 `--ocr-config-file <path>`（推荐用于含敏感字段的配置）均由 PaperForge-ocr 解释。
+- `--ocr-provider` 是 PaperForge-ocr 的透传参数；省略时由 PaperForge-ocr 按源类型选择默认 provider（PDF 默认 `paddleocr`）。可用 provider、能力与认证状态以 `paperforge-ocr-rs providers --json` 为准；`--ocr-config`（内联 JSON）与 `--ocr-config-file <path>`（推荐用于含敏感字段的配置）均由 PaperForge-ocr 解释。
 - 翻译统一走一个 **OpenAI 兼容接口**（`POST {base_url}/chat/completions`）；本地模型（Ollama `http://127.0.0.1:11434/v1`）与云端服务只是地址/模型/Key 不同，不区分两套客户端。
   - `--provider openai`：默认指向本地 Ollama 兼容地址 `http://127.0.0.1:11434/v1` 和模型 `hy-mt2-translate:latest`（与 `setup` 默认一致，除非通过 flag / 环境变量 / `config.toml` 覆盖）。读 `PAPERFORGE_TRANS_API_KEY`（回退 `OPENAI_API_KEY`，本地可留空，不发送 Authorization 头）、`PAPERFORGE_TRANS_BASE_URL`（回退 `OPENAI_BASE_URL`）、`PAPERFORGE_TRANS_MODEL`（回退 `OPENAI_MODEL`）。
   - `--provider ollama`：兼容别名，映射到同一客户端；默认 `http://127.0.0.1:11434/v1` + `hy-mt2-translate:latest`，也可用 `PAPERFORGE_TRANS_OLLAMA_URL/MODEL` 覆盖。
@@ -41,7 +41,7 @@ paperforge-trans doctor [--json] [--config <path>] [--base-url <url>] [--model <
 | MinerU 云端 OCR | `MINERU_API_PROTOCOL` | `auto`（默认）/ `v1` / `v4`；运行时可被 `api_protocol` 覆盖 |
 | 翻译切块 | `PAPERFORGE_TRANS_MAX_UNIT_CHARS` | 超长单块切分上限，默认 6000 |
 
-OCR provider 配置、认证、状态与适配均由 PaperForge-ocr 负责（`providers --json` / `doctor --json` 是唯一机器可读状态接口）；trans 只透传 provider 名称和可选配置，不保存 OCR 凭证。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 本地/云端文件与页数限制依其版本/API 配额。细节见 [PaperForge-ocr provider research](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/OCR_PROVIDER_RESEARCH.md)。
+OCR provider 配置、认证、状态与适配均由 `PaperForge-ocr`（`paperforge-ocr-rs`）负责（`providers --json` / `doctor --json` 是唯一机器可读状态接口）；trans 只透传 provider 名称和可选配置，不保存 OCR 凭证。GUI 密钥仅在会话期间传给子进程，环境变量也可预先设置。PaddleOCR 上传超过 50 MB 会被拒绝，超过 100 页会告警；托管服务会接收上传的 PDF。MinerU 云端文件与页数限制依 API 配额。细节见 [PaperForge-ocr SDK Contract](https://github.com/LLLin000/PaperForge-ocr/blob/main/docs/SDK.md)。
 - `--events` 时 stdout 每行一个 JSON 事件（GUI/宿主消费）。如 OCR 阶段实际运行，会先发 OCR 事件；复用 bundle 时跳过这些事件：
 
 ```json

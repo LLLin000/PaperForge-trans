@@ -1470,6 +1470,7 @@ dependencies = [
 [[package]]
 name = "paperforge-protocol"
 version = "0.3.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.3.1#270064d0b7171673ac5e1e5521e6fede8ecf68f1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1478,6 +1479,7 @@ dependencies = [
 [[package]]
 name = "paperforge-sdk"
 version = "0.3.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.3.1#270064d0b7171673ac5e1e5521e6fede8ecf68f1"
 dependencies = [
  "hex",
  "paperforge-protocol",

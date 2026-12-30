@@ -1,14 +1,15 @@
 # SDK Integration Contract
 
-PaperForge-trans is an independent tool, but its **official external integration layer is `PaperForge-sdk`**:
+`PaperForge-trans` (`v0.4.4`, Zero-Python Rust CLI) is an independent tool whose **official external integration layer is `PaperForge-sdk`**:
 
 - Repository: https://github.com/LLLin000/PaperForge-sdk
-- SDK version: `0.1.2` (tag `v0.1.2`); protocol version: `0.1.0`
-- Protocol docs: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.2/docs/protocol.md
-- JSON Schema: https://github.com/LLLin000/PaperForge-sdk/blob/v0.1.2/protocol/paperforge-protocol-0.1.0.schema.json
+- SDK version: `0.3.1` (tag `v0.3.1`); protocol version: `0.1.0`
+- Tool version: `0.4.4` (`paperforge-trans`)
+- Protocol docs: https://github.com/LLLin000/PaperForge-sdk/blob/v0.3.1/docs/protocol.md
+- JSON Schema: https://github.com/LLLin000/PaperForge-sdk/blob/v0.3.1/protocol/paperforge-protocol-0.1.0.schema.json
 
-The SDK does **not** import this Python package. It invokes the stable
-`paperforge-trans` CLI and consumes JSONL events plus output files.
+The SDK invokes the standalone native Rust `paperforge-trans` CLI and consumes JSONL
+events plus structured output artifacts.
 
 ## Mandatory rules for future development
 
@@ -149,7 +150,7 @@ etc.) backward compatible. New events are allowed; SDK adapter must map them exp
   `<output_dir>/rendered.pdf`), `source_lang`, `target_lang`, `font_path`/`font`,
   `font_preset`, `glossary`, `provider`, and `model`.
 - `paperforge-trans setup` writes translation settings only; use
-  `paperforge-ocr providers --json` / `paperforge-ocr doctor --json` for OCR
+  `paperforge-ocr-rs providers --json` / `paperforge-ocr-rs doctor --json` for OCR
   readiness and credentials.
 
 ## Change checklist

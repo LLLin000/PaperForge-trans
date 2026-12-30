@@ -16,6 +16,8 @@ event names, output files, JSON schemas, exit codes, or cancellation behavior.
 
 ## Key References
 
-- `docs/SDK.md` — SDK 0.1.0 external contract and change checklist.
+- `docs/SDK.md` — SDK `0.1.0` (`PaperForge-sdk v0.3.1`) external contract and change checklist.
 - `docs/INTEGRATION.md` — translation artifact and host integration contract.
-- `docs/DESIGN.md` — layout skeleton/typesetting design.
+- `docs/LAYOUT_ENGINE_DESIGN.md` — unified dynamic layout & typesetting engine architecture.
+- `CHANGELOG.md` — release history (`v0.1.4`–`v0.4.4`).
+- `docs/archive/` — historical Python-era design notes, audits, and table research (reference only).

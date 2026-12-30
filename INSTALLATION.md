@@ -1,40 +1,54 @@
-# Installation and headless use (v0.1.4)
+# Installation and Headless Use (`v0.4.4`)
 
-## Install the CLI
+## Install the CLI (4-Target Release Matrix)
 
-Download the `PaperForge-trans-v<version>-<os>-<arch>.zip` asset from [GitHub Releases](https://github.com/LLLin000/PaperForge-trans/releases), choosing Windows, macOS, or Linux and the matching CPU architecture. Extract the complete archive and run `paperforge-trans.exe` on Windows or `paperforge-trans` on macOS/Linux from the extracted directory (or add that directory to `PATH`). No Python installation is needed for release archives.
+Download the matching `PaperForge-trans-v<version>-<platform>-<arch>.zip` archive from [GitHub Releases](https://github.com/LLLin000/PaperForge-trans/releases) and verify `SHA256SUMS.txt`:
 
-Release archives contain the Rust CLI (`paperforge-trans(.exe)`), the Pdfium library used for PNG previews (`pdfium.dll`, `libpdfium.so`, or `libpdfium.dylib`), the frozen PaperForge-ocr runtime under `ocr/` (`ocr/paperforge-ocr(.exe)` plus its `_internal/` files), `fonts/`, README/INSTALLATION, `THIRD_PARTY_NOTICES.md`, and the OCR/trans licenses. The CLI discovers `ocr/` and the Pdfium library automatically; keep the extracted directory structure intact.
+- `windows-x86_64`
+- `linux-x86_64`
+- `macos-aarch64` (Apple Silicon)
+- `macos-x86_64` (Intel)
+
+Extract the archive and run `paperforge-trans.exe` (Windows) or `paperforge-trans` (macOS/Linux), or add the extracted directory to `PATH`. **Zero Python runtime is required.**
+
+Release archives contain:
+- `paperforge-trans(.exe)` — standalone Rust CLI binary
+- Platform Pdfium shared library (`pdfium.dll`, `libpdfium.so`, or `libpdfium.dylib`) for PNG preview rendering
+- `fonts/` — bundled CJK/Latin typography assets
+- `README.md`, `INSTALLATION.md`, `THIRD_PARTY_NOTICES.md`, and `LICENSE`
+
+> **No `ocr/` PyInstaller directory**: As of `v0.4.4`, `PaperForge-trans` is 100% Zero-Python and no longer bundles a frozen Python `ocr/` directory. For automatic PDF OCR, place the standalone native Rust `paperforge-ocr-rs(.exe)` binary (from [PaperForge-ocr Releases](https://github.com/LLLin000/PaperForge-ocr/releases)) alongside `paperforge-trans(.exe)`, on `PATH`, or point `PAPERFORGE_OCR_BIN` to it.
 
 ```sh
 paperforge-trans --version
 ```
 
-There is no PyPI package. The current engine and CLI are Rust (`rust/`, root `Cargo.toml`); `src/paperforge_trans/` remains the Python reference implementation for baselines.
+### Build from Source
 
-For source development:
+Requires Rust **1.89+**. `Cargo.toml` pins `paperforge-sdk` directly via Git tag (`v0.3.1`), so standalone checkouts build without requiring a sibling `PaperForge-sdk` directory:
 
 ```sh
-cargo build --release
-cargo test
+python scripts/fetch_fonts.py --outdir build/fonts
+cargo build --release --locked
+cargo test --locked
 ./target/release/paperforge-trans --version
 ```
 
-OCR remains Python via PaperForge-ocr: the Rust CLI searches `PAPERFORGE_OCR_BIN`, `paperforge-ocr(.exe)` beside the binary, `ocr/paperforge-ocr(.exe)` beside the binary, `paperforge-ocr` on `PATH`, or falls back to `python -m paperforge_ocr.cli`. For editable OCR development install the sibling repository:
+OCR executable discovery order in `paperforge-trans`:
+1. `PAPERFORGE_OCR_BIN` (if set, fails fast if invalid)
+2. Sibling `paperforge-ocr-rs(.exe)` beside `paperforge-trans(.exe)`
+3. `paperforge-ocr-rs` on `PATH`
+4. Legacy fallback: sibling `paperforge-ocr(.exe)` → `paperforge-ocr` on `PATH`
 
-```sh
-python -m pip install -e ../PaperForge-ocr
-```
+PNG previews dynamically load Pdfium (`PAPERFORGE_TRANS_PDFIUM` / `PAPERFORGE_PDFIUM_PATH` / sibling library). Pass `--no-preview` if PNG previews are not needed.
 
-PNG previews need Pdfium. Release archives ship it beside the CLI; for source builds use `pdfium-render`'s library discovery (`PAPERFORGE_TRANS_PDFIUM=/path/to/pdfium.dll`) or have `pypdfium2` installed in the active Python environment (e.g. `python -m pip install pypdfium2`). Translation without previews is available with `--no-preview`.
+The separate Rune GUI (`gui/`) is experimental and is not included in releases.
 
-The separate GUI is experimental and is not included in releases.
+## Configure Without Prompts
 
-## Configure without prompts
+`setup --non-interactive` never prompts and configures **translation only**. Precedence: CLI flag > environment variable > saved config file > default (local Ollama at `http://127.0.0.1:11434/v1`, model `hy-mt2-translate:latest`).
 
-`setup --non-interactive` never prompts and configures **translation only**. Each translation value resolves in this order: command-line flag, environment variable, existing config value, then default. Defaults are local Ollama at `http://127.0.0.1:11434/v1` and model `hy-mt2-translate:latest`.
-
-OCR provider selection, credentials, readiness, and status belong to PaperForge-ocr. `paperforge-trans` only forwards `--ocr-provider` / `--ocr-config` / `--ocr-config-file` to PaperForge-ocr (or reuses `--bundle`); OCR credentials are read by the OCR provider from its own environment variables and are never stored in the trans config.
+OCR provider selection, credentials, readiness, and status belong to `PaperForge-ocr`. `paperforge-trans` only forwards `--ocr-provider` / `--ocr-config` / `--ocr-config-file` (or reuses `--bundle`); OCR credentials are never stored in trans config.
 
 Local Ollama:
 
@@ -42,39 +56,25 @@ Local Ollama:
 paperforge-trans setup --non-interactive --skip-test --json
 ```
 
-Cloud translation:
+Cloud OpenAI-compatible translation:
 
 ```sh
-# Set secrets outside shell history where possible.
 export PAPERFORGE_TRANS_BASE_URL="https://api.example.com/v1"
 export PAPERFORGE_TRANS_MODEL="your-model"
 export PAPERFORGE_TRANS_API_KEY="your-translation-key"
 paperforge-trans setup --non-interactive --json
 ```
 
-Direct flags:
+Inspect OCR readiness separately using `paperforge-ocr-rs`:
 
 ```sh
-paperforge-trans setup --non-interactive \
-  --base-url https://api.example.com/v1 --model your-model --api-key "$TRANSLATION_KEY" \
-  --skip-test --json
+paperforge-ocr-rs providers --json   # capabilities, state, ready, credential_env, help_url
+paperforge-ocr-rs doctor --json      # runtime, embedded arbiter models, provider_status
 ```
 
-Configure OCR separately for PaperForge-ocr, then inspect status (from the extracted release directory):
+Typical OCR environment variables: PaddleOCR `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_API_TOKEN`; MinerU cloud `MINERU_API_KEY`.
 
-```sh
-# macOS / Linux
-./ocr/paperforge-ocr providers --json   # capabilities + ready/state/reason/credential_env/help_url
-./ocr/paperforge-ocr doctor --json      # runtime, models, provider_status
-
-# Windows PowerShell
-.\ocr\paperforge-ocr.exe providers --json
-.\ocr\paperforge-ocr.exe doctor --json
-```
-
-Typical OCR environment variables: PaddleOCR `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_API_TOKEN` ([official Access Token page](https://aistudio.baidu.com/account/accessToken)); MinerU cloud `MINERU_API_KEY` or `MINERU_ACCESS_KEY` + `MINERU_SECRET_KEY` ([official token page](https://mineru.net/apiManage/token)); local MinerU requires its SDK/CLI. Pass a provider explicitly with `paperforge-trans translate ... --ocr-provider mineru-api` (and optional `--ocr-config-file <path>` for secret-safe JSON config) when needed; otherwise PaperForge-ocr chooses its default for the source.
-
-By default, translation configuration is stored at `%APPDATA%\paperforge-trans\config.toml` (Windows), `~/Library/Application Support/paperforge-trans/config.toml` (macOS), or `$XDG_CONFIG_HOME/paperforge-trans/config.toml` / `~/.config/paperforge-trans/config.toml` (Linux). Override the location with `--config PATH` or `PAPERFORGE_TRANS_CONFIG`. Setup writes the translation API key to this local config with `0600` permissions on Unix (Windows relies on user-profile ACLs). `--skip-test` saves without checking the translation endpoint; otherwise setup tests translation and saves only if the test succeeds. `--json` writes one JSON object to stdout; it reports whether the translation API key is set, never its value.
+Translation configuration is stored at `%APPDATA%\paperforge-trans\config.toml` (Windows), `~/Library/Application Support/paperforge-trans/config.toml` (macOS), or `$XDG_CONFIG_HOME/paperforge-trans/config.toml` / `~/.config/paperforge-trans/config.toml` (Linux) with `0600` permissions on Unix (override with `--config` or `PAPERFORGE_TRANS_CONFIG`).
 
 Check readiness:
 
@@ -82,35 +82,30 @@ Check readiness:
 paperforge-trans doctor --json
 ```
 
-`ok` requires the OCR runtime, a usable CJK font, and the Pdfium preview engine; `ready_to_translate` additionally requires `ok`, translation endpoint/key readiness, and a writable output directory. `checks.ocr_provider_status` is the delegated snapshot from PaperForge-ocr; inspect or configure OCR with `./ocr/paperforge-ocr providers --json` / `./ocr/paperforge-ocr doctor --json` (Windows: `.\ocr\paperforge-ocr.exe`). A complete release archive should report `ok: true`; pass `--bundle` with `--no-preview` if previews are not needed.
-
-## Run and automate translation
+## Run and Automate Translation
 
 ```sh
-paperforge-trans translate paper.pdf --output out --events --cancel-stdin
+# Full translate with streaming JSONL events & graceful stdin cancellation
+paperforge-trans translate paper.pdf --output out --cache-out out/cache.json --events --cancel-stdin
+
+# Zero-network, cache-backed PDF re-render (Scheme A)
+paperforge-trans render paper.pdf -b out/ocr_bundle --cache out/cache.json -o out/rendered.pdf --font-preset medium_serif --json
 ```
 
-With `--events`, progress events are emitted as JSON Lines (one JSON object per line) on stdout. Send `cancel`, `stop`, or `q` on stdin to request cancellation when using `--cancel-stdin`. Keep stdout available to the event consumer; diagnostics go to stderr. Outputs are `translated.pdf`, `layout.json`, `translation.json` (including the actual `bundle_dir`), and `previews/page_*.png` (e.g. `previews/page_001.png`).
+Exit codes: `0` success; `1` runtime/test failure; `2` invalid CLI invocation; `130` cancelled via `--cancel-stdin` or interactive abort.
 
-Exit codes: `0` success; `1` setup/translation test or runtime failure; `130` interactive setup cancelled or translation cancelled via `--cancel-stdin`. Other argument errors are reported by the CLI parser.
-
-## Release packaging
-
-The Rust packager builds the zip after the Rust binary exists. From a source checkout:
+## Release Packaging (Zero-Python Rust Packager)
 
 ```sh
 cargo build --release --locked
-python -m pip install -e ../PaperForge-ocr pyinstaller setuptools
 cargo run --manifest-path packager/Cargo.toml --release --locked -- \
-  --ocr-src ../PaperForge-ocr --fonts-dir build/fonts --outdir dist-desktop
+  --fonts-dir build/fonts --pdfium build/pdfium --outdir dist-desktop
 ```
 
-It freezes the OCR sidecar under `ocr/`, copies the platform Pdfium library and fonts/licenses, then runs `--version`, `doctor --json`, and an offline mock translation with preview before zipping. Version comes from `Cargo.toml`.
+The packager stages `paperforge-trans(.exe)`, platform `libpdfium`, `fonts/`, and notices, verifies that no legacy `ocr/` directory exists, and smoke-tests `--version` and `doctor --json` before zipping.
 
 ## Troubleshooting
 
-- `Connection refused` at the local endpoint: start Ollama and confirm the configured model is installed; check the URL with `paperforge-trans doctor --json`.
-- Authentication or model errors with a hosted translation endpoint: verify the base URL, model identifier, and API key environment variable.
-- Missing PaddleOCR or MinerU credentials: run `./ocr/paperforge-ocr providers --json` (Windows: `.\ocr\paperforge-ocr.exe providers --json`) and set the environment variables listed in `credential_env` (or fix the local MinerU install); then run `./ocr/paperforge-ocr doctor --json`.
-- `doctor --json` reports missing OCR/font/Pdfium: use a complete release archive; for source builds install the sibling PaperForge-ocr repository, set `PAPERFORGE_TRANS_FONT`/`PAPERFORGE_TRANS_PDFIUM`, or pass `--no-preview` if previews are not needed.
-- On Windows, invoke `paperforge-trans.exe` from the extracted release directory if it is not on `PATH`.
+- `Connection refused` at local Ollama: start Ollama and verify the model is pulled (loopback requests bypass system HTTP proxies automatically).
+- Missing OCR credentials or binary: ensure `paperforge-ocr-rs` is co-located or on `PATH` (or set `PAPERFORGE_OCR_BIN`), then run `paperforge-ocr-rs providers --json` and `paperforge-ocr-rs doctor --json`.
+- Missing Pdfium or CJK font: use a complete release archive, set `PAPERFORGE_TRANS_PDFIUM` / `PAPERFORGE_FONTS_DIR` / `PAPERFORGE_TRANS_FONT`, or pass `--no-preview`.
